@@ -47,6 +47,10 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   getAutoUpdate: () => ipcRenderer.invoke('ht:auto-update-get'),
   /** @param {boolean} on @returns {Promise<boolean | null>} the choice now in effect */
   setAutoUpdate: (on) => ipcRenderer.invoke('ht:auto-update-set', on === true),
+  /** Settings → close the window to the tray: the saved choice (off by default; null where the shell does not offer it). */
+  getCloseToTray: () => ipcRenderer.invoke('ht:close-to-tray-get'),
+  /** @param {boolean} on @returns {Promise<boolean | null>} the choice now in effect */
+  setCloseToTray: (on) => ipcRenderer.invoke('ht:close-to-tray-set', on === true),
   /** Settings → open at login, as the system has it (null where the shell does not offer it). */
   getOpenAtLogin: () => ipcRenderer.invoke('ht:open-at-login-get'),
   /** @param {boolean} on @returns {Promise<boolean | null>} the state now in effect */

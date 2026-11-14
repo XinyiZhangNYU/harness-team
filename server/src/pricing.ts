@@ -4,7 +4,7 @@
  * tier, short context, as published by the model vendors:
  *   OpenAI     https://developers.openai.com/api/docs/pricing  (checked 2026-11-07; ≤272K input tokens per request;
  *                                                              cache write = 30-minute write)
- *   Google     https://aistudio.google.com/docs/pricing        (checked 2026-11-10; paid tier, ≤200K prompts; implicit
+ *   Google     https://aistudio.google.com/docs/pricing        (checked 2026-11-14; paid tier, ≤200K prompts; implicit
  *                                                              caching has no write fee, so cache writes count as input;
  *                                                              storage fees are left out)
  *   Anthropic  https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-11-07; cache write = 5-minute write)
@@ -64,6 +64,8 @@ const OPENAI: Record<string, Period[]> = {
 const GEMINI: Record<string, Period[]> = {
   'gemini-4-argon': [{ until: '2026-12-01', rate: r(2, 10, 0.1) }, { rate: r(4, 20, 0.2) }],
   'gemini-4-carbon': [{ until: '2026-12-01', rate: r(2, 10, 0.1) }, { rate: r(4, 20, 0.2) }],
+  // Flat over the whole 1M context (checked 2026-11-14).
+  'gemini-4-hydrogen': [{ rate: r(1.5, 7.5, 0.075) }],
   'gemini-3.8-flash': [{ until: '2027-01-01', rate: r(0.75, 3.75, 0.075) }, { rate: r(1.5, 7.5, 0.15) }],
   'gemini-3.6-flash': [{ until: '2027-01-01', rate: r(0.75, 3.75, 0.075) }, { rate: r(1.5, 7.5, 0.15) }],
   'gemini-3.5-flash-lite': [{ rate: r(0.3, 2.5, 0.03) }],
@@ -128,7 +130,7 @@ const TABLES: Record<string, Record<string, Period[]>[]> = {
 /**
  * Price multiplier of a faster tier, by vendor (checked 2026-11-13): OpenAI fast (formerly priority) 2x and ultrafast
  * 6x of every token rate; Anthropic fast mode 2x (Opus 5.5 $8/$40, Fable 5.2 $16/$80); Gemini API priority 1.8x
- * (every listed model: e.g. Gemini 4 Argon $3.60/$18.00 against $2/$10). Tiers not listed here have no known price.
+ * (every listed model: e.g. Gemini 4 Argon $3.60/$18.00 against $2/$10, 4 Hydrogen $2.70/$13.50 against $1.50/$7.50). Tiers not listed here have no known price.
  */
 const SPEED_FACTOR = new Map<Record<string, Period[]>, Record<string, number>>([
   [OPENAI, { fast: 2, priority: 2, ultrafast: 6 }],

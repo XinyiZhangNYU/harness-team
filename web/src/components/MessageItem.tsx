@@ -1,7 +1,7 @@
 import { type ComponentProps, memo, useEffect, useMemo, useRef, useState } from 'react';
 import Markdown, { type Components, defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { noticeCode } from '../../../shared/notices.ts';
+import { type NoticeCode, noticeCode } from '../../../shared/notices.ts';
 import type { AgentWithStatus, DeliveryInfo, Message, MessageIntent } from '../../../shared/protocol.ts';
 import { initial } from '../avatar.ts';
 import { formatTime, fullTime, splitNotice } from '../format.ts';
@@ -115,6 +115,12 @@ export function MessageMarkdown({ body, workspace }: { body: string; workspace: 
   );
 }
 
+/** Notices shown folded to a shorter one. */
+const FOLDED_NOTICE: Partial<Record<NoticeCode, NoticeCode>> = {
+  'codex.autoReview.approved': 'codex.autoReview.approvedShort',
+  'codex.autoReview.denied': 'codex.autoReview.deniedShort',
+};
+
 export const MessageItem = memo(function MessageItem(props: {
   message: Message;
   sender?: AgentWithStatus;
@@ -163,7 +169,13 @@ export const MessageItem = memo(function MessageItem(props: {
   }
   if (m.kind === 'system') {
     // Multi-line notices (native session info: tools, MCP servers, skills…) show one line; the rest is folded.
-    const { summary, detail } = splitNotice(body, noticeCode(noticeMeta) === 'session.info');
+    // Codex auto-review decisions show the decision and risk; the action and reason are folded.
+    const code = noticeCode(noticeMeta);
+    const short = code ? FOLDED_NOTICE[code] : undefined;
+    const { summary, detail } =
+      short && noticeMeta && typeof noticeMeta === 'object' && 'code' in noticeMeta
+        ? { summary: noticeText({ ...noticeMeta, code: short }, body), detail: body }
+        : splitNotice(body, code === 'session.info');
     return (
       <div className="msg-system" data-seq={m.seq}>
         {detail ? (

@@ -152,6 +152,7 @@ export function SettingsDialog(props: {
       <DesktopCheck label={t('settings.power')} text={t('settings.keepAwake')} get={(d) => d.getKeepAwake} set={(d) => d.setKeepAwake} />
       <DesktopCheck label={t('settings.updates')} text={t('settings.autoUpdate')} get={(d) => d.getAutoUpdate} set={(d) => d.setAutoUpdate} />
       <DesktopCheck label={t('settings.startup')} text={t('settings.openAtLogin')} get={(d) => d.getOpenAtLogin} set={(d) => d.setOpenAtLogin} />
+      <DesktopCheck label={t('settings.window')} text={t('settings.closeToTray')} get={(d) => d.getCloseToTray} set={(d) => d.setCloseToTray} />
     </Dialog>
   );
 }
@@ -299,19 +300,24 @@ function ProvidersEntry(props: { buttonRef: Ref<HTMLButtonElement>; onOpen: () =
   );
 }
 
-const BROWSER_NAME = { chrome: 'Google Chrome', msedge: 'Microsoft Edge', firefox: 'Mozilla Firefox' } as const;
+const BROWSER_NAME = { chrome: 'Google Chrome', msedge: 'Microsoft Edge' } as const;
 
 function useBrowserSettings() {
   const [data, setData] = useState<BrowserSettingsResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    api.browserSettings().then(
-      (r) => live && setData(r),
-      (e) => live && setError(e instanceof Error ? e.message : String(e)),
-    );
+    const load = () =>
+      api.browserSettings().then(
+        (r) => live && setData(r),
+        (e) => live && setError(e instanceof Error ? e.message : String(e)),
+      );
+    load();
+    // Back from the browser after adding the extension: its state is read again.
+    window.addEventListener('focus', load);
     return () => {
       live = false;
+      window.removeEventListener('focus', load);
     };
   }, []);
   return { data, setData, error, setError };
@@ -356,7 +362,7 @@ function BrowserSettingsPage() {
       <section className="settings-row">
         <div className="settings-label">{t('settings.browserWhich')}</div>
         <div className="segmented" role="radiogroup" aria-label={t('settings.browserWhich')}>
-          {(['chrome', 'msedge', 'firefox'] as const).map((b) => (
+          {(['chrome', 'msedge'] as const).map((b) => (
             <button
               key={b}
               type="button"
@@ -385,6 +391,61 @@ function BrowserSettingsPage() {
           </label>
         </div>
       </section>
+      <section className="settings-row">
+        <div className="settings-label">{t('settings.browserApprovals')}</div>
+        <div>
+          <label className="check" title={t('settings.browserAutoModesTip')}>
+            <input type="checkbox" checked={s.autoModes} disabled={busy} onChange={(e) => save({ ...s, autoModes: e.target.checked })} />
+            {t('settings.browserAutoModes')}
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={s.blockPrivate} disabled={busy} onChange={(e) => save({ ...s, blockPrivate: e.target.checked })} />
+            {t('settings.browserBlockPrivate')}
+          </label>
+        </div>
+      </section>
+      {data.profiles.length > 0 && (
+        <section className="settings-row">
+          <div className="settings-label">{t('settings.browserExtension')}</div>
+          <ul className="settings-list">
+            {data.profiles.map((p) => (
+              <li key={`${p.browser}:${p.dir}`}>
+                <span>
+                  {BROWSER_NAME[p.browser]} · {p.name}
+                </span>
+                {p.extension ? (
+                  <span className="settings-list-state">{t('settings.browserExtensionReady')}</span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      api.installBrowserExtension(p.browser, p.dir).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+                    }}
+                  >
+                    {t('settings.browserExtensionInstall')}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {s.alwaysApps.length > 0 && (
+        <section className="settings-row">
+          <div className="settings-label">{t('settings.alwaysApps')}</div>
+          <ul className="settings-list">
+            {s.alwaysApps.map((a) => (
+              <li key={a.key}>
+                <span>{a.label}</span>
+                <button type="button" disabled={busy} onClick={() => save({ ...s, alwaysApps: s.alwaysApps.filter((x) => x.key !== a.key) })}>
+                  {t('settings.avatarRemove')}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {error && (
         <div className="error-text" role="alert">
           {error}

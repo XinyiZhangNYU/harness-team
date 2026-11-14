@@ -73,6 +73,8 @@ export const api = {
   browserSettings: () => request<BrowserSettingsResponse>('GET', '/api/browser-settings'),
   kimiWebbridge: () => request<KimiWebbridgeResponse>('GET', '/api/kimi-webbridge'),
   setBrowserSettings: (s: BrowserSettings) => request<BrowserSettingsResponse>('PUT', '/api/browser-settings', s),
+  /** Opens the Web Store page of Playwright's extension in that profile of the user's Chrome / Edge. */
+  installBrowserExtension: (browser: 'chrome' | 'msedge', dir: string) => request<{ ok: true }>('POST', '/api/browser-extension/install', { browser, dir }),
   session: () => request<{ ok: boolean; serverVersion: string }>('GET', '/api/session'),
   usage: (from: string | null) =>
     request<UsageSummary>('GET', `/api/usage${from ? `?from=${encodeURIComponent(from)}` : ''}`),

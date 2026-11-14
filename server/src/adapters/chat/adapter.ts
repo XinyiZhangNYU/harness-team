@@ -4,6 +4,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { L, localized, type Localized, type NoticeText } from '../../../../shared/notices.ts';
 import {
   type Agent,
+  browserActionAsks,
+  browserApprovalMode,
   type AgentLanguage,
   type ApprovalDecision,
   type ChatModel,
@@ -108,7 +110,7 @@ export interface ChatAdapterOptions {
   host: () => ChatHost | null;
   /** Stream idle limit (tests use a short one). */
   idleMs?: number;
-  /** Tests only: fetch_url and the browser may reach loopback addresses. */
+  /** Tests only: fetch_url and the browser may reach loopback addresses even with BrowserSettings.blockPrivate on. */
   fetchAllowPrivate?: boolean;
   /** The app's browser settings (which browser, file upload, page JavaScript). */
   browserSettings: BrowserSettingsFile;
@@ -325,6 +327,7 @@ const NATIVE_DECISION: Record<ApprovalDecision, string> = {
   allow_session: 'allow for this session',
   allow_prefix: 'allow this prefix for this session',
   allow_all_edits: 'allow all file changes for this session',
+  allow_always: 'always allow',
   deny: 'deny',
 };
 
@@ -789,6 +792,11 @@ class Turn {
    * every fetch waits for the user's decision in the chat (the user may allow the whole site for the session), except
    * in full access.
    */
+  /** fetch_url and the browser may reach this computer and the local network unless the browser settings forbid it. */
+  private allowPrivate(): boolean {
+    return !!this.s.options.fetchAllowPrivate || !this.s.options.browserSettings.get().blockPrivate;
+  }
+
   private async runFetch(call: ToolCall, itemId: string): Promise<{ content: string; isError: boolean; media?: ToolMedia[] }> {
     const { sink, signal, mode } = this.c;
     const lang = this.s.language();
@@ -802,7 +810,7 @@ class Turn {
     if (args === null) return fail('invalid arguments: not a JSON object');
     let url: URL;
     try {
-      url = checkUrl(typeof args.url === 'string' ? args.url : '', !!this.s.options.fetchAllowPrivate);
+      url = checkUrl(typeof args.url === 'string' ? args.url : '', this.allowPrivate());
     } catch (e) {
       return fail(e instanceof FetchError ? e.message : `failed: ${errorText(e)}`);
     }
@@ -823,7 +831,7 @@ class Turn {
     const nativeStatus = bySession ? 'sessionApproved' : null;
     sink({ type: 'activity', itemId, activity: 'other', title, detail: url.href, nativeStatus, done: false });
     try {
-      const r = await fetchUrl(url.href, Number(args.start_char) || 0, this.caps(), { signal, allowPrivate: !!this.s.options.fetchAllowPrivate });
+      const r = await fetchUrl(url.href, Number(args.start_char) || 0, this.caps(), { signal, allowPrivate: this.allowPrivate() });
       sink({ type: 'activity', itemId, activity: 'other', title, detail: r.finalUrl, nativeStatus, done: true });
       return { content: r.content, isError: false, ...(r.media?.length ? { media: r.media } : {}) };
     } catch (e) {
@@ -847,11 +855,14 @@ class Turn {
     };
     if (!this.c.settings.browser || !this.c.model.tools) return fail('the browser is turned off for this member');
     const unavailable = browserUnavailable();
-    if (unavailable) return fail(unavailable === 'package' ? 'the browser is not available: @playwright/mcp is missing' : 'the browser is not available: no Google Chrome, Microsoft Edge or Mozilla Firefox found');
+    if (unavailable) return fail(unavailable === 'package' ? 'the browser is not available: @playwright/mcp is missing' : 'the browser is not available: no Google Chrome or Microsoft Edge found');
     const parsed = parseArgs(call.args);
     if (parsed === null) return fail('invalid arguments: not a JSON object');
     const browser = this.s.browser();
-    const allowPrivate = !!this.s.options.fetchAllowPrivate;
+    const prefs = this.s.options.browserSettings.get();
+    const allowPrivate = this.allowPrivate();
+    // Approvals skipped by the member's unrestricted mode (BrowserSettings.autoModes).
+    const approval = browserApprovalMode(mode);
     let plan: BrowserPlan;
     try {
       if (actsOnPage(name, parsed)) await browser.readPage(signal);
@@ -862,7 +873,7 @@ class Turn {
         dataDir: this.s.options.dataDir,
         allowPrivate,
         lang,
-        prefs: this.s.options.browserSettings.get(),
+        prefs,
       });
       await browser.checkTarget(plan, allowPrivate);
     } catch (e) {
@@ -870,7 +881,7 @@ class Turn {
     }
     const { args, kind, host, detail } = plan;
     title = plan.title;
-    const asks = mode !== 'full-access' && kind.kind !== 'observe';
+    const asks = browserActionAsks(approval, prefs.autoModes, kind.kind);
     const bySession = asks && kind.kind !== 'upload' && host !== null && this.s.grants.coversBrowserSite(host);
     if (asks && !bySession) {
       const decision = await this.ask({ name, itemId, title, detail: plan.shown, reason: plan.reason, options: plan.options, prefix: null });
@@ -892,7 +903,7 @@ class Turn {
       const refusal = await browser.checkPage(
         name,
         r,
-        { fullAccess: mode === 'full-access', allowPrivate, approvedHost: kind.kind === 'observe' ? null : host, covers: (h) => this.s.grants.coversBrowserSite(h) },
+        { fullAccess: prefs.autoModes && approval !== 'ask', allowPrivate, approvedHost: kind.kind === 'observe' ? null : host, covers: (h) => this.s.grants.coversBrowserSite(h) },
         signal,
       );
       if (refusal) return fail(refusal);
@@ -958,7 +969,7 @@ class Turn {
       const decision = await this.ask({ name, itemId, title, detail, reason, options, prefix });
       if (decision === 'cancelled') return fail(denyText(signal.aborted ? 'interrupted' : 'turnEnded', lang));
       if (decision === 'deny') return fail(denyText('denied', lang));
-      if (decision !== 'allow') this.s.grants.grant(prepared, decision, prefix);
+      if (decision === 'allow_session' || decision === 'allow_prefix' || decision === 'allow_all_edits') this.s.grants.grant(prepared, decision, prefix);
     }
     const nativeStatus = bySession ? 'sessionApproved' : null;
     if (prepared.kind === 'file') {

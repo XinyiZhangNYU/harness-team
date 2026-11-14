@@ -9,7 +9,7 @@
 // keep using the user's own installed CLIs and logins exactly as in the localhost mode (which keeps working without
 // this shell).
 
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, safeStorage, screen, shell, utilityProcess } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, safeStorage, screen, shell, Tray, utilityProcess } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { attachmentPath, canOpenDirectly, canOpenFolderDirectly, localFilePath } = require('./attachment-open.cjs');
@@ -30,6 +30,8 @@ const LOGIN_ITEM = app.isPackaged && (process.platform === 'win32' || process.pl
 /** Windows: the page draws the window's title bar (☰ menu); preload.cjs gives the page the same height. */
 const CUSTOM_TITLE_BAR = process.platform === 'win32';
 const TITLE_BAR_HEIGHT = 36;
+/** Settings → close to the tray: Windows / Linux (on macOS closing the window already keeps the app running). */
+const CLOSE_TO_TRAY = process.platform !== 'darwin';
 
 /** Same folder, as the platform's default file system compares names. */
 const samePath = (a, b) => (process.platform === 'win32' || process.platform === 'darwin' ? a.toLowerCase() === b.toLowerCase() : a === b);
@@ -66,6 +68,8 @@ function main() {
   let keepAwakeId = null;
   /** The shell's own settings; read once the app is ready (userData). */
   let prefs = null;
+  /** @type {Tray | null} the notification-area icon, there while "close to the tray" is on. */
+  let tray = null;
   let prefsFile = null;
   /** Core's last /api/attention counts, so a changed setting takes effect at once. */
   let lastAttention = null;
@@ -419,6 +423,11 @@ function main() {
         } else win.hide();
         return;
       }
+      // Settings → close to the tray: the window hides and members keep working; the tray icon brings it back.
+      if (tray) {
+        win.hide();
+        return;
+      }
       void confirmAndQuit();
     });
     // Updates: the page shows the state in the title bar and asks for the download and the restart.
@@ -447,6 +456,19 @@ function main() {
       log.write(`[shell] automatic updates: ${on ? 'on' : 'off'}`);
       scheduleUpdates(0);
       return prefs.autoUpdate;
+    });
+    // Settings → close to the tray (off unless the user turns it on).
+    ipcMain.removeHandler('ht:close-to-tray-get');
+    ipcMain.handle('ht:close-to-tray-get', (event) => (fromPage(event) && CLOSE_TO_TRAY && prefs ? prefs.closeToTray : null));
+    ipcMain.removeHandler('ht:close-to-tray-set');
+    ipcMain.handle('ht:close-to-tray-set', (event, on) => {
+      if (!fromPage(event) || !CLOSE_TO_TRAY || !prefs || typeof on !== 'boolean') return null;
+      const next = { ...prefs, closeToTray: on };
+      if (!writePrefs(prefsFile, next)) return prefs.closeToTray;
+      prefs = next;
+      log.write(`[shell] close to the tray: ${on ? 'on' : 'off'}`);
+      syncTray();
+      return prefs.closeToTray;
     });
     // Settings → open at login: kept by the system (Windows: the user's Run key; macOS: Login Items).
     ipcMain.removeHandler('ht:open-at-login-get');
@@ -567,6 +589,41 @@ function main() {
   function updateMenu() {
     const template = menuTemplate({ platform: process.platform, zh: lang() === 'zh', state: menuState, approvals: lastApprovals, run: runCommand, updates: !!updater });
     Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+    syncTray();
+  }
+
+  /** The tray icon while "close to the tray" is on: click shows the window; its menu shows the window or quits. */
+  function syncTray() {
+    if (!CLOSE_TO_TRAY || !prefs || !prefs.closeToTray || quitting) {
+      if (tray) {
+        tray.destroy();
+        tray = null;
+      }
+      return;
+    }
+    if (!tray) {
+      const icon =
+        process.platform === 'win32'
+          ? path.join(__dirname, '..', 'icons', 'icon.ico')
+          : nativeImage.createFromPath(path.join(__dirname, '..', 'icons', 'icon-256.png')).resize({ width: 32, height: 32 });
+      tray = new Tray(icon);
+      tray.on('click', showWindow);
+    }
+    tray.setToolTip(lastApprovals > 0 ? `Harness Team · ${tr(`${lastApprovals} 个待审批`, `${lastApprovals} waiting for approval`)}` : 'Harness Team');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: tr('打开 Harness Team', 'Open Harness Team'), click: showWindow },
+        { type: 'separator' },
+        { label: tr('退出', 'Quit'), click: () => void confirmAndQuit() },
+      ]),
+    );
+  }
+
+  function showWindow() {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
+    win.focus();
   }
 
   function runCommand(id, arg) {
@@ -775,6 +832,7 @@ function main() {
   async function quit() {
     if (quitting) return;
     quitting = true;
+    syncTray();
     if (attentionTimer) clearInterval(attentionTimer);
     setKeepAwake(false);
     if (win) win.hide();

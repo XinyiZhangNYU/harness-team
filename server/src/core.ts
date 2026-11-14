@@ -49,7 +49,7 @@ import type {
   SteerQueuedResponse,
 } from '../../shared/protocol.ts';
 import { errorNotice, L, type Localized, N, type NoticeText, permissionLabel, zhOf, zhText } from '../../shared/notices.ts';
-import { ALL_HANDLE, ATTACHMENT_LIMITS, SCHEDULE_MEMBER_MAX_PER_ROOM, SCHEDULE_MEMBER_MIN_INTERVAL_MINUTES, type ScheduleRepeat, SPEED_RUNTIMES, STANDARD_SPEED, type ChatMemberSettings, DEFAULT_CHAT_MEMBER, COLLAB_WARNING_VERSION, PERMISSION_WARNING_VERSION, RISKY_PERMISSION_MODES, HANDLE_MAX, HANDLE_PATTERN, isAgentAvatar, isAvatarDefaultKey, PERMISSION_MODES, type AvatarDefaults, RESERVED_HANDLES, handleKey, handleLength, parseMentions, parseSlashCommand, unquotePath } from '../../shared/protocol.ts';
+import { ALL_HANDLE, ATTACHMENT_LIMITS, SCHEDULE_MEMBER_MAX_PER_ROOM, SCHEDULE_MEMBER_MIN_INTERVAL_MINUTES, type ScheduleRepeat, SPEED_RUNTIMES, STANDARD_SPEED, type ChatMemberSettings, DEFAULT_CHAT_MEMBER, COLLAB_WARNING_VERSION, PERMISSION_WARNING_VERSION, RISKY_PERMISSION_MODES, browserApprovalMode, type BrowserApprovalMode, HANDLE_MAX, HANDLE_PATTERN, isAgentAvatar, isAvatarDefaultKey, PERMISSION_MODES, type AvatarDefaults, RESERVED_HANDLES, handleKey, handleLength, parseMentions, parseSlashCommand, unquotePath } from '../../shared/protocol.ts';
 import type { AdapterRegistry } from './adapters/registry.ts';
 import { answersSummary, checkAnswers } from './adapters/forms.ts';
 import type { ChatProviders } from './adapters/chat/providers.ts';
@@ -3334,9 +3334,10 @@ export class Core {
 
   /**
    * What a browser call of a runtime member needs (refusal text when it may not use the browser now): the member, the
-   * folder relative upload paths start in, its language, and whether its permission mode asks for approvals.
+   * folder relative upload paths start in, its language, and its permission mode's kind: `full` (no approvals),
+   * `auto` (the runtime's own reviewer decides) or `ask`.
    */
-  browserTarget(id: TeamIdentity): { agent: Agent; workDir: string | null; lang: AgentLanguage; asks: boolean } | { refused: 'gone' | 'off' | 'noTurn' } {
+  browserTarget(id: TeamIdentity): { agent: Agent; workDir: string | null; lang: AgentLanguage; mode: BrowserApprovalMode } | { refused: 'gone' | 'off' | 'noTurn' } {
     const agent = this.store.getAgent(id.agentId);
     if (!agent || agent.deletedAt || !this.store.getRoom(id.roomId) || !this.store.isMember(id.roomId, id.agentId)) return { refused: 'gone' };
     if (!agent.browser) return { refused: 'off' };
@@ -3346,7 +3347,7 @@ export class Core {
       agent,
       workDir: this.store.memberWorkspace(id.roomId, id.agentId) ?? agent.workspace,
       lang: this.languageOf(id.agentId, id.roomId),
-      asks: !(mode && RISKY_PERMISSION_MODES.includes(mode)),
+      mode: browserApprovalMode(mode),
     };
   }
 

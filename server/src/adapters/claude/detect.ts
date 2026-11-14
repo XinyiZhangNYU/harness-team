@@ -17,12 +17,13 @@ const KEEP = new Set(['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_GIT_BASH_PATH']);
 function stripped(name: string): boolean {
   if (KEEP.has(name.toUpperCase())) return false;
   if (/^(ANTHROPIC_|CLAUDE)/i.test(name)) return true;
-  // Bedrock bearer token does not carry the ANTHROPIC_/CLAUDE prefix.
-  return /^AWS_BEARER_TOKEN_BEDROCK$/i.test(name);
+  // Without the ANTHROPIC_/CLAUDE prefix: the Bedrock bearer token, and the switches that point Claude Code's login at
+  // another OAuth server (Claude Code lists them among the variables a host session provides).
+  return /^(AWS_BEARER_TOKEN_BEDROCK|USE_LOCAL_OAUTH|USE_STAGING_OAUTH)$/i.test(name);
 }
 
 /** Names that could route requests to API-key / Console / cloud billing or disable the subscription login. */
-const ROUTING = /(API_KEY|AUTH_TOKEN|OAUTH_TOKEN|BASE_URL|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|BEDROCK|VERTEX|FOUNDRY|SIMPLE|API_KEY_HELPER)/i;
+const ROUTING = /(API_KEY|AUTH_TOKEN|OAUTH_TOKEN|_OAUTH$|BASE_URL|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|BEDROCK|VERTEX|FOUNDRY|SIMPLE|API_KEY_HELPER)/i;
 
 /**
  * A copy of `base` without Anthropic/Claude routing and credential variables (see nativeClaudeEnv). The parent process

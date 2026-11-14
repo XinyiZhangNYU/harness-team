@@ -39,12 +39,12 @@ import { TEAM_MCP_PATH, createTeamMcpHandler, runTeamTool, teamToolsFor } from '
 import { BROWSER_MCP_PATH, createBrowserMcpHandler } from './team/browser-mcp.ts';
 import { commandEnv } from './adapters/chat/coding-tools.ts';
 import { ChatAdapter, type ChatHost } from './adapters/chat/adapter.ts';
-import { BrowserSettingsFile, browserUnavailable, findBrowser, installedBrowsers } from './adapters/chat/browser.ts';
+import { BrowserSettingsFile, browserProfiles, browserUnavailable, findBrowser, installedBrowsers, openExtensionStore, type LaunchBrowser } from './adapters/chat/browser.ts';
 import { checkConnection, testModel } from './adapters/chat/call.ts';
 import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
 import { KeyFiles, type SecretBox } from './adapters/chat/secrets.ts';
 
-export const SERVER_VERSION = '0.16.0';
+export const SERVER_VERSION = '0.16.1';
 
 export interface AppOptions {
   /** 0 = pick a free port (tests). */
@@ -63,6 +63,10 @@ export interface AppOptions {
   chatBrowserHeadless?: boolean;
   /** Raw Playwright MCP protocol of chat members' browsers (JSONL). */
   browserProtocolLog?: string;
+  /** Tests only: how the user's Chrome / Edge is started to install Playwright's extension. */
+  launchBrowser?: LaunchBrowser;
+  /** Tests only: the user's Chrome / Edge profiles (default: browserProfiles() on this computer). */
+  browserProfiles?: typeof browserProfiles;
   /** Tests only: how Kimi Browser Extension is detected (default: kimiWebbridgeState on this computer). */
   kimiWebbridge?: () => Promise<KimiWebbridgeState>;
   /** Register the real Codex runtime (official app-server). Omitted = Codex stays unavailable. */
@@ -193,10 +197,14 @@ const UpdateAgent = z
   })
   .strict();
 const BrowserSettingsSchema = z.object({
-  browser: z.enum(['auto', 'chrome', 'msedge', 'firefox']),
+  browser: z.enum(['auto', 'chrome', 'msedge']),
   fileUpload: z.boolean(),
   evaluate: z.boolean(),
+  autoModes: z.boolean(),
+  blockPrivate: z.boolean(),
+  alwaysApps: z.array(z.object({ key: z.string().min(1).max(4000), label: z.string().max(400) })).max(200),
 });
+const BrowserExtensionInstall = z.object({ browser: z.enum(['chrome', 'msedge']), dir: z.string().min(1).max(200) });
 
 const ChatMemberSchema = z
   .object({
@@ -240,7 +248,7 @@ const UpdateMember = z
   .strict()
   .refine((b) => b.defaultReply !== undefined || b.workspace !== undefined, 'nothing to change');
 const ReorderMembers = z.object({ agentIds: z.array(z.string()).max(1000) }).strict();
-const DecideApproval = z.object({ decision: z.enum(['allow', 'allow_session', 'allow_prefix', 'allow_all_edits', 'deny']), answers: z.record(z.string(), z.unknown()).optional() });
+const DecideApproval = z.object({ decision: z.enum(['allow', 'allow_session', 'allow_prefix', 'allow_all_edits', 'allow_always', 'deny']), answers: z.record(z.string(), z.unknown()).optional() });
 const ChooseSession = z.object({ choice: z.enum(['restore', 'retry', 'new']) });
 const PostMessage = z.object({
   body: z.string(),
@@ -314,7 +322,9 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   const bus = new EventBus();
   const registry = new AdapterRegistry();
   registry.register(new MockAdapter({ chunkDelayMs: opts.mockChunkDelayMs }));
-  if (opts.codex) registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, ...opts.codex }));
+  const browserSettings = new BrowserSettingsFile(opts.dataDir);
+  const codexAlways = { allows: (key: string) => browserSettings.allowsApp(key), allow: (key: string, label: string) => browserSettings.allowApp(key, label) };
+  if (opts.codex) registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, ...opts.codex }));
   if (opts.claude) registry.register(new ClaudeAdapter(opts.claude));
   if (opts.antigravity) registry.register(new AntigravityAdapter(opts.antigravity));
   if (opts.dsh) registry.register(new DshAdapter(opts.dsh));
@@ -325,7 +335,6 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   if (opts.copilot) registry.register(new CopilotAdapter(opts.copilot));
   const chatProviders = new ChatProviders(db, new KeyFiles(opts.dataDir, opts.secrets ?? null));
   let chatHost: ChatHost | null = null;
-  const browserSettings = new BrowserSettingsFile(opts.dataDir);
   registry.register(
     new ChatAdapter({
       db,
@@ -344,9 +353,10 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     const have = installedBrowsers();
     return {
       settings,
-      installed: { chrome: !!have.chrome, msedge: !!have.msedge, firefox: !!have.firefox },
+      installed: { chrome: !!have.chrome, msedge: !!have.msedge },
       using: findBrowser(settings.browser)?.channel ?? null,
       unavailable: browserUnavailable(),
+      profiles: (opts.browserProfiles ?? browserProfiles)().filter((p) => !!have[p.browser]),
     };
   };
   for (const kind of ['codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot'] as const) {
@@ -381,7 +391,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     const codex = registry.get('codex');
     if (found.codex.options) {
       if (codex instanceof CodexAdapter) codex.update(found.codex.options);
-      else registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, ...found.codex.options }));
+      else registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, ...found.codex.options }));
       registry.setMissing('codex', null);
     } else if (codex instanceof CodexAdapter) codex.update({ problem: found.codex.missing });
     else registry.setMissing('codex', found.codex.missing);
@@ -705,6 +715,15 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     if (a === 'kimi-webbridge' && !b && method === 'GET') {
       const state = await (opts.kimiWebbridge ?? kimiWebbridgeState)();
       return sendJson(res, 200, { state } satisfies KimiWebbridgeResponse);
+    }
+    if (a === 'browser-extension' && b === 'install' && method === 'POST') {
+      const { browser, dir } = BrowserExtensionInstall.parse(await readJson(req));
+      try {
+        openExtensionStore(browser, dir, opts.launchBrowser, () => (opts.browserProfiles ?? browserProfiles)());
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+      return sendJson(res, 200, { ok: true });
     }
     if (a === 'browser-settings' && !b) {
       if (method === 'GET') return sendJson(res, 200, browserSettingsResponse());

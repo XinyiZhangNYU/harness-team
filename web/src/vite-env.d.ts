@@ -31,6 +31,9 @@ interface Window {
     /** Settings → automatic updates (absent in older shells; null where the shell does not update itself). */
     getAutoUpdate?(): Promise<boolean | null>;
     setAutoUpdate?(on: boolean): Promise<boolean | null>;
+    /** Settings → close the window to the tray (absent in older shells; null where the shell does not offer it). */
+    getCloseToTray?(): Promise<boolean | null>;
+    setCloseToTray?(on: boolean): Promise<boolean | null>;
     /** Settings → open at login (absent in older shells; null where the shell does not offer it). */
     getOpenAtLogin?(): Promise<boolean | null>;
     setOpenAtLogin?(on: boolean): Promise<boolean | null>;

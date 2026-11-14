@@ -213,6 +213,8 @@ const T = {
   'codex.warning': { zh: 'Codex 警告：{message}', en: 'Codex warning: {message}' },
   'codex.autoReview.approved': { zh: 'Codex 审核代理已批准（风险：{risk}）：{action}。理由：{rationale}', en: 'Codex auto-review approved (risk: {risk}): {action}. Reason: {rationale}' },
   'codex.autoReview.denied': { zh: 'Codex 审核代理已拒绝（风险：{risk}）：{action}。理由：{rationale}', en: 'Codex auto-review denied (risk: {risk}): {action}. Reason: {rationale}' },
+  'codex.autoReview.approvedShort': { zh: 'Codex 审核代理已批准（风险：{risk}）', en: 'Codex auto-review approved (risk: {risk})' },
+  'codex.autoReview.deniedShort': { zh: 'Codex 审核代理已拒绝（风险：{risk}）', en: 'Codex auto-review denied (risk: {risk})' },
   'codex.autoReview.timedOut': { zh: 'Codex 审核代理超时，未批准：{action}', en: 'Codex auto-review timed out, not approved: {action}' },
   'codex.autoReview.aborted': { zh: 'Codex 审核代理中止，未批准：{action}', en: 'Codex auto-review aborted, not approved: {action}' },
 

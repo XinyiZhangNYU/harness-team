@@ -508,32 +508,6 @@ function handleProblem(h: string, t: TFunc): string | null {
   return null;
 }
 
-/** A path compared as a folder: no trailing separator; Windows paths (drive letter or backslash) case-insensitively. */
-function folderKey(p: string): string {
-  const windows = /^[A-Za-z]:|\\/.test(p);
-  const s = (windows ? p.replace(/\//g, '\\') : p).replace(/[\\/]+$/, '');
-  return windows ? s.toLowerCase() : s;
-}
-
-/** A member's working folder that is neither the chat's project folder nor inside it. */
-function outsideFolder(workspace: string, projectDir: string | null): boolean {
-  if (!projectDir) return false;
-  const w = folderKey(workspace);
-  const d = folderKey(projectDir);
-  return w !== d && !w.startsWith(d + '\\') && !w.startsWith(d + '/');
-}
-
-/** The project a member worktree (`<project>.ht-worktrees/<handle>`) belongs to; other folders are their own. */
-function projectOf(workspace: string): string {
-  const m = /^(.*[\\/])([^\\/]+)\.ht-worktrees(?:[\\/].*)?$/.exec(workspace);
-  return m ? m[1]! + m[2]! : workspace;
-}
-
-/** Where an existing member works once added to this chat: the chat's folder, unless its own is in that project. */
-function joinFolder(workspace: string, projectDir: string | null): string {
-  return projectDir && outsideFolder(projectOf(workspace), projectDir) ? projectDir : workspace;
-}
-
 /** Mock is a developer tool: offered for new members only in dev builds (existing Mock members keep working). */
 const SHOW_MOCK = import.meta.env.DEV;
 
@@ -1227,11 +1201,6 @@ function AddMemberDialog(props: {
                     <span className="choice-title">
                       {a.displayName} <span className="member-handle">@{a.handle}</span> <RuntimeBadge agent={a} />
                     </span>
-                    {a.workspace && (
-                      <span className="choice-sub mono" title={joinFolder(a.workspace, props.room.projectDir)}>
-                        {joinFolder(a.workspace, props.room.projectDir)}
-                      </span>
-                    )}
                   </span>
                 </label>
                 <button

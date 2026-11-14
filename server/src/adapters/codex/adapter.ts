@@ -97,6 +97,13 @@ export interface CodexAdapterOptions {
    * versioned bin directory when it updates itself while Harness Team runs).
    */
   redetect?: () => Promise<CodexDetection>;
+  /** Codex app approvals the user answered with "always allow" (kept by Harness Team, removable in its settings). */
+  alwaysApps?: AlwaysApprovals;
+}
+
+export interface AlwaysApprovals {
+  allows(key: string): boolean;
+  allow(key: string, label: string): void;
 }
 
 export interface CodexDetection {
@@ -315,8 +322,54 @@ function threadIdOf(params: any): string | undefined {
   return params.threadId ?? params.conversationId ?? params.thread?.id ?? undefined;
 }
 
+/**
+ * A yes / no MCP approval that offers to be remembered (the computer-use plugin's "Allow Codex to use <app>?", or an
+ * MCP tool call Codex asks about): `_meta.persist` lists "session" and maybe "always". Answering with
+ * `_meta.persist` is how the Codex desktop app stops it from asking again; the plugin itself keeps no memory, so
+ * Harness Team remembers the answer and gives it again.
+ */
+export interface PersistableApproval {
+  /** Identifies what was approved: connector or server, tool, and its parameters. */
+  key: string;
+  /** Shown in the settings list of "always allowed" approvals. */
+  label: string;
+  /** Shown on the buttons ("Allow Google Chrome for this session"). */
+  scope: string;
+  always: boolean;
+}
+
+const SCOPE_MAX = 80;
+
+export function persistableApproval(method: string, p: any, form: ApprovalForm | null): PersistableApproval | null {
+  if (method !== 'mcpServer/elicitation/request' || !form || form.url || form.fields.length) return null;
+  const meta = p?._meta;
+  if (!meta || typeof meta !== 'object' || meta.codex_approval_kind !== 'mcp_tool_call') return null;
+  const persist: unknown[] = Array.isArray(meta.persist) ? meta.persist : typeof meta.persist === 'string' ? [meta.persist] : [];
+  if (!persist.includes('session')) return null;
+  const owner = typeof meta.connector_id === 'string' && meta.connector_id ? meta.connector_id : `server:${String(p.serverName ?? '')}`;
+  const tool = typeof meta.tool_name === 'string' ? meta.tool_name : '';
+  let params: string;
+  try {
+    params = JSON.stringify(meta.tool_params ?? null) ?? 'null';
+  } catch {
+    return null;
+  }
+  const shown = Array.isArray(meta.tool_params_display)
+    ? meta.tool_params_display.map((d: any) => (d && d.value != null ? String(d.value) : '')).filter(Boolean).join(', ')
+    : '';
+  const name = typeof meta.connector_name === 'string' && meta.connector_name ? meta.connector_name : String(p.serverName ?? owner);
+  const what = (shown || tool).replace(/[\r\n]+/g, ' ');
+  const scope = what || name;
+  return {
+    key: `${owner}\u0000${tool}\u0000${params}`,
+    label: what ? `${name}: ${what}` : name,
+    scope: scope.length > SCOPE_MAX ? `${scope.slice(0, SCOPE_MAX - 1)}…` : scope,
+    always: persist.includes('always'),
+  };
+}
+
 /** Decisions a human may give for each native request type. Anything we cannot express safely is deny-only. */
-export function approvalOptions(method: string, form: ApprovalForm | null = null): ApprovalDecision[] {
+export function approvalOptions(method: string, form: ApprovalForm | null = null, persist: PersistableApproval | null = null): ApprovalDecision[] {
   switch (method) {
     case 'item/commandExecution/requestApproval':
     case 'item/fileChange/requestApproval':
@@ -326,6 +379,7 @@ export function approvalOptions(method: string, form: ApprovalForm | null = null
     case 'item/tool/requestUserInput':
     case 'mcpServer/elicitation/request':
       // Answered with the user's own answers (or, for an MCP yes / no question, a plain accept).
+      if (persist) return persist.always ? ['allow', 'allow_session', 'allow_always', 'deny'] : ['allow', 'allow_session', 'deny'];
       return form ? ['allow', 'deny'] : ['deny'];
     default:
       // permissions (needs an explicit permission profile): only refusing is supported from the group chat.
@@ -394,6 +448,11 @@ function respondDecision(rpc: JsonRpcProcess, id: RpcId, p: PendingRequest, deci
       return d;
     }
     case 'mcpServer/elicitation/request':
+      if ((decision === 'allow_session' || decision === 'allow_always') && p.persist && p.form) {
+        const persist = decision === 'allow_always' ? 'always' : 'session';
+        rpc.respond(id, { action: 'accept', content: elicitationContent(p.form, answers), _meta: { persist } });
+        return `accept (${persist})`;
+      }
       if (decision === 'allow' && p.form) {
         rpc.respond(id, { action: 'accept', content: p.form.url ? null : elicitationContent(p.form, answers), _meta: null });
         return 'accept';
@@ -436,6 +495,9 @@ const CATALOG_TTL_MS = 60_000;
 export class CodexAdapter implements RuntimeAdapter {
   readonly kind = 'codex' as const;
   private opts: CodexAdapterOptions;
+  get alwaysApps(): AlwaysApprovals | undefined {
+    return this.opts.alwaysApps;
+  }
   private conn: CodexConnection | null = null;
   private starting: Promise<CodexConnection> | null = null;
   /** cwd ('' = none) -> catalog; config/read is cwd-specific (project config layers). */
@@ -1214,6 +1276,8 @@ class CodexSession implements AgentSession {
   private turn: TurnRun | null = null;
   /** Thread-cumulative token counts Codex last reported (the baseline for the next turn's usage). */
   private usageTotal: TokenBreakdown | null = null;
+  /** MCP approvals the user allowed "for this session" on this thread (PersistableApproval.key). */
+  private readonly sessionApprovals = new Set<string>();
   private readonly adapter: CodexAdapter;
   private readonly cwd: string;
   private readonly interruptTimeoutMs: number;
@@ -1324,6 +1388,7 @@ class CodexSession implements AgentSession {
         onTotal: (t) => (this.usageTotal = t),
       });
       turn.language = this.language;
+      turn.remembered = { session: this.sessionApprovals, always: this.adapter.alwaysApps };
       this.turn = turn;
       const result = await turn.run(input.text, requested, input.attachments ?? [], command, skill);
       const settled = result.nativeSettled;
@@ -1420,6 +1485,13 @@ interface PendingRequest {
   method: string;
   form: ApprovalForm | null;
   options: ApprovalDecision[];
+  persist?: PersistableApproval | null;
+}
+
+/** Where a turn finds the approvals already remembered: this thread's "for this session" and the app's "always". */
+interface RememberedApprovals {
+  session: Set<string>;
+  always: AlwaysApprovals | undefined;
 }
 
 interface TurnSettingsHooks {
@@ -1527,6 +1599,8 @@ class TurnRun {
   private usageEnd: TokenBreakdown | null = null;
   /** Set by the session (OpenSessionArgs.language). */
   language: () => AgentLanguage = () => 'zh';
+  /** Set by the session: approvals the user already answered with "for this session" / "always". */
+  remembered: RememberedApprovals | null = null;
   /** A slash command's turn (`/review`, `/compact`): Codex takes no added input there. */
   private command = false;
 
@@ -1737,7 +1811,12 @@ class TurnRun {
     if (this.signal.aborted) return { ok: false, error: REQUEST_INTERRUPTED };
     if (!p.options.includes(decision)) return { ok: false, error: unsupportedDecision(p.method, decision) };
     this.pending.delete(key);
-    return { ok: true, nativeDecision: respondDecision(this.conn.rpc, p.id, p, decision, this.language(), answers) };
+    const nativeDecision = respondDecision(this.conn.rpc, p.id, p, decision, this.language(), answers);
+    if (p.persist && this.remembered) {
+      if (decision === 'allow_session') this.remembered.session.add(p.persist.key);
+      else if (decision === 'allow_always') this.remembered.always?.allow(p.persist.key, p.persist.label);
+    }
+    return { ok: true, nativeDecision };
   }
 
   private onServerRequest(id: RpcId, method: string, p: any): boolean {
@@ -1745,8 +1824,17 @@ class TurnRun {
     if (this.signal.aborted) return false; // interrupting: the connection-level handler cancels it
     const key = String(id);
     const form = requestForm(method, p);
-    const options = approvalOptions(method, form);
-    this.pending.set(key, { id, method, form, options });
+    const persist = persistableApproval(method, p, form);
+    if (persist && form && this.remembered) {
+      // Already answered "for this session" / "always" by the user: give the same answer again, as the Codex app does.
+      const always = persist.always && !!this.remembered.always?.allows(persist.key);
+      if (always || this.remembered.session.has(persist.key)) {
+        this.conn.rpc.respond(id, { action: 'accept', content: elicitationContent(form, {}), _meta: { persist: always ? 'always' : 'session' } });
+        return true;
+      }
+    }
+    const options = approvalOptions(method, form, persist);
+    this.pending.set(key, { id, method, form, options, persist });
     const { title, label, reason, detail } = describeRequest(method, p, this.items.get(p.itemId));
     this.emit({
       type: 'approval.requested',
@@ -1760,6 +1848,7 @@ class TurnRun {
       detail: form && method === 'item/tool/requestUserInput' ? null : detail,
       options,
       ...(form ? { form } : {}),
+      ...(persist ? { scope: persist.scope } : {}),
     });
     return true;
   }

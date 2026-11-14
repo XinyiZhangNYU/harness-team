@@ -151,6 +151,7 @@ function decisionLabel(t: TFunc, d: ApprovalDecision, meta: ApprovalMeta | null)
   if (d === 'allow' && meta?.form) return t(meta.form.url ? 'approval.urlDone' : meta.form.fields.length ? 'approval.submit' : 'approval.allow');
   if (d === 'allow_prefix') return t('approval.allow_prefix', { prefix: meta?.prefix ?? '' });
   if (d === 'allow_session' && meta?.scope) return t('approval.allow_session_scope', { scope: meta.scope });
+  if (d === 'allow_always' && meta?.scope) return t('approval.allow_always_scope', { scope: meta.scope });
   const target = chatTarget(meta);
   if (d === 'allow_session' && target) return t(SESSION_LABEL[target]);
   return t(`approval.${d}`);

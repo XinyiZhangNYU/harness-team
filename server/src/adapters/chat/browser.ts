@@ -1,10 +1,11 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { realPath, relativeInside } from '../../path-key.ts';
-import { type AgentLanguage, type ApprovalDecision, DEFAULT_BROWSER_SETTINGS, type BrowserChoice, type BrowserSettings } from '../../../../shared/protocol.ts';
+import { type AgentLanguage, type AlwaysAllowedApp, type ApprovalDecision, DEFAULT_BROWSER_SETTINGS, type BrowserChoice, type BrowserSettings } from '../../../../shared/protocol.ts';
 import { checkUrl, FetchError, privateHost } from './web-fetch.ts';
 import { JsonRpcProcess, RpcError } from '../codex/rpc.ts';
 import type { MediaCaps } from './project-tools.ts';
@@ -12,11 +13,15 @@ import type { ToolDef, ToolMedia } from './wire.ts';
 
 /**
  * Browser tools of chat members: Playwright MCP (@playwright/mcp, Apache-2.0) over stdio, driving the system's own
- * Chrome, Edge or Firefox (Playwright downloads no browser; Firefox is driven over WebDriver BiDi). One process per
+ * Chrome or Edge (Playwright downloads no browser). One process per
  * member session, with its own browser profile (one per browser) under the app's data folder, so a site the user signs in to in that window stays signed in for that member in that
  * chat. Harness Team decides which calls run without asking (browserCallKind) and exposes only the tools below. File
  * upload and page JavaScript are offered when the user turns them on (BrowserSettings); Playwright's own
  * run_code_unsafe (code in this computer's Node process, not in the page) is never offered.
+ *
+ * browser_connect switches a member's browser to the user's own Chrome or Edge, in a profile the member picks from
+ * browser_profiles: Playwright MCP's extension mode, through Playwright's extension in that profile (the user picks
+ * the tab to share and allows it in the browser). The same approvals and page checks apply.
  */
 
 const require = createRequire(import.meta.url);
@@ -39,6 +44,8 @@ export const BROWSER_TOOL_NAMES = [
   'browser_close',
   'browser_file_upload',
   'browser_evaluate',
+  'browser_profiles',
+  'browser_connect',
 ] as const;
 export type BrowserToolName = (typeof BROWSER_TOOL_NAMES)[number];
 export const isBrowserTool = (name: string): name is BrowserToolName => (BROWSER_TOOL_NAMES as readonly string[]).includes(name);
@@ -60,10 +67,7 @@ export interface FoundBrowser {
   path: string;
 }
 
-export const BROWSER_CHANNELS = ['chrome', 'msedge', 'firefox'] as const satisfies readonly FoundBrowser['channel'][];
-
-/** Playwright MCP's --browser value: the installed Firefox is its moz-firefox channel (WebDriver BiDi). */
-export const playwrightBrowser = (channel: FoundBrowser['channel']): string => (channel === 'firefox' ? 'moz-firefox' : channel);
+export const BROWSER_CHANNELS = ['chrome', 'msedge'] as const satisfies readonly FoundBrowser['channel'][];
 
 /** Where each browser is installed, for all users or for this user only. */
 function candidates(channel: FoundBrowser['channel']): string[] {
@@ -72,7 +76,6 @@ function candidates(channel: FoundBrowser['channel']): string[] {
     const rel = {
       chrome: join('Google', 'Chrome', 'Application', 'chrome.exe'),
       msedge: join('Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      firefox: join('Mozilla Firefox', 'firefox.exe'),
     }[channel];
     return roots.map((r) => join(r, rel));
   }
@@ -80,24 +83,22 @@ function candidates(channel: FoundBrowser['channel']): string[] {
     const app = {
       chrome: 'Google Chrome.app/Contents/MacOS/Google Chrome',
       msedge: 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      firefox: 'Firefox.app/Contents/MacOS/firefox',
     }[channel];
     return [join('/Applications', app), join(homedir(), 'Applications', app)];
   }
   return {
     chrome: ['/opt/google/chrome/chrome', '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome'],
     msedge: ['/opt/microsoft/msedge/msedge', '/usr/bin/microsoft-edge-stable', '/usr/bin/microsoft-edge'],
-    firefox: ['/usr/lib/firefox/firefox', '/usr/bin/firefox', '/snap/bin/firefox', '/opt/firefox/firefox'],
   }[channel];
 }
 
 /** Installed browsers: each channel's executable, or null. */
 export function installedBrowsers(): Record<FoundBrowser['channel'], string | null> {
   const find = (c: FoundBrowser['channel']) => candidates(c).find((p) => existsSync(p)) ?? null;
-  return { chrome: find('chrome'), msedge: find('msedge'), firefox: find('firefox') };
+  return { chrome: find('chrome'), msedge: find('msedge') };
 }
 
-/** The browser to start: the chosen one; for auto, or when the chosen one is missing, Chrome, then Edge, then Firefox. */
+/** The browser to start: the chosen one; for auto, or when the chosen one is missing, Chrome, then Edge. */
 export function findBrowser(choice: BrowserChoice = 'auto'): FoundBrowser | null {
   const have = installedBrowsers();
   const order: FoundBrowser['channel'][] = choice === 'auto' ? [...BROWSER_CHANNELS] : [choice, ...BROWSER_CHANNELS.filter((c) => c !== choice)];
@@ -113,6 +114,100 @@ export function browserUnavailable(): 'package' | 'no_browser' | null {
   if (!browserCli()) return 'package';
   if (!findBrowser()) return 'no_browser';
   return null;
+}
+
+/** Playwright's extension (Chrome Web Store), which lets Playwright MCP drive the user's running Chrome or Edge. */
+export const PLAYWRIGHT_EXTENSION_ID = 'mmlmfjhmonkocbjadbfplnigmagldckm';
+export const PLAYWRIGHT_EXTENSION_URL = `https://chromewebstore.google.com/detail/${PLAYWRIGHT_EXTENSION_ID}`;
+const BROWSER_LABEL: Record<FoundBrowser['channel'], string> = { chrome: 'Google Chrome', msedge: 'Microsoft Edge' };
+
+/** A profile of the user's own Chrome or Edge. */
+export interface BrowserProfile {
+  browser: FoundBrowser['channel'];
+  /** Profile folder, e.g. "Default" or "Profile 1" (what Playwright's --profile-dir-name takes). */
+  dir: string;
+  /** The name the browser shows for it. */
+  name: string;
+  /** Playwright's extension is installed in it. */
+  extension: boolean;
+}
+
+/** The user's own browser data folder for each browser. */
+function userDataDir(channel: FoundBrowser['channel'], env: NodeJS.ProcessEnv, home: string): string | null {
+  if (process.platform === 'win32') {
+    if (!env.LOCALAPPDATA) return null;
+    return join(env.LOCALAPPDATA, ...(channel === 'chrome' ? ['Google', 'Chrome'] : ['Microsoft', 'Edge']), 'User Data');
+  }
+  if (process.platform === 'darwin') return join(home, 'Library', 'Application Support', channel === 'chrome' ? join('Google', 'Chrome') : 'Microsoft Edge');
+  return join(home, '.config', channel === 'chrome' ? 'google-chrome' : 'microsoft-edge');
+}
+
+/**
+ * The profiles of the user's Chrome and Edge, from each browser's profile list ("Local State"; only the folders and
+ * names are read), and whether Playwright's extension is installed in each.
+ */
+export function browserProfiles(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): BrowserProfile[] {
+  const out: BrowserProfile[] = [];
+  for (const browser of BROWSER_CHANNELS) {
+    const root = userDataDir(browser, env, home);
+    if (!root) continue;
+    let cache: Record<string, unknown> = {};
+    try {
+      const state = JSON.parse(readFileSync(join(root, 'Local State'), 'utf8'));
+      const c = state?.profile?.info_cache;
+      if (c && typeof c === 'object') cache = c;
+    } catch {
+      continue;
+    }
+    for (const [dir, info] of Object.entries(cache)) {
+      if (!dir || dir.includes('/') || dir.includes('\\') || dir === '.' || dir === '..') continue;
+      const name = info && typeof info === 'object' && typeof (info as { name?: unknown }).name === 'string' ? (info as { name: string }).name : dir;
+      out.push({ browser, dir, name, extension: existsSync(join(root, dir, 'Extensions', PLAYWRIGHT_EXTENSION_ID)) });
+    }
+  }
+  return out;
+}
+
+/** Starts a browser: the executable and its arguments. */
+export type LaunchBrowser = (exe: string, args: string[]) => void;
+
+const launchDetached: LaunchBrowser = (exe, args) => {
+  const child = spawn(exe, args, { stdio: 'ignore', detached: true });
+  child.on('error', () => {});
+  child.unref();
+};
+
+/**
+ * Opens the Web Store page of Playwright's extension in that profile of the user's Chrome or Edge (a running browser
+ * opens it in a new tab), where the user adds it.
+ */
+export function openExtensionStore(browser: FoundBrowser['channel'], dir: string, launch: LaunchBrowser = launchDetached, profiles: () => BrowserProfile[] = () => browserProfiles()): void {
+  const exe = installedBrowsers()[browser];
+  if (!exe) throw new Error(`${BROWSER_LABEL[browser]} is not installed on this computer`);
+  if (!profiles().some((p) => p.browser === browser && p.dir === dir)) throw new Error(`no ${BROWSER_LABEL[browser]} profile "${dir}"`);
+  launch(exe, [`--profile-directory=${dir}`, PLAYWRIGHT_EXTENSION_URL]);
+}
+
+/** Which browser a member's browser tools drive: Harness Team's own, or a profile of the user's Chrome or Edge. */
+export type BrowserConnection = { kind: 'own' } | { kind: 'user'; browser: FoundBrowser['channel']; dir: string; name: string };
+
+export function connectionText(c: BrowserConnection): string {
+  return c.kind === 'own' ? 'Harness Team’s own browser' : `${BROWSER_LABEL[c.browser]}, profile “${c.name}” (${c.dir})`;
+}
+
+/** The browser_profiles answer. */
+export function profilesText(profiles: BrowserProfile[], current: BrowserConnection, installed: Record<FoundBrowser['channel'], string | null>): string {
+  const lines = [`Now: ${connectionText(current)}`, '', '- own: Harness Team’s own browser (its own profile; the user signs in there when needed)'];
+  for (const p of profiles) {
+    const state = !installed[p.browser]
+      ? `${BROWSER_LABEL[p.browser]} is not installed`
+      : p.extension
+        ? 'ready'
+        : `needs Playwright’s extension, which the user installs in this profile: ${PLAYWRIGHT_EXTENSION_URL}`;
+    lines.push(`- ${p.browser} "${p.dir}": “${p.name}” — ${state}`);
+  }
+  if (!profiles.length) lines.push('(no Chrome or Edge profile of the user found)');
+  return lines.join('\n');
 }
 
 /** The app's browser settings: one file in the data folder (the defaults when it is missing or unreadable). */
@@ -138,8 +233,25 @@ export class BrowserSettingsFile {
       browser: raw.browser === 'auto' || (BROWSER_CHANNELS as readonly unknown[]).includes(raw.browser) ? (raw.browser as BrowserChoice) : d.browser,
       fileUpload: typeof raw.fileUpload === 'boolean' ? raw.fileUpload : d.fileUpload,
       evaluate: typeof raw.evaluate === 'boolean' ? raw.evaluate : d.evaluate,
+      autoModes: typeof raw.autoModes === 'boolean' ? raw.autoModes : d.autoModes,
+      blockPrivate: typeof raw.blockPrivate === 'boolean' ? raw.blockPrivate : d.blockPrivate,
+      alwaysApps: Array.isArray(raw.alwaysApps)
+        ? raw.alwaysApps
+            .filter((a): a is AlwaysAllowedApp => !!a && typeof a === 'object' && typeof a.key === 'string' && !!a.key && typeof a.label === 'string')
+            .map((a) => ({ key: a.key, label: a.label }))
+        : [],
     };
     return this.cached;
+  }
+
+  /** A Codex app approval answered with "always allow" earlier (and not removed in the settings since). */
+  allowsApp(key: string): boolean {
+    return this.get().alwaysApps.some((a) => a.key === key);
+  }
+
+  allowApp(key: string, label: string): void {
+    const s = this.get();
+    if (!s.alwaysApps.some((a) => a.key === key)) this.set({ ...s, alwaysApps: [...s.alwaysApps, { key, label }] });
   }
 
   set(next: BrowserSettings): BrowserSettings {
@@ -147,7 +259,7 @@ export class BrowserSettingsFile {
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, JSON.stringify(next, null, 2));
     renameSync(tmp, this.file);
-    this.cached = { ...next };
+    this.cached = { ...next, alwaysApps: next.alwaysApps.map((a) => ({ ...a })) };
     return this.cached;
   }
 }
@@ -253,6 +365,21 @@ export function browserToolDefs(caps: MediaCaps, settings: Pick<BrowserSettings,
     },
     { name: 'browser_handle_dialog', description: 'Accept or dismiss a dialog of the page.', parameters: obj({ accept: { type: 'boolean' }, promptText: { type: 'string' } }, ['accept']) },
     { name: 'browser_close', description: 'Close the page.', parameters: obj({}) },
+    {
+      name: 'browser_profiles',
+      description:
+        'List the browsers the browser tools can drive: Harness Team’s own browser (the default) and the profiles of the user’s own Google Chrome and Microsoft Edge, where the user is signed in to their sites.',
+      parameters: obj({}),
+    },
+    {
+      name: 'browser_connect',
+      description:
+        'Choose the browser the browser tools drive: "own" for Harness Team’s own browser, or "chrome" / "msedge" with a profile folder from browser_profiles to use the user’s open browser, signed in as the user. On the next browser call that browser shows a Playwright page where the user picks the tab to share and allows it: tell the user.',
+      parameters: obj(
+        { browser: { type: 'string', enum: ['own', 'chrome', 'msedge'] }, profile: { type: 'string', description: 'Profile folder from browser_profiles, e.g. "Default" or "Profile 1"' } },
+        ['browser'],
+      ),
+    },
     ...extra,
   ];
 }
@@ -276,6 +403,8 @@ const ALLOWED_ARGS: Record<BrowserToolName, readonly string[]> = {
   browser_close: [],
   browser_file_upload: ['paths'],
   browser_evaluate: ['function', 'element', 'target'],
+  browser_profiles: [],
+  browser_connect: ['browser', 'profile'],
 };
 
 export function browserArgs(name: BrowserToolName, args: Record<string, unknown>): Record<string, unknown> {
@@ -296,9 +425,10 @@ export function browserArgs(name: BrowserToolName, args: Record<string, unknown>
  * - observe: reads the page that is open, or only changes tabs (runs without asking);
  * - navigate: opens a URL (asks for that site);
  * - act: clicks, types, fills, runs JavaScript or answers a dialog on the page that is open (asks for that page's site);
- * - upload: sends files of this computer to the page that is open (asks every time, whatever was allowed before).
+ * - upload: sends files of this computer to the page that is open (asks every time, whatever was allowed before);
+ * - connect: switches to the user's own Chrome or Edge (asks; switching back to Harness Team's browser does not).
  */
-export type BrowserCallKind = { kind: 'observe' } | { kind: 'navigate'; url: string } | { kind: 'act' } | { kind: 'upload' };
+export type BrowserCallKind = { kind: 'observe' } | { kind: 'navigate'; url: string } | { kind: 'act' } | { kind: 'upload' } | { kind: 'connect' };
 
 export function browserCallKind(name: BrowserToolName, args: Record<string, unknown>): BrowserCallKind {
   switch (name) {
@@ -317,6 +447,8 @@ export function browserCallKind(name: BrowserToolName, args: Record<string, unkn
       return { kind: 'act' };
     case 'browser_file_upload':
       return { kind: 'upload' };
+    case 'browser_connect':
+      return args.browser === 'own' ? { kind: 'observe' } : { kind: 'connect' };
     default:
       return { kind: 'observe' };
   }
@@ -423,6 +555,19 @@ export interface BrowserPlan {
   options: ApprovalDecision[];
 }
 
+/** The profile browser_connect asks for, checked: installed browser, known profile, extension present. */
+function connectTarget(args: Record<string, unknown>, profiles: () => BrowserProfile[]): BrowserProfile {
+  const browser = args.browser;
+  if (browser !== 'chrome' && browser !== 'msedge') throw new Error('browser must be "own", "chrome" or "msedge"');
+  if (!installedBrowsers()[browser]) throw new Error(`${BROWSER_LABEL[browser]} is not installed on this computer`);
+  const want = typeof args.profile === 'string' ? args.profile.trim() : '';
+  const mine = profiles().filter((p) => p.browser === browser);
+  const found = want ? (mine.find((p) => p.dir === want) ?? mine.find((p) => p.name.toLowerCase() === want.toLowerCase())) : mine.length === 1 ? mine[0] : undefined;
+  if (!found) throw new Error(want ? `no ${BROWSER_LABEL[browser]} profile "${want}"; call browser_profiles to see them` : 'name the profile: call browser_profiles to see them');
+  if (!found.extension) throw new Error(`Playwright’s extension is not installed in that profile; ask the user to install it there (${PLAYWRIGHT_EXTENSION_URL}) and try again`);
+  return found;
+}
+
 /**
  * Checks one browser call against the browser settings (upload, page JavaScript), the URL rules and the upload rules,
  * and words its approval card in `lang`. Throws a message for the model.
@@ -430,13 +575,35 @@ export interface BrowserPlan {
 export function planBrowserCall(
   name: BrowserToolName,
   raw: Record<string, unknown>,
-  ctx: { pageUrl: string | null; pageHost: string | null; workDir: string | null; dataDir: string; allowPrivate: boolean; lang: AgentLanguage; prefs: BrowserSettings },
+  ctx: {
+    pageUrl: string | null;
+    pageHost: string | null;
+    workDir: string | null;
+    dataDir: string;
+    allowPrivate: boolean;
+    lang: AgentLanguage;
+    prefs: BrowserSettings;
+    /** The user's Chrome / Edge profiles (browserProfiles()), for browser_connect. */
+    profiles?: () => BrowserProfile[];
+  },
 ): BrowserPlan {
   const zh = ctx.lang === 'zh';
   if (name === 'browser_file_upload' && !ctx.prefs.fileUpload) throw new Error('file upload is turned off in the browser settings');
   if (name === 'browser_evaluate' && !ctx.prefs.evaluate) throw new Error('page JavaScript is turned off in the browser settings');
   const args = browserArgs(name, raw);
   const kind = browserCallKind(name, args);
+  if (name === 'browser_connect') {
+    if (args.browser === 'own') return { args: { browser: 'own' }, kind, host: null, title: name, detail: '', shown: '', reason: '', options: ['allow', 'deny'] };
+    const p = connectTarget(args, ctx.profiles ?? (() => browserProfiles()));
+    args.browser = p.browser;
+    args.profile = p.dir;
+    args.name = p.name;
+    const label = `${BROWSER_LABEL[p.browser]} · ${p.name}`;
+    const reason = zh
+      ? `连接你已打开的 ${BROWSER_LABEL[p.browser]}（个人资料「${p.name}」）：成员会以你在这个浏览器里的登录身份打开网站和操作。连接时浏览器里会让你选择要共享的标签页并允许`
+      : `Connect to your open ${BROWSER_LABEL[p.browser]} (profile “${p.name}”): the member opens sites and acts on them signed in as you. The browser asks you to pick the tab to share and allow it`;
+    return { args, kind, host: null, title: `${name} ${label}`, detail: label, shown: label, reason, options: ['allow', 'deny'] };
+  }
   let uploads: UploadFile[] = [];
   if (kind.kind === 'upload') {
     uploads = prepareUploads(args.paths, ctx.workDir, ctx.dataDir);
@@ -525,8 +692,9 @@ export function currentTabUrls(raw: string): string[] | null {
 
 /** Which pages of a call may reach the model. */
 export interface PageGate {
-  /** No approvals in this mode: only the local network is kept out. */
+  /** No approvals in this mode (BrowserSettings.autoModes): any page may go to the model, within allowPrivate. */
   fullAccess: boolean;
+  /** This computer and the local network may be reached (BrowserSettings.blockPrivate off). */
   allowPrivate: boolean;
   /** The site the user allowed for this call (opened, or acted on), if any. */
   approvedHost: string | null;
@@ -537,7 +705,7 @@ export interface PageGate {
 /**
  * Why the page the tab shows may not go to the model, or null. The tab may have left the site that was allowed: a
  * redirect, a script, a link. Its page then goes to the model only when it is the site allowed for this call, the
- * page already shown, or a site allowed for the session; never this computer or the local network.
+ * page already shown, or a site allowed for the session; this computer and the local network only when allowPrivate.
  */
 export async function pageRefusal(urls: string[], gate: PageGate, shownHost: string | null): Promise<string | null> {
   for (const raw of urls) {
@@ -575,6 +743,16 @@ export interface BrowserProcessOptions {
 
 const CALL_TIMEOUT_MS = 120_000;
 
+/**
+ * Playwright MCP's command line: Harness Team's own browser with its profile folder, or (userProfile) the user's own
+ * Chrome / Edge in that profile, through Playwright's extension (no profile folder of ours, never headless).
+ */
+export function playwrightArgs(cli: string, found: FoundBrowser, userProfile: string | null, profileDir: string | null, outDir: string, headless: boolean): string[] {
+  const common = ['--output-dir', outDir, '--no-webmcp', '--ignore-roots'];
+  if (userProfile !== null) return [cli, '--extension', '--browser', found.channel, '--executable-path', found.path, '--profile-dir-name', userProfile, ...common];
+  return [cli, '--browser', found.channel, '--executable-path', found.path, '--user-data-dir', profileDir!, ...common, ...(headless ? ['--headless'] : [])];
+}
+
 /** One Playwright MCP process. Started on the first call; the browser itself starts on the first page. */
 export class BrowserProcess {
   private rpc: JsonRpcProcess | null = null;
@@ -586,6 +764,10 @@ export class BrowserProcess {
   pageUrls: string[] | null = null;
   /** Host of the page whose content last went to the model. */
   private shownHost: string | null = null;
+  /** The browser the tools drive (browser_connect). */
+  connection: BrowserConnection = { kind: 'own' };
+  /** The user's own browser was just connected: the tab the user picks to share may go to the model. */
+  private userPicksTab = false;
   private readonly opts: BrowserProcessOptions;
 
   constructor(opts: BrowserProcessOptions) {
@@ -597,26 +779,17 @@ export class BrowserProcess {
     if (this.starting) return this.starting;
     this.starting = (async () => {
       const cli = browserCli();
-      const found = findBrowser(this.opts.choice());
+      const c = this.connection;
+      const found = c.kind === 'user' ? (installedBrowsers()[c.browser] ? { channel: c.browser, path: installedBrowsers()[c.browser]! } : null) : findBrowser(this.opts.choice());
       if (!cli) throw new RpcError('missing @playwright/mcp');
-      if (!found) throw new RpcError('no Google Chrome, Microsoft Edge or Mozilla Firefox found');
-      const profileDir = join(this.opts.profileRoot, found.channel);
-      mkdirSync(profileDir, { recursive: true });
+      if (!found) throw new RpcError('no Google Chrome or Microsoft Edge found');
       mkdirSync(this.opts.outDir, { recursive: true });
-      const args = [
-        cli,
-        '--browser',
-        playwrightBrowser(found.channel),
-        '--executable-path',
-        found.path,
-        '--user-data-dir',
-        profileDir,
-        '--output-dir',
-        this.opts.outDir,
-        '--no-webmcp',
-        '--ignore-roots',
-        ...(this.opts.headless ? ['--headless'] : []),
-      ];
+      let profileDir: string | null = null;
+      if (c.kind === 'own') {
+        profileDir = join(this.opts.profileRoot, found.channel);
+        mkdirSync(profileDir, { recursive: true });
+      }
+      const args = playwrightArgs(cli, found, c.kind === 'user' ? c.dir : null, profileDir, this.opts.outDir, !!this.opts.headless);
       // In the desktop app this process is Electron: run the script as plain Node.
       const env = { ...this.opts.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
       const rpc: JsonRpcProcess = new JsonRpcProcess(
@@ -659,6 +832,18 @@ export class BrowserProcess {
   }
 
   /** Reads the current tab again (when the browser runs). */
+  /**
+   * browser_connect: the next call starts Playwright on that browser. The running one stops (Harness Team's own
+   * window closes; the user's own browser stays open).
+   */
+  async connect(next: BrowserConnection): Promise<void> {
+    const same = JSON.stringify(next) === JSON.stringify(this.connection);
+    if (same) return;
+    await this.stop();
+    this.connection = next;
+    this.userPicksTab = next.kind === 'user';
+  }
+
   async readPage(signal: AbortSignal): Promise<void> {
     if (!this.rpc?.running) {
       this.pageUrls = null;
@@ -673,7 +858,7 @@ export class BrowserProcess {
    * may resolve there). Throws a message for the model.
    */
   async checkTarget(plan: BrowserPlan, allowPrivate: boolean): Promise<void> {
-    if (allowPrivate || plan.kind.kind === 'observe') return;
+    if (allowPrivate || plan.kind.kind === 'observe' || plan.kind.kind === 'connect') return;
     const urls = plan.kind.kind === 'navigate' ? [String(plan.args.url)] : (this.pageUrls ?? []);
     for (const raw of urls) {
       let u: URL;
@@ -693,11 +878,12 @@ export class BrowserProcess {
    * browser_tabs answers with the tab list itself.
    */
   async checkPage(name: BrowserToolName, r: BrowserResult, gate: PageGate, signal: AbortSignal): Promise<string | null> {
-    if (name === 'browser_close') {
+    if (name === 'browser_close' || name === 'browser_connect') {
       this.pageUrls = null;
       this.shownHost = null;
       return null;
     }
+    if (name === 'browser_profiles') return null;
     try {
       if (name === 'browser_tabs' && !r.isError) this.pageUrls = currentTabUrls(r.raw);
       else await this.readPage(signal);
@@ -705,12 +891,31 @@ export class BrowserProcess {
       this.shownHost = null;
       return `could not confirm which page is open (${e instanceof Error ? e.message : String(e)}); its content is withheld`;
     }
+    // The first page after connecting the user's browser is the tab the user picked to share.
+    if (this.userPicksTab && this.rpc?.running) {
+      this.userPicksTab = false;
+      if (!r.isError) this.shownHost = this.pageHost;
+    }
     const refusal = await pageRefusal(this.pageUrls ?? [], gate, this.shownHost);
     this.shownHost = refusal ? null : this.pageHost;
     return refusal;
   }
 
   async call(name: BrowserToolName, args: Record<string, unknown>, signal: AbortSignal): Promise<BrowserResult> {
+    const answer = (text: string): BrowserResult => ({ text, media: [], isError: false, raw: text });
+    if (name === 'browser_profiles') return answer(profilesText(browserProfiles(), this.connection, installedBrowsers()));
+    if (name === 'browser_connect') {
+      const next: BrowserConnection =
+        args.browser === 'chrome' || args.browser === 'msedge'
+          ? { kind: 'user', browser: args.browser, dir: String(args.profile), name: String(args.name ?? args.profile) }
+          : { kind: 'own' };
+      await this.connect(next);
+      return answer(
+        next.kind === 'own'
+          ? `Now using ${connectionText(next)}.`
+          : `Now using ${connectionText(next)}. On the next browser call, ${BROWSER_LABEL[next.browser]} shows Playwright’s page asking the user to pick the tab to share and allow it; ask the user to do that (the call waits up to 2 minutes).`,
+      );
+    }
     const rpc = await this.start();
     const aborted = new Promise<never>((_, reject) => {
       if (signal.aborted) reject(new RpcError('cancelled: the user stopped the turn'));
@@ -747,12 +952,17 @@ export class BrowserProcess {
     });
   }
 
-  async close(): Promise<void> {
+  /** Stops Playwright (the next call starts it again). */
+  private async stop(): Promise<void> {
     const rpc = this.rpc ?? (await this.starting?.catch(() => null)) ?? null;
     this.rpc = null;
     this.pageUrls = null;
     this.shownHost = null;
     await rpc?.close().catch(() => {});
+  }
+
+  async close(): Promise<void> {
+    await this.stop();
     try {
       rmSync(join(this.opts.outDir, 'uploads'), { recursive: true, force: true });
     } catch {

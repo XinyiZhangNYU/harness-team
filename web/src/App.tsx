@@ -19,9 +19,9 @@ type AuthState = 'checking' | 'ok' | 'denied';
 
 /**
  * How much of the app fits the window. Measured against Windows snap sizes: a full or 2/3-width window keeps the
- * three columns; a half-width one (~950–1280px) keeps the chat list and moves the members into a drawer; anything
- * narrower than 900px, or shorter than 620px (a window snapped to the top or bottom half), shows only the chat, with
- * the chat list and the members in drawers, as the Claude Code and Codex desktop apps do.
+ * three columns; a half-width one (~950–1280px) starts with the members hidden, and keeps them shown once the user opens
+ * them there; anything narrower than 900px, or shorter than 620px (a window snapped to the top or bottom half), shows
+ * only the chat, with the chat list and the members in drawers, as the Claude Code and Codex desktop apps do.
  */
 type LayoutMode = 'full' | 'medium' | 'compact';
 const COMPACT_QUERY = '(max-width: 899px), (max-height: 619px)';
@@ -49,17 +49,20 @@ function useLayoutMode(): LayoutMode {
 
 type Drawer = 'rooms' | 'members' | null;
 
-/** Side panels the user hid in the wide layouts (per window, localStorage). Drawers in smaller windows are unaffected. */
-type Collapsed = { rooms: boolean; members: boolean };
+/**
+ * Side panels the user hid in the wide layouts (per window, localStorage). The members panel is remembered separately
+ * for the full and the medium layout; the medium one starts hidden. Drawers in the compact layout are unaffected.
+ */
+type Collapsed = { rooms: boolean; members: boolean; membersMedium: boolean };
 const PANELS_KEY = 'ht.panels';
 
 function useCollapsedPanels(): [Collapsed, (which: keyof Collapsed, collapsed: boolean) => void] {
   const [c, setC] = useState<Collapsed>(() => {
     try {
       const v = JSON.parse(localStorage.getItem(PANELS_KEY) ?? 'null') as Partial<Collapsed> | null;
-      return { rooms: v?.rooms === true, members: v?.members === true };
+      return { rooms: v?.rooms === true, members: v?.members === true, membersMedium: v?.membersMedium !== false };
     } catch {
-      return { rooms: false, members: false };
+      return { rooms: false, members: false, membersMedium: true };
     }
   });
   const set = useCallback((which: keyof Collapsed, collapsed: boolean) => {
@@ -158,10 +161,11 @@ export function App() {
 
   // A drawer only exists in the smaller layouts; it closes when the chat changes or the window grows.
   const roomsDrawer = mode === 'compact';
-  const membersDrawer = mode !== 'full';
+  const membersDrawer = mode === 'compact';
+  const membersKey = mode === 'medium' ? 'membersMedium' : 'members';
   // A docked panel the user hid stays mounted (its dialogs and state survive) but takes no space.
   const roomsHidden = !roomsDrawer && collapsed.rooms;
-  const membersHidden = !membersDrawer && collapsed.members;
+  const membersHidden = !membersDrawer && collapsed[membersKey];
   useEffect(() => {
     if ((drawer === 'rooms' && !roomsDrawer) || (drawer === 'members' && !membersDrawer)) setDrawer(null);
   }, [drawer, roomsDrawer, membersDrawer]);
@@ -210,7 +214,7 @@ export function App() {
     } else if (id === 'toggle-members') {
       if (!hasRoom) return;
       if (membersDrawer) setDrawer((d) => (d === 'members' ? null : 'members'));
-      else setCollapsed('members', !collapsed.members);
+      else setCollapsed(membersKey, !collapsed[membersKey]);
     } else if (id === 'prev-room' || id === 'next-room') {
       if (!ordered.length) return;
       const i = ordered.findIndex((r) => r.id === state.currentRoomId);
@@ -253,7 +257,7 @@ export function App() {
   const drawerProps = (which: Exclude<Drawer, null>, enabled: boolean) =>
     enabled ? { className: `drawer drawer-${which}${drawer === which ? ' open' : ''}`, inert: drawer !== which } : {};
   const openRooms = roomsDrawer ? () => setDrawer('rooms') : roomsHidden ? () => setCollapsed('rooms', false) : undefined;
-  const openMembers = membersDrawer ? () => setDrawer('members') : membersHidden ? () => setCollapsed('members', false) : undefined;
+  const openMembers = membersDrawer ? () => setDrawer('members') : membersHidden ? () => setCollapsed(membersKey, false) : undefined;
   const columns = [
     roomsDrawer || roomsHidden ? null : mode === 'full' ? '248px' : '232px',
     'minmax(0, 1fr)',
@@ -327,7 +331,7 @@ export function App() {
             onOpenMember={(agentId) => {
               setOpenMember((o) => ({ agentId, n: (o?.n ?? 0) + 1 }));
               if (membersDrawer) setDrawer('members');
-              else if (membersHidden) setCollapsed('members', false);
+              else if (membersHidden) setCollapsed(membersKey, false);
             }}
             onSend={async (body, clientMessageId, attachmentIds, steer, quotedFrom) =>
               (await api.postMessage(room.id, body, clientMessageId, attachmentIds, steer, quotedFrom)).queued ?? []
@@ -361,7 +365,7 @@ export function App() {
         >
           <MembersPanel
             onClose={membersDrawer ? () => setDrawer(null) : undefined}
-            onCollapse={membersDrawer ? undefined : () => setCollapsed('members', true)}
+            onCollapse={membersDrawer ? undefined : () => setCollapsed(membersKey, true)}
             room={room}
             members={members}
             allAgents={Object.values(state.agents)}

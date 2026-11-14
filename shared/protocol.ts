@@ -397,6 +397,26 @@ export const PERMISSION_MODES: Record<RuntimeKind, readonly PermissionMode[]> = 
 export const RISKY_PERMISSION_MODES: readonly PermissionMode[] = ['bypassPermissions', 'full-access', 'skip-permissions', 'yolo', 'autopilot'];
 /** Version of the warning shown before a risky mode is chosen; a new text gets a new version. */
 export const PERMISSION_WARNING_VERSION = 'perm-skip-2026-11-08';
+/** Modes in which the runtime's own reviewer or classifier decides instead of the user (Claude / Antigravity / Kimi auto, Codex auto-review). */
+export const AUTO_PERMISSION_MODES: readonly PermissionMode[] = ['auto', 'auto-review'];
+
+/** How a member's permission mode treats Harness Team's browser approvals (BrowserSettings.autoModes). */
+export type BrowserApprovalMode = 'ask' | 'auto' | 'full';
+export function browserApprovalMode(mode: PermissionMode | null | undefined): BrowserApprovalMode {
+  if (mode && RISKY_PERMISSION_MODES.includes(mode)) return 'full';
+  if (mode && AUTO_PERMISSION_MODES.includes(mode)) return 'auto';
+  return 'ask';
+}
+
+/**
+ * Whether a browser action must be approved by the user. With BrowserSettings.autoModes on, unrestricted modes never
+ * nor do auto modes (the harness's own auto reviewer judges the call, as with its other tools; uploads stay subject to
+ * BrowserSettings.fileUpload); off, every mode asks. Reading the open page never asks.
+ */
+export function browserActionAsks(mode: BrowserApprovalMode, autoModes: boolean, kind: 'observe' | 'navigate' | 'act' | 'upload' | string): boolean {
+  if (kind === 'observe') return false;
+  return !autoModes || mode === 'ask';
+}
 
 /** The permission mode the native runtime itself last reported for this agent. */
 export interface AgentPermissionReport {
@@ -771,9 +791,11 @@ export type ApprovalAnswers = Record<string, ApprovalAnswerValue>;
  * allow = this request only; allow_session = the runtime's own session-scoped approval (Codex acceptForSession; for
  * chat members: this exact command, or this file, for the rest of the session); allow_prefix = chat members: commands
  * that start with the request's `prefix` for the rest of the session; allow_all_edits = chat members: every file write
- * for the rest of the session; deny = refuse (the turn continues and the agent may try something else).
+ * for the rest of the session; allow_always = Codex app approvals (Computer Use "Allow Codex to use Chrome?"): this app
+ * from now on, kept in the browser settings until removed there; deny = refuse (the turn continues and the agent may
+ * try something else).
  */
-export type ApprovalDecision = 'allow' | 'allow_session' | 'allow_prefix' | 'allow_all_edits' | 'deny';
+export type ApprovalDecision = 'allow' | 'allow_session' | 'allow_prefix' | 'allow_all_edits' | 'allow_always' | 'deny';
 
 /** Optional label an agent attaches via Team MCP. Informational only; it never grants anything. */
 export type MessageIntent = 'chat' | 'progress' | 'blocked' | 'help' | 'review';
@@ -1187,7 +1209,7 @@ export interface ChatMemberSettings {
   webSearch: boolean;
   /** fetch_url: GET requests Harness Team makes for the model, each approved by the user unless in full access. */
   webFetch: boolean;
-  /** Browser tools (Playwright MCP on the system Chrome, Edge or Firefox): opening a site and acting on it ask the user unless in full access. */
+  /** Browser tools (Playwright MCP on the system Chrome or Edge): opening a site and acting on it ask the user unless in full access. */
   browser: boolean;
   /** Tokens (all kinds) this member may use per local day; 0 = no limit. */
   dailyTokenLimit: number;
@@ -1294,25 +1316,44 @@ export interface ChatProvidersResponse {
 }
 
 /** Which browser chat members drive: auto = Chrome, else Edge. A chosen browser that is missing falls back to the other. */
-export type BrowserChoice = 'auto' | 'chrome' | 'msedge' | 'firefox';
+export type BrowserChoice = 'auto' | 'chrome' | 'msedge';
 
-/** App-wide browser settings of chat members. */
+/** An app a Codex member may use from now on ("Allow Codex to use Chrome?" answered with allow_always). */
+export interface AlwaysAllowedApp {
+  /** Connector, tool and parameters of the request (opaque). */
+  key: string;
+  /** What it is, for the settings list (e.g. "Computer Use: chrome"). */
+  label: string;
+}
+
+/** App-wide browser settings (Harness Team's browser, for chat and runtime members). */
 export interface BrowserSettings {
   browser: BrowserChoice;
-  /** browser_file_upload: send files of this computer to a page's file chooser (each upload approved unless in full access). */
+  /** browser_file_upload: send files of this computer to a page's file chooser (each upload approved unless skipped by autoModes). */
   fileUpload: boolean;
-  /** browser_evaluate: run JavaScript in the page (approved like a click unless in full access). */
+  /** browser_evaluate: run JavaScript in the page (approved like a click unless skipped by autoModes). */
   evaluate: boolean;
+  /**
+   * Members in an auto mode (AUTO_PERMISSION_MODES) or a mode without approvals (RISKY_PERMISSION_MODES, chat
+   * full-access) use the browser without asking, uploads included. Off: every mode asks.
+   */
+  autoModes: boolean;
+  /** Keep this computer (localhost, 127.0.0.1) and the local network (192.168.x.x, .local, ...) out of the browser and web fetch. */
+  blockPrivate: boolean;
+  /** Codex app approvals answered with "always allow". */
+  alwaysApps: AlwaysAllowedApp[];
 }
-export const DEFAULT_BROWSER_SETTINGS: BrowserSettings = { browser: 'auto', fileUpload: true, evaluate: false };
+export const DEFAULT_BROWSER_SETTINGS: BrowserSettings = { browser: 'auto', fileUpload: true, evaluate: false, autoModes: true, blockPrivate: false, alwaysApps: [] };
 
 export interface BrowserSettingsResponse {
   settings: BrowserSettings;
   /** Which browsers are installed. */
-  installed: { chrome: boolean; msedge: boolean; firefox: boolean };
+  installed: { chrome: boolean; msedge: boolean };
   /** The browser members get now (null: none). */
   using: Exclude<BrowserChoice, 'auto'> | null;
   unavailable: 'package' | 'no_browser' | null;
+  /** Profiles of the user's installed Chrome / Edge, and whether Playwright's extension is in each (browser_connect). */
+  profiles: { browser: Exclude<BrowserChoice, 'auto'>; dir: string; name: string; extension: boolean }[];
 }
 
 /**
