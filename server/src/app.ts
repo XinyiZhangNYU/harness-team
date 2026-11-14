@@ -39,12 +39,12 @@ import { TEAM_MCP_PATH, createTeamMcpHandler, runTeamTool, teamToolsFor } from '
 import { BROWSER_MCP_PATH, createBrowserMcpHandler } from './team/browser-mcp.ts';
 import { commandEnv } from './adapters/chat/coding-tools.ts';
 import { ChatAdapter, type ChatHost } from './adapters/chat/adapter.ts';
-import { BrowserSettingsFile, browserProfiles, browserUnavailable, findBrowser, installedBrowsers, openExtensionStore, type LaunchBrowser } from './adapters/chat/browser.ts';
+import { BrowserSettingsFile, browserProfiles, browserUnavailable, ExtensionTokens, findBrowser, installedBrowsers, openExtensionStore, type LaunchBrowser } from './adapters/chat/browser.ts';
 import { checkConnection, testModel } from './adapters/chat/call.ts';
 import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
 import { KeyFiles, type SecretBox } from './adapters/chat/secrets.ts';
 
-export const SERVER_VERSION = '0.16.1';
+export const SERVER_VERSION = '0.16.2';
 
 export interface AppOptions {
   /** 0 = pick a free port (tests). */
@@ -205,6 +205,7 @@ const BrowserSettingsSchema = z.object({
   alwaysApps: z.array(z.object({ key: z.string().min(1).max(4000), label: z.string().max(400) })).max(200),
 });
 const BrowserExtensionInstall = z.object({ browser: z.enum(['chrome', 'msedge']), dir: z.string().min(1).max(200) });
+const BrowserExtensionToken = BrowserExtensionInstall.extend({ token: z.string().max(1000).nullable() });
 
 const ChatMemberSchema = z
   .object({
@@ -323,6 +324,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   const registry = new AdapterRegistry();
   registry.register(new MockAdapter({ chunkDelayMs: opts.mockChunkDelayMs }));
   const browserSettings = new BrowserSettingsFile(opts.dataDir);
+  const extensionTokens = new ExtensionTokens(opts.dataDir, opts.secrets ?? null);
   const codexAlways = { allows: (key: string) => browserSettings.allowsApp(key), allow: (key: string, label: string) => browserSettings.allowApp(key, label) };
   if (opts.codex) registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, ...opts.codex }));
   if (opts.claude) registry.register(new ClaudeAdapter(opts.claude));
@@ -346,6 +348,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       browserSettings,
       browserHeadless: opts.chatBrowserHeadless,
       browserProtocolLog: opts.browserProtocolLog,
+      extensionTokens,
     }),
   );
   const browserSettingsResponse = (): BrowserSettingsResponse => {
@@ -356,7 +359,10 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       installed: { chrome: !!have.chrome, msedge: !!have.msedge },
       using: findBrowser(settings.browser)?.channel ?? null,
       unavailable: browserUnavailable(),
-      profiles: (opts.browserProfiles ?? browserProfiles)().filter((p) => !!have[p.browser]),
+      profiles: (opts.browserProfiles ?? browserProfiles)()
+        .filter((p) => !!have[p.browser])
+        .map((p) => ({ ...p, token: extensionTokens.has(p.browser, p.dir) })),
+      tokenStore: extensionTokens.available,
     };
   };
   for (const kind of ['codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot'] as const) {
@@ -485,6 +491,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     headless: opts.chatBrowserHeadless,
     protocolLog: opts.browserProtocolLog,
     auditLog: opts.teamMcpAuditLog,
+    extensionTokens,
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
@@ -724,6 +731,21 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
       }
       return sendJson(res, 200, { ok: true });
+    }
+    if (a === 'browser-extension' && b === 'token' && method === 'PUT') {
+      const { browser, dir, token } = BrowserExtensionToken.parse(await readJson(req));
+      if (!(opts.browserProfiles ?? browserProfiles)().some((p) => p.browser === browser && p.dir === dir)) throw new HttpError(400, L('没有这个浏览器个人资料', 'No such browser profile'));
+      if (token === null || !token.trim()) extensionTokens.remove(browser, dir);
+      else {
+        if (!extensionTokens.available) throw new HttpError(400, L('系统密钥库不可用，无法保存', 'The system key store is not available'));
+        try {
+          await extensionTokens.save(browser, dir, token);
+        } catch (e) {
+          const bad = e instanceof Error && e.message === 'not a Playwright extension token';
+          throw new HttpError(400, bad ? L('不是 Playwright 扩展的 token', 'Not a Playwright extension token') : e instanceof Error ? e.message : String(e));
+        }
+      }
+      return sendJson(res, 200, browserSettingsResponse());
     }
     if (a === 'browser-settings' && !b) {
       if (method === 'GET') return sendJson(res, 200, browserSettingsResponse());

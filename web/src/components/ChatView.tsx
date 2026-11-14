@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type { AgentWithStatus, AttachmentInfo, DeliveryInfo, Message, Room, RuntimeDescriptor, SteerSkip } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
-import { useAttachmentDrafts } from '../attachments.ts';
+import { ATTACH_FILES_EVENT, useAttachmentDrafts } from '../attachments.ts';
 import { usePrefs, useT } from '../i18n.tsx';
 import { sentHistory } from '../composer-logic.ts';
 import { Composer } from './Composer.tsx';
@@ -120,6 +120,16 @@ export function ChatView(props: {
   const listRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const attachments = useAttachmentDrafts(props.room.id, t, props.onError);
+  // "Attach to Message" on a cited file (the file's right-click menu in the desktop app).
+  const addAttachments = attachments.add;
+  useEffect(() => {
+    const onAttach = (e: Event) => {
+      const files = (e as CustomEvent<File[]>).detail;
+      if (Array.isArray(files) && files.length) addAttachments(files);
+    };
+    window.addEventListener(ATTACH_FILES_EVENT, onAttach);
+    return () => window.removeEventListener(ATTACH_FILES_EVENT, onAttach);
+  }, [addAttachments]);
   // Read only when ↑ is pressed (not on every streamed update of the message list).
   const messagesRef = useRef(props.messages);
   messagesRef.current = props.messages;

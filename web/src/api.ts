@@ -75,6 +75,9 @@ export const api = {
   setBrowserSettings: (s: BrowserSettings) => request<BrowserSettingsResponse>('PUT', '/api/browser-settings', s),
   /** Opens the Web Store page of Playwright's extension in that profile of the user's Chrome / Edge. */
   installBrowserExtension: (browser: 'chrome' | 'msedge', dir: string) => request<{ ok: true }>('POST', '/api/browser-extension/install', { browser, dir }),
+  /** Saves (null: removes) the token of Playwright's extension in that profile; the answer never includes it. */
+  setBrowserExtensionToken: (browser: 'chrome' | 'msedge', dir: string, token: string | null) =>
+    request<BrowserSettingsResponse>('PUT', '/api/browser-extension/token', { browser, dir, token }),
   session: () => request<{ ok: boolean; serverVersion: string }>('GET', '/api/session'),
   usage: (from: string | null) =>
     request<UsageSummary>('GET', `/api/usage${from ? `?from=${encodeURIComponent(from)}` : ''}`),

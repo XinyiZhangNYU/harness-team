@@ -46,21 +46,31 @@ export function parentPortSecretBox(port: Port): SecretBox {
   };
 }
 
-/** Encrypted keys, one file per provider in <dataDir>/secrets (never in the database, the repository or a log). */
+/**
+ * Encrypted keys, one file per provider in <dataDir>/secrets (never in the database, the repository or a log).
+ * `prefix` names the kind of key in the file name (chat provider keys: "chat").
+ */
 export class KeyFiles {
   private readonly dir: string;
+  private readonly prefix: string;
   private readonly cache = new Map<string, string>();
 
   readonly box: SecretBox | null;
 
-  constructor(dataDir: string, box: SecretBox | null) {
+  constructor(dataDir: string, box: SecretBox | null, prefix = 'chat') {
     this.box = box;
     this.dir = join(dataDir, 'secrets');
+    this.prefix = prefix;
   }
 
   private file(providerId: string): string {
     if (!/^[A-Za-z0-9_-]+$/.test(providerId)) throw new Error('invalid provider id');
-    return join(this.dir, `chat-${providerId}.bin`);
+    return join(this.dir, `${this.prefix}-${providerId}.bin`);
+  }
+
+  /** A key is saved for it (without decrypting it). */
+  has(providerId: string): boolean {
+    return this.cache.has(providerId) || existsSync(this.file(providerId));
   }
 
   async save(providerId: string, key: string): Promise<void> {

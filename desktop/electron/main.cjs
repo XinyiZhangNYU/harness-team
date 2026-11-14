@@ -12,7 +12,9 @@
 const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, safeStorage, screen, shell, Tray, utilityProcess } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 const { attachmentPath, canOpenDirectly, canOpenFolderDirectly, localFilePath } = require('./attachment-open.cjs');
+const { editorArgs, findEditors, looksLikeText } = require('./editors.cjs');
 const { readState, restoreBounds, writeState } = require('./window-state.cjs');
 const { keepAwakeWanted, readPrefs, writePrefs } = require('./prefs.cjs');
 const { createUpdater, launchInstaller } = require('./updater.cjs');
@@ -32,6 +34,10 @@ const CUSTOM_TITLE_BAR = process.platform === 'win32';
 const TITLE_BAR_HEIGHT = 36;
 /** Settings → close to the tray: Windows / Linux (on macOS closing the window already keeps the app running). */
 const CLOSE_TO_TRAY = process.platform !== 'darwin';
+/** Right-click on a cited file: "Copy Contents" is offered for text files up to this size. */
+const COPY_TEXT_MAX = 1024 * 1024;
+/** "Attach to Message": the attachment limit for files (shared/protocol.ts ATTACHMENT_LIMITS.fileBytes). */
+const ATTACH_MAX = 20 * 1024 * 1024;
 
 /** Same folder, as the platform's default file system compares names. */
 const samePath = (a, b) => (process.platform === 'win32' || process.platform === 'darwin' ? a.toLowerCase() === b.toLowerCase() : a === b);
@@ -285,6 +291,49 @@ function main() {
       e.preventDefault();
       if (/^https?:\/\//i.test(url) && !url.startsWith(origin + '/')) void shell.openExternal(url);
     });
+    // Right-click: Electron shows no menu of its own. An image gets "Copy Image", selected text "Copy", a text field the
+    // usual edit items. Places with their own menu (a cited file) stop the event in the page, so it does not come here.
+    win.webContents.on('context-menu', (_e, params) => {
+      const wc = win && win.webContents;
+      if (!wc) return;
+      const f = params.editFlags;
+      /** @type {Electron.MenuItemConstructorOptions[]} */
+      let items = [];
+      if (params.isEditable) {
+        items = [
+          { label: tr('剪切', 'Cut'), enabled: f.canCut, click: () => wc.cut() },
+          { label: tr('复制', 'Copy'), enabled: f.canCopy, click: () => wc.copy() },
+          { label: tr('粘贴', 'Paste'), enabled: f.canPaste, click: () => wc.paste() },
+          { type: 'separator' },
+          { label: tr('全选', 'Select All'), enabled: f.canSelectAll, click: () => wc.selectAll() },
+        ];
+      } else {
+        if (params.mediaType === 'image' && params.hasImageContents) {
+          const src = params.srcURL;
+          // Only the page's own images (attachments, avatars, previews drawn in the page).
+          const own = src.startsWith(origin + '/') || src.startsWith('data:image/') || src.startsWith(`blob:${origin}/`);
+          items.push({ label: tr('复制图片', 'Copy Image'), click: () => wc.copyImageAt(params.x, params.y) });
+          if (own) {
+            items.push({
+              label: tr('保存图片…', 'Save Image…'),
+              click: () => {
+                // The download asks where to save (no save path is set); the attachment's own name is the default.
+                const ses = wc.session;
+                const onDownload = (_ev, item) => {
+                  ses.removeListener('will-download', onDownload);
+                  item.setSaveDialogOptions({ title: tr('保存图片', 'Save Image'), defaultPath: path.join(app.getPath('downloads'), item.getFilename() || 'image.png') });
+                };
+                ses.on('will-download', onDownload);
+                wc.downloadURL(src);
+              },
+            });
+            items.push({ label: tr('添加到聊天', 'Add to Chat'), click: () => wc.send('ht:command', 'attach-image', src) });
+          }
+        }
+        if (params.selectionText.trim()) items.push({ label: tr('复制', 'Copy'), click: () => wc.copy() });
+      }
+      if (items.length) Menu.buildFromTemplate(items).popup({ window: win });
+    });
     // Ctrl+, opens Settings on Windows / Linux, where the menu item cannot show that shortcut (menu.cjs).
     if (process.platform !== 'darwin') {
       win.webContents.on('before-input-event', (e, input) => {
@@ -353,6 +402,147 @@ function main() {
       const from = event.senderFrame && event.senderFrame.url;
       return !!win && event.sender === win.webContents && !!from && from.startsWith(origin + '/');
     };
+    // Right-click on a file or folder a member cited: a native menu with what Claude Code and Codex offer there. Open
+    // (same rules as a click), open in an installed code editor (at the cited line) or, on Windows, another app the
+    // user picks, show it in its folder, copy its path or text, save a copy, attach it to the message being written.
+    // The path is checked as for ht:local-file; programs and scripts are never handed to "another app".
+    ipcMain.removeHandler('ht:local-file-menu');
+    ipcMain.handle('ht:local-file-menu', async (event, raw, rawLine) => {
+      if (!fromPage(event)) return { ok: false, error: 'denied' };
+      const p = localFilePath(raw);
+      if (!p) return { ok: false, error: 'missing' };
+      let st;
+      try {
+        st = fs.lstatSync(p);
+      } catch {
+        return { ok: false, error: 'missing' };
+      }
+      const folder = st.isDirectory();
+      const line = Number.isInteger(rawLine) && rawLine > 0 && rawLine < 1e9 ? rawLine : null;
+      let text = false;
+      if (!folder && st.size > 0 && st.size <= COPY_TEXT_MAX) {
+        try {
+          text = looksLikeText(fs.readFileSync(p));
+        } catch {
+          // not offered
+        }
+      }
+      await syncPageLang();
+      const direct = folder ? canOpenFolderDirectly(p) : canOpenDirectly(p);
+      const started = (child) =>
+        new Promise((resolve, reject) => {
+          child.once('spawn', () => {
+            child.unref();
+            resolve({ ok: true });
+          });
+          child.once('error', reject);
+        });
+      const openWith = [
+        ...findEditors().map((e) => ({
+          label: e.name,
+          run: () => started(spawn(e.command, editorArgs(e, p, folder ? null : line), { detached: true, stdio: 'ignore', env: { ...process.env, ...e.env } })),
+        })),
+        ...(process.platform === 'win32' && !folder && direct
+          ? [
+              { type: 'separator' },
+              {
+                label: tr('其他应用…', 'Choose Another App…'),
+                run: () => started(spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenWith.exe'), [p], { detached: true, stdio: 'ignore' })),
+              },
+            ]
+          : []),
+      ];
+      const items = [
+        {
+          label: tr('打开', 'Open'),
+          run: async () => {
+            if (direct) {
+              const err = await shell.openPath(p);
+              if (!err) return { ok: true, revealed: false };
+              log.write(`[shell] open cited file failed: ${err}`);
+            }
+            shell.showItemInFolder(p);
+            return { ok: true, revealed: true };
+          },
+        },
+        ...(openWith.length ? [{ label: tr('打开方式', 'Open With'), submenu: openWith }] : []),
+        {
+          label:
+            process.platform === 'darwin'
+              ? tr('在访达中显示', 'Show in Finder')
+              : process.platform === 'win32'
+                ? tr('在资源管理器中显示', 'Show in Explorer')
+                : tr('在文件夹中显示', 'Show in Folder'),
+          run: () => {
+            shell.showItemInFolder(p);
+            return { ok: true };
+          },
+        },
+        { type: 'separator' },
+        {
+          label: tr('复制路径', 'Copy Path'),
+          run: () => {
+            clipboard.writeText(p);
+            return { ok: true };
+          },
+        },
+        ...(text
+          ? [
+              {
+                label: tr('复制文件内容', 'Copy Contents'),
+                run: async () => {
+                  clipboard.writeText((await fs.promises.readFile(p, 'utf8')).replace(/^\uFEFF/, ''));
+                  return { ok: true };
+                },
+              },
+            ]
+          : []),
+        ...(folder
+          ? []
+          : [
+              { type: 'separator' },
+              {
+                label: tr('另存为…', 'Save As…'),
+                run: async () => {
+                  const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('downloads'), path.basename(p)) });
+                  if (r.canceled || !r.filePath || samePath(path.resolve(r.filePath), p)) return { ok: true };
+                  await fs.promises.copyFile(p, r.filePath);
+                  return { ok: true };
+                },
+              },
+              ...(st.size > 0 && st.size <= ATTACH_MAX
+                ? [
+                    {
+                      label: tr('添加为附件', 'Attach to Message'),
+                      run: async () => ({ ok: true, attach: { name: path.basename(p), data: await fs.promises.readFile(p) } }),
+                    },
+                  ]
+                : []),
+            ]),
+      ];
+      return new Promise((resolve) => {
+        let picked = false;
+        const toMenu = (list) =>
+          list.map((it) => {
+            if (it.type === 'separator') return it;
+            if (it.submenu) return { label: it.label, submenu: toMenu(it.submenu) };
+            return {
+              label: it.label,
+              click: () => {
+                picked = true;
+                Promise.resolve()
+                  .then(it.run)
+                  .then(resolve, (e) => {
+                    log.write(`[shell] cited file menu: ${e && e.message ? e.message : e}`);
+                    resolve({ ok: false, error: 'failed' });
+                  });
+              },
+            };
+          });
+        // On some systems the menu reports closing before the click: a pick within half a second still counts.
+        Menu.buildFromTemplate(toMenu(items)).popup({ window: win, callback: () => setTimeout(() => !picked && resolve({ ok: true }), 500) });
+      });
+    });
     // The page reports what the application menu lists: its chats in sidebar order, the open one, that chat's project
     // folder and the UI language.
     ipcMain.removeAllListeners('ht:menu-state');

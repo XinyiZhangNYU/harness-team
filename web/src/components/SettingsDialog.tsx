@@ -337,6 +337,68 @@ function BrowserEntry(props: { buttonRef: Ref<HTMLButtonElement>; onOpen: () => 
 }
 
 /** Browser of API members: which browser, and the two tools the user may turn on or off. */
+/** The saved token of Playwright's extension in one profile: entered once, never shown again. */
+function ExtensionToken(props: {
+  profile: BrowserSettingsResponse['profiles'][number];
+  onSaved: (r: BrowserSettingsResponse) => void;
+  onError: (e: string | null) => void;
+}) {
+  const t = useT();
+  const p = props.profile;
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const put = (token: string | null) => {
+    setBusy(true);
+    props.onError(null);
+    api
+      .setBrowserExtensionToken(p.browser, p.dir, token)
+      .then(
+        (r) => {
+          setValue('');
+          props.onSaved(r);
+        },
+        (e) => props.onError(e instanceof Error ? e.message : String(e)),
+      )
+      .finally(() => setBusy(false));
+  };
+  if (p.token)
+    return (
+      <>
+        <span className="settings-list-state">{t('settings.browserTokenSaved')}</span>
+        <button type="button" disabled={busy} onClick={() => put(null)}>
+          {t('settings.browserTokenRemove')}
+        </button>
+      </>
+    );
+  return (
+    <>
+      <span className="settings-list-state">{t('settings.browserExtensionReady')}</span>
+      <form
+        className="token-field"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (value.trim()) put(value);
+        }}
+      >
+        <input
+          type="password"
+          className="mono"
+          autoComplete="off"
+          spellCheck={false}
+          aria-label={`${BROWSER_NAME[p.browser]} · ${p.name} · Token`}
+          placeholder="PLAYWRIGHT_MCP_EXTENSION_TOKEN"
+          value={value}
+          disabled={busy}
+          onChange={(e) => setValue(e.target.value)}
+        />
+        <button type="submit" disabled={busy || !value.trim()}>
+          {t('settings.browserTokenSave')}
+        </button>
+      </form>
+    </>
+  );
+}
+
 function BrowserSettingsPage() {
   const t = useT();
   const { data, setData, error, setError } = useBrowserSettings();
@@ -414,7 +476,11 @@ function BrowserSettingsPage() {
                   {BROWSER_NAME[p.browser]} · {p.name}
                 </span>
                 {p.extension ? (
-                  <span className="settings-list-state">{t('settings.browserExtensionReady')}</span>
+                  data.tokenStore ? (
+                    <ExtensionToken profile={p} onSaved={setData} onError={setError} />
+                  ) : (
+                    <span className="settings-list-state">{t('settings.browserExtensionReady')}</span>
+                  )
                 ) : (
                   <button
                     type="button"

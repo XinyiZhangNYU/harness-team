@@ -786,6 +786,9 @@ button.choice.provider-row.disabled .choice-title { opacity: 0.6; }
 .settings-list li { display: flex; align-items: center; gap: 8px; }
 .settings-list li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .settings-list li > span.settings-list-state { flex: none; color: var(--muted); }
+.settings-list li:has(> .token-field) { flex-wrap: wrap; }
+.token-field { display: flex; gap: 6px; flex: 1 0 100%; min-width: 0; }
+.token-field input { flex: 1; min-width: 0; }
 .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px 16px; }
 .model-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .model-list li { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 2px 4px; border-radius: 6px; font-size: 13px; }

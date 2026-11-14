@@ -9,6 +9,7 @@ import { type AgentLanguage, type AlwaysAllowedApp, type ApprovalDecision, DEFAU
 import { checkUrl, FetchError, privateHost } from './web-fetch.ts';
 import { JsonRpcProcess, RpcError } from '../codex/rpc.ts';
 import type { MediaCaps } from './project-tools.ts';
+import { KeyFiles, type SecretBox } from './secrets.ts';
 import type { ToolDef, ToolMedia } from './wire.ts';
 
 /**
@@ -188,6 +189,57 @@ export function openExtensionStore(browser: FoundBrowser['channel'], dir: string
   launch(exe, [`--profile-directory=${dir}`, PLAYWRIGHT_EXTENSION_URL]);
 }
 
+/**
+ * The token of Playwright's extension in one profile, as the user pastes it from the extension's connect page: the
+ * token alone or the whole PLAYWRIGHT_MCP_EXTENSION_TOKEN=... line. Throws when it does not look like one.
+ */
+export function parseExtensionToken(raw: string): string {
+  const token = raw
+    .trim()
+    .replace(/^(?:export\s+|set\s+|\$env:)?PLAYWRIGHT_MCP_EXTENSION_TOKEN\s*=\s*/i, '')
+    .replace(/^(["'])(.*)\1$/s, '$2')
+    .replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9_-]{16,256}$/.test(token)) throw new Error('not a Playwright extension token');
+  return token;
+}
+
+/**
+ * Tokens of Playwright's extension, one per profile of the user's Chrome / Edge, encrypted with the system key store
+ * like chat provider keys. Given to Playwright MCP (PLAYWRIGHT_MCP_EXTENSION_TOKEN) when it connects to that profile,
+ * the extension connects without asking in the browser. Only whether a profile has one is shown, never the token.
+ */
+export class ExtensionTokens {
+  private readonly files: KeyFiles;
+
+  constructor(dataDir: string, box: SecretBox | null) {
+    this.files = new KeyFiles(dataDir, box, 'browser-extension');
+  }
+
+  private id(browser: FoundBrowser['channel'], dir: string): string {
+    return `${browser}-${Buffer.from(dir, 'utf8').toString('hex')}`;
+  }
+
+  get available(): boolean {
+    return !!this.files.box;
+  }
+
+  has(browser: FoundBrowser['channel'], dir: string): boolean {
+    return this.files.has(this.id(browser, dir));
+  }
+
+  save(browser: FoundBrowser['channel'], dir: string, raw: string): Promise<void> {
+    return this.files.save(this.id(browser, dir), parseExtensionToken(raw));
+  }
+
+  load(browser: FoundBrowser['channel'], dir: string): Promise<string | null> {
+    return this.files.load(this.id(browser, dir));
+  }
+
+  remove(browser: FoundBrowser['channel'], dir: string): void {
+    this.files.remove(this.id(browser, dir));
+  }
+}
+
 /** Which browser a member's browser tools drive: Harness Team's own, or a profile of the user's Chrome or Edge. */
 export type BrowserConnection = { kind: 'own' } | { kind: 'user'; browser: FoundBrowser['channel']; dir: string; name: string };
 
@@ -196,13 +248,20 @@ export function connectionText(c: BrowserConnection): string {
 }
 
 /** The browser_profiles answer. */
-export function profilesText(profiles: BrowserProfile[], current: BrowserConnection, installed: Record<FoundBrowser['channel'], string | null>): string {
+export function profilesText(
+  profiles: BrowserProfile[],
+  current: BrowserConnection,
+  installed: Record<FoundBrowser['channel'], string | null>,
+  tokenSaved: (p: BrowserProfile) => boolean = () => false,
+): string {
   const lines = [`Now: ${connectionText(current)}`, '', '- own: Harness Team’s own browser (its own profile; the user signs in there when needed)'];
   for (const p of profiles) {
     const state = !installed[p.browser]
       ? `${BROWSER_LABEL[p.browser]} is not installed`
       : p.extension
-        ? 'ready'
+        ? tokenSaved(p)
+          ? 'ready; connects without asking (token saved), in a new blank tab'
+          : 'ready'
         : `needs Playwright’s extension, which the user installs in this profile: ${PLAYWRIGHT_EXTENSION_URL}`;
     lines.push(`- ${p.browser} "${p.dir}": “${p.name}” — ${state}`);
   }
@@ -374,7 +433,7 @@ export function browserToolDefs(caps: MediaCaps, settings: Pick<BrowserSettings,
     {
       name: 'browser_connect',
       description:
-        'Choose the browser the browser tools drive: "own" for Harness Team’s own browser, or "chrome" / "msedge" with a profile folder from browser_profiles to use the user’s open browser, signed in as the user. On the next browser call that browser shows a Playwright page where the user picks the tab to share and allows it: tell the user.',
+        'Choose the browser the browser tools drive: "own" for Harness Team’s own browser, or "chrome" / "msedge" with a profile folder from browser_profiles to use the user’s open browser, signed in as the user. On the next browser call that browser shows a Playwright page where the user picks the tab to share and allows it: tell the user. A profile whose token is saved (browser_profiles) connects without asking, in a new blank tab.',
       parameters: obj(
         { browser: { type: 'string', enum: ['own', 'chrome', 'msedge'] }, profile: { type: 'string', description: 'Profile folder from browser_profiles, e.g. "Default" or "Profile 1"' } },
         ['browser'],
@@ -739,6 +798,10 @@ export interface BrowserProcessOptions {
   choice: () => BrowserChoice;
   headless?: boolean;
   protocolLog?: string;
+  /** The token of Playwright's extension in a profile of the user's browser (ExtensionTokens), when one is saved. */
+  extensionToken?: (browser: FoundBrowser['channel'], dir: string) => Promise<string | null>;
+  /** Whether such a token is saved (for browser_profiles), without reading it. */
+  extensionTokenSaved?: (browser: FoundBrowser['channel'], dir: string) => boolean;
 }
 
 const CALL_TIMEOUT_MS = 120_000;
@@ -791,7 +854,12 @@ export class BrowserProcess {
       }
       const args = playwrightArgs(cli, found, c.kind === 'user' ? c.dir : null, profileDir, this.opts.outDir, !!this.opts.headless);
       // In the desktop app this process is Electron: run the script as plain Node.
-      const env = { ...this.opts.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
+      const env: NodeJS.ProcessEnv = { ...this.opts.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
+      if (c.kind === 'user') {
+        // A saved token: the extension connects without asking in the browser (Playwright reads it from here only).
+        const token = await this.opts.extensionToken?.(c.browser, c.dir).catch(() => null);
+        if (token) env.PLAYWRIGHT_MCP_EXTENSION_TOKEN = token;
+      }
       const rpc: JsonRpcProcess = new JsonRpcProcess(
         process.execPath,
         args,
@@ -903,7 +971,8 @@ export class BrowserProcess {
 
   async call(name: BrowserToolName, args: Record<string, unknown>, signal: AbortSignal): Promise<BrowserResult> {
     const answer = (text: string): BrowserResult => ({ text, media: [], isError: false, raw: text });
-    if (name === 'browser_profiles') return answer(profilesText(browserProfiles(), this.connection, installedBrowsers()));
+    if (name === 'browser_profiles')
+      return answer(profilesText(browserProfiles(), this.connection, installedBrowsers(), (p) => !!this.opts.extensionTokenSaved?.(p.browser, p.dir)));
     if (name === 'browser_connect') {
       const next: BrowserConnection =
         args.browser === 'chrome' || args.browser === 'msedge'

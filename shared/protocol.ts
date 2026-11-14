@@ -1353,7 +1353,9 @@ export interface BrowserSettingsResponse {
   using: Exclude<BrowserChoice, 'auto'> | null;
   unavailable: 'package' | 'no_browser' | null;
   /** Profiles of the user's installed Chrome / Edge, and whether Playwright's extension is in each (browser_connect). */
-  profiles: { browser: Exclude<BrowserChoice, 'auto'>; dir: string; name: string; extension: boolean }[];
+  profiles: { browser: Exclude<BrowserChoice, 'auto'>; dir: string; name: string; extension: boolean; token: boolean }[];
+  /** Tokens of Playwright's extension can be saved (the desktop app's system key store). */
+  tokenStore: boolean;
 }
 
 /**

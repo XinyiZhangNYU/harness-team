@@ -12,6 +12,7 @@ import { SettingsDialog } from './components/SettingsDialog.tsx';
 import { UsageDialog } from './components/UsageDialog.tsx';
 import { usePrefs } from './i18n.tsx';
 import { saveDraft } from './composer-logic.ts';
+import { attachImage } from './attachments.ts';
 import { Icon } from './components/Icon.tsx';
 import { AvatarDefaultsContext } from './components/RuntimeBadge.tsx';
 
@@ -203,7 +204,9 @@ export function App() {
       if (el instanceof HTMLElement && el.closest('.sidebar .room-row')) el.blur();
       dispatch({ type: 'select', roomId });
     };
-    if (id === 'new-chat') setNewChatSignal((n) => n + 1);
+    if (id === 'attach-image') {
+      if (hasRoom && arg) void attachImage(arg);
+    } else if (id === 'new-chat') setNewChatSignal((n) => n + 1);
     else if (id === 'add-member') {
       if (hasRoom) setAddMember((n) => n + 1);
     } else if (id === 'settings') setShowSettings(true);

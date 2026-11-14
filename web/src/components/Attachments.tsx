@@ -1,6 +1,6 @@
 import { type ReactNode, useState } from 'react';
 import type { AttachmentInfo } from '../../../shared/protocol.ts';
-import { attachmentUrl, formatBytes, type DraftAttachment } from '../attachments.ts';
+import { ATTACH_FILES_EVENT, attachmentUrl, formatBytes, localFile, type DraftAttachment } from '../attachments.ts';
 import { citationLabel, citationPath, type FileCitation, looksLikeFolder } from '../file-citations.ts';
 import { useT } from '../i18n.tsx';
 import { Dialog } from './Dialog.tsx';
@@ -137,8 +137,32 @@ export function FileCitationChip({
       setNote(t('attach.failedOpen'));
     }
   };
+  const menu = window.harnessDesktop?.localFileMenu;
+  const onMenu = async () => {
+    setNote(null);
+    try {
+      const r = await menu!(target, citation.start);
+      if (!r.ok) setNote(r.error === 'missing' ? t('attach.missing') : t('attach.failedOpen'));
+      else if (r.attach) window.dispatchEvent(new CustomEvent<File[]>(ATTACH_FILES_EVENT, { detail: [localFile(r.attach.name, r.attach.data)] }));
+    } catch {
+      setNote(t('attach.failedOpen'));
+    }
+  };
   return (
-    <button type="button" className={`file-cite${note ? ' file-cite-failed' : ''}`} title={title} onClick={() => void act()}>
+    <button
+      type="button"
+      className={`file-cite${note ? ' file-cite-failed' : ''}`}
+      title={title}
+      onClick={() => void act()}
+      onContextMenu={
+        menu
+          ? (e) => {
+              e.preventDefault();
+              void onMenu();
+            }
+          : undefined
+      }
+    >
       <Icon name={icon} size={13} />
       {label}
     </button>

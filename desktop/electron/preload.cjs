@@ -25,6 +25,12 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
    * @param {string} filePath
    */
   localFile: (action, filePath) => ipcRenderer.invoke('ht:local-file', action === 'open' ? 'open' : 'reveal', String(filePath)),
+  /**
+   * The right-click menu of a cited file (a native menu, built and run by the main process); resolves when it closes.
+   * @param {string} filePath
+   * @param {number | null} line
+   */
+  localFileMenu: (filePath, line) => ipcRenderer.invoke('ht:local-file-menu', String(filePath), Number.isInteger(line) ? line : null),
   /** Height of the title bar the page draws (Windows; same value as main.cjs), 0 where the system draws it. */
   titleBarHeight: process.platform === 'win32' ? 36 : 0,
   /** @param {(id: string, arg: string | null) => void} listener @returns {() => void} */

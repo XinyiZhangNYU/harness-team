@@ -6,6 +6,7 @@ import { denyText } from '../adapters/types.ts';
 import {
   BrowserProcess,
   type BrowserSettingsFile,
+  type ExtensionTokens,
   browserToolDefs,
   browserUnavailable,
   isBrowserTool,
@@ -69,6 +70,8 @@ export interface BrowserMcpOptions {
   headless?: boolean;
   protocolLog?: string;
   auditLog?: string;
+  /** Saved tokens of Playwright's extension (browser_connect to a profile of the user's browser). */
+  extensionTokens?: ExtensionTokens;
 }
 
 interface Entry {
@@ -99,6 +102,8 @@ export function createBrowserMcpHandler(opts: BrowserMcpOptions) {
           choice: () => opts.settings.get().browser,
           headless: opts.headless,
           protocolLog: opts.protocolLog,
+          extensionToken: (browser, dir) => opts.extensionTokens?.load(browser, dir) ?? Promise.resolve(null),
+          extensionTokenSaved: (browser, dir) => !!opts.extensionTokens?.has(browser, dir),
         }),
         sites: new Set(),
       };

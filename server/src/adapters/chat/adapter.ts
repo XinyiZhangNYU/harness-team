@@ -59,6 +59,7 @@ import {
   type BrowserPlan,
   BrowserProcess,
   type BrowserSettingsFile,
+  type ExtensionTokens,
   browserToolDefs,
   browserUnavailable,
   type BrowserToolName,
@@ -118,6 +119,8 @@ export interface ChatAdapterOptions {
   browserHeadless?: boolean;
   /** Raw Playwright MCP protocol (JSONL), like the other runtimes' protocol logs. */
   browserProtocolLog?: string;
+  /** Saved tokens of Playwright's extension (browser_connect to a profile of the user's browser). */
+  extensionTokens?: ExtensionTokens;
 }
 
 const MAX_TOOLS = 40;
@@ -214,6 +217,8 @@ class ChatSession implements AgentSession {
         choice: () => this.opts.browserSettings.get().browser,
         headless: this.opts.browserHeadless,
         protocolLog: this.opts.browserProtocolLog,
+        extensionToken: (browser, dir) => this.opts.extensionTokens?.load(browser, dir) ?? Promise.resolve(null),
+        extensionTokenSaved: (browser, dir) => !!this.opts.extensionTokens?.has(browser, dir),
       });
     }
     return this.browserProcess;

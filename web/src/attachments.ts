@@ -31,6 +31,36 @@ export interface AttachmentDrafts {
 const IMAGE_TYPES = new Set<string>(IMAGE_MIME_TYPES);
 let seq = 0;
 
+/** Window event a cited file's "Attach to Message" sends (detail: File[]); the open chat's composer takes them. */
+export const ATTACH_FILES_EVENT = 'ht:attach-files';
+
+const IMAGE_EXT: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+
+/**
+ * "Add to Chat" on an image (the desktop window's right-click menu): its bytes go to the composer as an attachment,
+ * named after the image's alt text (an attachment's file name) when it has one.
+ */
+export async function attachImage(src: string): Promise<void> {
+  try {
+    const res = await fetch(src);
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const el = Array.from(document.images).find((i) => i.src === src);
+    const ext = /^image\/([a-z0-9]+)/i.exec(blob.type)?.[1]?.toLowerCase().replace('jpeg', 'jpg') ?? 'png';
+    const name = el?.alt.trim() || `image.${ext}`;
+    window.dispatchEvent(new CustomEvent<File[]>(ATTACH_FILES_EVENT, { detail: [new File([blob], name, blob.type ? { type: blob.type } : {})] }));
+  } catch {
+    // the image is gone or could not be read: nothing to add
+  }
+}
+
+/** A local file's bytes as a File for the composer; images get their type so they are sent as images. */
+export function localFile(name: string, data: Uint8Array): File {
+  const ext = /\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase() ?? '';
+  const type = IMAGE_EXT[ext] ?? '';
+  return new File([data as BlobPart], name, type && IMAGE_TYPES.has(type) ? { type } : {});
+}
+
 export function isImageFile(f: File): boolean {
   return IMAGE_TYPES.has(f.type);
 }
