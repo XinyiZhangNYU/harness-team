@@ -1156,6 +1156,7 @@ function AddMemberDialog(props: {
   const [busy, setBusy] = useState(false);
   const [canCreate, setCanCreate] = useState(false);
   const [defaultReply, setDefaultReply] = useState(props.firstMember);
+  const [worktree, setWorktree] = useState(false);
   const showNew = tab === 'new' || props.others.length === 0;
   const anyRunnable = props.runtimes.some((r) => (SHOW_MOCK || !r.isMock) && r.available);
   return (
@@ -1213,7 +1214,7 @@ function AddMemberDialog(props: {
             const added: AgentWithStatus[] = [];
             try {
               for (const a of picked) {
-                await api.addMember(props.room.id, a.id, defaultReply, true);
+                await api.addMember(props.room.id, a.id, defaultReply, true, worktree && !!a.workspace);
                 added.push(a);
               }
               props.onAdded(added);
@@ -1267,7 +1268,23 @@ function AddMemberDialog(props: {
         />
       )}
       {(anyRunnable || !showNew) && <DefaultReplyCheck checked={defaultReply} onChange={setDefaultReply} />}
+      {!showNew && picked.some((a) => a.workspace) && <WorktreeCheck checked={worktree} onChange={setWorktree} />}
     </Dialog>
+  );
+}
+
+/** A folder inside a member worktree made by Harness Team (`<repo>.ht-worktrees/<handle>`), as the server's projectDirOf sees it. */
+const inWorktree = (p: string | null) => !!p && /[^\\/]\.ht-worktrees[\\/][^\\/]/.test(p);
+
+/** The member's own Git worktree (new member; an existing one joining; or in the current chat). */
+function WorktreeCheck(props: { checked: boolean; onChange: (v: boolean) => void }) {
+  const t = useT();
+  return (
+    <label className="check">
+      <input type="checkbox" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} />
+      <span>{t('add.worktree')}</span>
+      <HelpTip text={t('add.worktreeHelp')} />
+    </label>
   );
 }
 
@@ -1581,13 +1598,7 @@ function NewAgentForm(props: {
       <details className="form-more">
         <summary>{t('add.more')}</summary>
         <LanguageField id="agent-lang" value={language} roomLanguage={props.room.agentLanguage} onChange={setLanguage} />
-        {needsWorkspace && (
-          <label className="check">
-            <input type="checkbox" checked={worktree} onChange={(e) => setWorktree(e.target.checked)} />
-            <span>{t('add.worktree')}</span>
-            <HelpTip text={t('add.worktreeHelp')} />
-          </label>
-        )}
+        {needsWorkspace && <WorktreeCheck checked={worktree} onChange={setWorktree} />}
         {isChat ? (
           <>
             <ChatSettingsFields value={chatSettings} model={chatModel} onChange={setChatSettings} />
@@ -1828,6 +1839,12 @@ function AgentDialog(props: {
   const [htBrowser, setHtBrowser] = useState(a.browser === true);
   const [defaultReply, setDefaultReply] = useState(props.defaultReply);
   const [folder, setFolder] = useState(props.roomWorkspace ?? '');
+  const [worktree, setWorktree] = useState(inWorktree(props.roomWorkspace));
+  // Saved (here or elsewhere): the fields show the folder the member now works in.
+  useEffect(() => {
+    setFolder(props.roomWorkspace ?? '');
+    setWorktree(inWorktree(props.roomWorkspace));
+  }, [props.roomWorkspace]);
   const [detail, setDetail] = useState<AgentDetailResponse | null>(null);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1847,8 +1864,9 @@ function AgentDialog(props: {
   const languageChanged = language !== (a.language ?? '');
   const defaultChanged = !!props.roomId && defaultReply !== props.defaultReply;
   const folderChanged = !!props.roomId && props.roomWorkspace !== null && folder.trim() !== props.roomWorkspace;
+  const worktreeChanged = !!props.roomId && props.roomWorkspace !== null && worktree !== inWorktree(props.roomWorkspace);
   const agentChanged = displayName.trim() !== a.displayName || configChanged || avatarChanged || languageChanged || browserChanged;
-  const dirty = agentChanged || defaultChanged || folderChanged;
+  const dirty = agentChanged || defaultChanged || folderChanged || worktreeChanged;
   const eff = a.effective;
   const reported = a.permission;
 
@@ -1860,6 +1878,7 @@ function AgentDialog(props: {
     try {
       if (defaultChanged) await api.setDefaultReply(props.roomId!, a.id, defaultReply);
       if (folderChanged) await api.setMemberWorkspace(props.roomId!, a.id, folder.trim() || null);
+      if (worktreeChanged) await api.setMemberWorktree(props.roomId!, a.id, worktree);
       const r = agentChanged
         ? await api.updateAgent(a.id, {
             ...(displayName.trim() !== a.displayName ? { displayName: displayName.trim() } : {}),
@@ -1926,7 +1945,12 @@ function AgentDialog(props: {
         </div>
         <LanguageField id="agent-edit-lang" value={language} roomLanguage={props.roomLanguage} onChange={setLanguage} />
         {props.roomId && <DefaultReplyCheck checked={defaultReply} onChange={setDefaultReply} />}
-        {props.roomId && props.roomWorkspace !== null && <WorkspacePicker value={folder} onChange={setFolder} />}
+        {props.roomId && props.roomWorkspace !== null && (
+          <>
+            <WorkspacePicker value={folder} onChange={setFolder} />
+            <WorktreeCheck checked={worktree} onChange={setWorktree} />
+          </>
+        )}
         {isChat ? (
           <>
             <ChatModelPicker

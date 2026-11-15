@@ -133,13 +133,22 @@ export const api = {
     request<RecentWorkspacesResponse>('GET', `/api/workspaces/recent${history ? '' : '?history=0'}`),
   listDirs: (path: string | null) =>
     request<DirListing>('GET', `/api/fs/dirs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
-  addMember: (roomId: string, agentId: string, defaultReply = false, inRoomFolder = false) =>
-    request('POST', `/api/rooms/${roomId}/members`, { agentId, ...(defaultReply ? { defaultReply } : {}), ...(inRoomFolder ? { inRoomFolder } : {}) }),
+  /** worktree: in this chat the member works in its own Git worktree of the folder it would use here. */
+  addMember: (roomId: string, agentId: string, defaultReply = false, inRoomFolder = false, worktree = false) =>
+    request('POST', `/api/rooms/${roomId}/members`, {
+      agentId,
+      ...(defaultReply ? { defaultReply } : {}),
+      ...(inRoomFolder ? { inRoomFolder } : {}),
+      ...(worktree ? { worktree } : {}),
+    }),
   setDefaultReply: (roomId: string, agentId: string, defaultReply: boolean) =>
     request<{ room: Room }>('PATCH', `/api/rooms/${roomId}/members/${agentId}`, { defaultReply }),
   /** The member's working folder in this chat; null = its own. */
   setMemberWorkspace: (roomId: string, agentId: string, workspace: string | null) =>
     request<{ room: Room }>('PATCH', `/api/rooms/${roomId}/members/${agentId}`, { workspace }),
+  /** The member's own Git worktree in this chat on or off (off: back to the repository). */
+  setMemberWorktree: (roomId: string, agentId: string, worktree: boolean) =>
+    request<{ room: Room }>('PATCH', `/api/rooms/${roomId}/members/${agentId}`, { worktree }),
   /** Every current member of the room, in the new order; the result also arrives as `members.reordered`. */
   reorderMembers: (roomId: string, agentIds: string[]) =>
     request<{ ok: true }>('PUT', `/api/rooms/${encodeURIComponent(roomId)}/members/order`, { agentIds }),

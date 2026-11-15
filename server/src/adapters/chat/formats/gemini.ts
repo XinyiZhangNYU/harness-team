@@ -144,6 +144,9 @@ export const gemini: WireFormat = {
     let finish: string | null = null;
     let blocked: string | null = null;
     let usage: Usage | null = null;
+    // The tier Gemini used (`priority` / `standard`) is in usageMetadata (checked 2026-11-14: a priority request on an
+    // account without it answered `standard` there, with no x-gemini-service-tier header).
+    let tier: string | null = null;
     // Search queries come as grounding metadata, or (search combined with functions) as server-side toolCall parts.
     const queries = new Set<string>();
     const searched = (q: unknown) => {
@@ -164,6 +167,7 @@ export const gemini: WireFormat = {
       if (fb?.blockReason) blocked = fb.blockReason;
       const u = j.usageMetadata as Record<string, unknown> | undefined;
       if (u) usage = geminiUsage(u);
+      if (typeof u?.serviceTier === 'string' && u.serviceTier) tier = u.serviceTier;
       const cand = (j.candidates as Record<string, unknown>[] | undefined)?.[0];
       if (!cand) continue;
       for (const p of ((cand.content as { parts?: Part[] } | undefined)?.parts ?? [])) {
@@ -222,6 +226,7 @@ export const gemini: WireFormat = {
       stop,
       stopDetail: stop === 'refusal' || stop === 'other' ? (blocked ?? finish ?? 'the stream ended without an answer') : null,
       usage,
+      tier,
       webSearches: queries.size,
     };
   },

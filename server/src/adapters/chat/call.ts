@@ -141,7 +141,7 @@ async function once(
     }
     try {
       const answer = await format.parse(events, hooks);
-      // Gemini reports the tier it used (priority / standard) only in a response header.
+      // A tier in a response header (Gemini) when the body did not report one.
       const tier = res.headers.get('x-gemini-service-tier');
       return answer.tier || !tier ? answer : { ...answer, tier };
     } catch (e) {

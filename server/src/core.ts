@@ -75,7 +75,7 @@ import { BROWSER_MCP_SERVER, TEAM_MCP_SERVER, type FolderPeer, buildEnvelope, bu
 import { projectDirOf } from './workspaces.ts';
 import { redactStrings, redactText, StreamRedactor } from './redact.ts';
 import { redactLocalized } from './message-copy.ts';
-import { pathKey, pathsOverlap, relativeInside } from './path-key.ts';
+import { pathKey, pathsOverlap, realPath, relativeInside } from './path-key.ts';
 import { nextRunAfter, normalizeRepeat } from './schedule.ts';
 import { isPlanRuntime } from './plan-usage.ts';
 
@@ -1213,7 +1213,7 @@ export class Core {
     return { agent: this.withStatus(agent), sessions };
   }
 
-  addMember(roomId: string, agentId: string, defaultReply = false, inRoomFolder = false): void {
+  addMember(roomId: string, agentId: string, defaultReply = false, inRoomFolder = false, worktree = false): void {
     if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
     const agent = this.store.getAgent(agentId);
     if (!agent) throw new CoreError(404, 'agent not found');
@@ -1226,7 +1226,16 @@ export class Core {
     const dir = before.projectDir;
     const project = ws ? projectDirOf(ws) : null;
     const elsewhere = inRoomFolder && !!project && !!dir && pathKey(project) !== pathKey(dir) && relativeInside(dir, project) === null;
-    const folder = elsewhere && existsSync(dir!) && statSync(dir!).isDirectory() && !this.overlapsDataDir(dir!) ? dir : null;
+    let folder = elsewhere && existsSync(dir!) && statSync(dir!).isDirectory() && !this.overlapsDataDir(dir!) ? dir : null;
+    // worktree: in this chat the member works in its own worktree of the folder it would use here (made, or reused).
+    if (worktree && !this.store.isMember(roomId, agentId)) {
+      if (!ws) throw new CoreError(400, L('@{handle} 没有工作目录', '@{handle} has no working folder', { handle: agent.handle }));
+      const base = folder ?? ws;
+      if (!isWorktreePath(base)) {
+        const made = createWorktree(base, agent.handle);
+        folder = pathKey(made) === pathKey(resolve(ws)) ? null : made;
+      }
+    }
     if (this.store.addMember(roomId, agentId, defaultReply, folder)) {
       this.bus.publish({ type: 'member.added', roomId, agentId });
       if (!dir && project && !this.overlapsDataDir(project)) {
@@ -1319,6 +1328,35 @@ export class Core {
     this.systemNotice(roomId, N('member.folder', { handle: agent.handle, path: next ?? agent.workspace }));
     await session?.close().catch(() => {});
     return room;
+  }
+
+  /**
+   * Turns the member's own Git worktree on or off in this chat. On: a worktree of the folder it works in here
+   * (`<repo>.ht-worktrees/<handle>` on branch `ht/<handle>`, made or reused) becomes its folder in this chat. Off: back to
+   * the repository (or to its own folder when that lies in it). Branch and worktree stay on disk either way. The
+   * folder change itself is setMemberWorkspace's (refused while it runs here; the session starts anew).
+   */
+  async setMemberWorktree(roomId: string, agentId: string, on: boolean): Promise<Room> {
+    if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
+    const agent = this.store.getAgent(agentId);
+    if (!agent || !this.store.isMember(roomId, agentId)) throw new CoreError(404, 'member not found');
+    if (!agent.workspace) throw new CoreError(400, L('@{handle} 没有工作目录', '@{handle} has no working folder', { handle: agent.handle }));
+    const cur = this.store.memberWorkspace(roomId, agentId) ?? agent.workspace;
+    if (isWorktreePath(cur) === on) return this.store.getRoom(roomId)!;
+    if (this.lanes.get(`${agentId}:${roomId}`)?.active) {
+      throw new CoreError(
+        409,
+        L('@{handle} 正在这个群聊中运行或等待工作目录，请等其停止后再改工作目录。', '@{handle} is running or waiting for a working folder in this chat; change its folder once it has stopped.', { handle: agent.handle }),
+      );
+    }
+    let target: string;
+    if (on) target = createWorktree(cur, agent.handle);
+    else {
+      const repo = projectDirOf(cur);
+      const own = agent.workspace;
+      target = !isWorktreePath(own) && (pathKey(resolve(own)) === pathKey(repo) || relativeInside(repo, own) !== null) ? own : repo;
+    }
+    return this.setMemberWorkspace(roomId, agentId, target);
   }
 
   /** Puts the room's members in the order given (the members panel's drag); the list must hold each member once. */
@@ -3734,13 +3772,16 @@ export function capActivityDetail(detail: string | null | undefined): string | n
 }
 
 
-/**
- * Creates `<repo-parent>/<repo-name>.ht-worktrees/<handle>` as a Git worktree on a new branch `ht/<handle>` from the
- * repository's current HEAD (uncommitted changes are not copied). Local Git only: nothing is pushed or merged.
- */
-
 /** A room's project folder: an existing absolute directory (it only groups rooms; nothing runs in it). */
 
+/** A folder inside a member worktree made by Harness Team (`<repo>.ht-worktrees/<handle>`). */
+const isWorktreePath = (p: string) => pathKey(projectDirOf(p)) !== pathKey(resolve(p));
+
+/**
+ * Creates `<repo-parent>/<repo-name>.ht-worktrees/<handle>` as a Git worktree on a new branch `ht/<handle>` from the
+ * repository's current HEAD (uncommitted changes are not copied), or reuses the member's existing worktree or branch.
+ * Local Git only: nothing is pushed or merged.
+ */
 function createWorktree(workspace: string, handle: string): string {
   const git = (args: string[], cwd: string) =>
     execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 30_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -3751,10 +3792,23 @@ function createWorktree(workspace: string, handle: string): string {
     throw new CoreError(400, L('工作目录不是 Git 仓库，无法创建 Worktree（git rev-parse 失败）：{error}', 'The working folder is not a Git repository, so no worktree can be created (git rev-parse failed): {error}', { error: errorText(e).split('\n')[0] }));
   }
   const path = join(dirname(root), `${basename(root)}.ht-worktrees`, handle);
+  // Turned on again in a chat (or in another chat of the same project): the member's worktree of this repository is reused.
+  const listed = git(['worktree', 'list', '--porcelain'], root)
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith('worktree '))
+    .map((l) => l.slice('worktree '.length));
+  if (listed.some((p) => pathKey(realPath(resolve(p))) === pathKey(realPath(path)))) return resolve(path);
   if (existsSync(path)) throw new CoreError(409, L('Worktree 目录已存在：{path}', 'The worktree folder already exists: {path}', { path }));
   const branch = `ht/${handle}`;
+  let branchExists = true;
   try {
-    git(['worktree', 'add', '-b', branch, path, 'HEAD'], root);
+    git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], root);
+  } catch {
+    branchExists = false;
+  }
+  try {
+    // The branch is kept when its worktree was removed: the member continues on it.
+    git(branchExists ? ['worktree', 'add', path, branch] : ['worktree', 'add', '-b', branch, path, 'HEAD'], root);
   } catch (e) {
     throw new CoreError(400, L('git worktree add 失败：{error}', 'git worktree add failed: {error}', { error: errorText(e).split('\n').slice(0, 3).join(' ') }));
   }

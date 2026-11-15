@@ -45,7 +45,7 @@ import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
 import { KeyFiles, type SecretBox } from './adapters/chat/secrets.ts';
 import { PlanUsageService } from './plan-usage.ts';
 
-export const SERVER_VERSION = '0.16.3';
+export const SERVER_VERSION = '0.16.4';
 
 export interface AppOptions {
   /** 0 = pick a free port (tests). */
@@ -244,11 +244,11 @@ const SaveChatModel = z
   .strict();
 const FIXED_AGENT_FIELDS = ['handle', 'runtimeKind', 'workspace', 'worktree', 'isMock', 'id', 'createdAt', 'providerId'];
 const SetAvatarDefault = z.object({ avatar: z.string().max(AGENT_AVATAR_MAX).regex(AGENT_AVATAR_RE).nullable() }).strict();
-const AddMember = z.object({ agentId: z.string(), defaultReply: z.boolean().optional(), inRoomFolder: z.boolean().optional() });
+const AddMember = z.object({ agentId: z.string(), defaultReply: z.boolean().optional(), inRoomFolder: z.boolean().optional(), worktree: z.boolean().optional() });
 const UpdateMember = z
-  .object({ defaultReply: z.boolean().optional(), workspace: z.string().max(1000).nullable().optional() })
+  .object({ defaultReply: z.boolean().optional(), workspace: z.string().max(1000).nullable().optional(), worktree: z.boolean().optional() })
   .strict()
-  .refine((b) => b.defaultReply !== undefined || b.workspace !== undefined, 'nothing to change');
+  .refine((b) => b.defaultReply !== undefined || b.workspace !== undefined || b.worktree !== undefined, 'nothing to change');
 const ReorderMembers = z.object({ agentIds: z.array(z.string()).max(1000) }).strict();
 const DecideApproval = z.object({ decision: z.enum(['allow', 'allow_session', 'allow_prefix', 'allow_all_edits', 'allow_always', 'deny']), answers: z.record(z.string(), z.unknown()).optional() });
 const ChooseSession = z.object({ choice: z.enum(['restore', 'retry', 'new']) });
@@ -608,7 +608,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     if (a === 'rooms' && b && c === 'members' && !d && method === 'POST') {
       const body = AddMember.parse(await readJson(req));
-      core.addMember(b, body.agentId, body.defaultReply === true, body.inRoomFolder === true);
+      core.addMember(b, body.agentId, body.defaultReply === true, body.inRoomFolder === true, body.worktree === true);
       return sendJson(res, 200, { ok: true });
     }
     if (a === 'rooms' && b && c === 'members' && d === 'order' && parts.length === 4 && method === 'PUT') {
@@ -618,6 +618,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     if (a === 'rooms' && b && c === 'members' && d && parts.length === 4 && method === 'PATCH') {
       const body = UpdateMember.parse(await readJson(req));
       let room = body.workspace !== undefined ? await core.setMemberWorkspace(b, d, body.workspace) : undefined;
+      // After a folder in the same request: the worktree is made from the new folder.
+      if (body.worktree !== undefined) room = await core.setMemberWorktree(b, d, body.worktree);
       if (body.defaultReply !== undefined) room = core.setDefaultReply(b, d, body.defaultReply);
       return sendJson(res, 200, { room: room! });
     }
