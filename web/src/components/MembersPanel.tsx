@@ -916,9 +916,8 @@ export function MembersPanel(props: {
                     )}
                   </span>
                   <span className="member-sub">
-                    <RuntimeBadge agent={a}>
-                      <MemberPlanRing agent={a} />
-                    </RuntimeBadge>
+                    <RuntimeBadge agent={a} />
+                    <MemberPlanRing agent={a} />
                     <span className="member-config">
                       {configSummary(a, t)}
                       {a.permissionMode && ` · ${a.permissionMode}`}

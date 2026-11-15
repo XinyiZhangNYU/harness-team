@@ -11,6 +11,7 @@ import { MessageItem } from './MessageItem.tsx';
 import { ActivityGroup } from './RuntimeEvents.tsx';
 import { RUNTIME_NAME } from './RuntimeBadge.tsx';
 import { ChangedFiles, collectTurnChanges } from './ChangedFiles.tsx';
+import { expandedFrom, type SeqRange, windowStart } from '../message-window.ts';
 
 /** Consecutive tool activities by the same member at least this long are folded into one group. */
 const FOLD_MIN = 3;
@@ -21,6 +22,7 @@ const closedMetered = new Map<string, string>();
 type Row = { kind: 'one'; message: Message } | { kind: 'group'; messages: Message[] };
 
 const rowHead = (r: Row): Message => (r.kind === 'group' ? r.messages[0]! : r.message);
+const rowRange = (r: Row): SeqRange => (r.kind === 'group' ? { first: r.messages[0]!.seq, last: r.messages[r.messages.length - 1]!.seq } : { first: r.message.seq, last: r.message.seq });
 const isRuntimeRow = (m: Message) => m.kind === 'activity' || m.kind === 'approval';
 
 /** A member's tool rows and approvals get its avatar once, where they follow a message from someone else. */
@@ -159,10 +161,22 @@ export function ChatView(props: {
     },
   };
 
+  // The rendered rows (message-window.ts): null renders the newest rows; a seq renders from the row holding it on.
+  const [from, setFrom] = useState<{ roomId: string; seq: number } | null>(null);
+  const fromSeq = from?.roomId === props.room.id ? from.seq : null;
+  const windowRef = useRef<{ start: number; ranges: SeqRange[] }>({ start: 0, ranges: [] });
+
   const onScroll = () => {
     const el = listRef.current;
     if (!el) return;
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    // At the newest message: only the newest rows again. Scrolled up: the rendered rows stay while new ones arrive.
+    const w = windowRef.current;
+    if (stickRef.current) {
+      if (fromSeq !== null) setFrom(null);
+    } else if (fromSeq === null && w.ranges[w.start]) {
+      setFrom({ roomId: props.room.id, seq: w.ranges[w.start]!.first });
+    }
   };
 
   // Another chat starts at its newest message (a layout effect, so it runs before the two below).
@@ -183,15 +197,27 @@ export function ChatView(props: {
     older.current = { roomId: props.room.id, loading: false, doneBefore: null };
     anchorRef.current = null;
   }
+  const keepAnchor = (el: HTMLElement) => {
+    const top = el.getBoundingClientRect().top;
+    const shown = Array.from(el.querySelectorAll<HTMLElement>('[data-seq]')).find((n) => n.getBoundingClientRect().bottom > top);
+    anchorRef.current = shown ? { seq: shown.dataset.seq!, offset: shown.getBoundingClientRect().top - top } : null;
+  };
   const loadOlder = () => {
     const el = listRef.current;
+    const w = windowRef.current;
+    // Loaded rows not rendered yet come first.
+    if (el && w.start > 0) {
+      keepAnchor(el);
+      setFrom({ roomId: props.room.id, seq: expandedFrom(w.ranges, w.start) });
+      return;
+    }
     const first = props.messages?.[0];
     const st = older.current;
     const load = props.onLoadOlder;
     if (!el || !first || !load || st.loading || (st.doneBefore !== null && first.seq <= st.doneBefore)) return;
-    const top = el.getBoundingClientRect().top;
-    const shown = Array.from(el.querySelectorAll<HTMLElement>('[data-seq]')).find((n) => n.getBoundingClientRect().bottom > top);
-    anchorRef.current = shown ? { seq: shown.dataset.seq!, offset: shown.getBoundingClientRect().top - top } : null;
+    keepAnchor(el);
+    // The page that comes is rendered whole.
+    if (fromSeq !== 0) setFrom({ roomId: props.room.id, seq: 0 });
     st.loading = true;
     load(first.seq)
       .then((more) => {
@@ -201,7 +227,11 @@ export function ChatView(props: {
         st.loading = false;
       });
   };
-  const firstSeq = props.messages?.[0]?.seq;
+  const rows = useMemo(() => groupRows(props.messages ?? []), [props.messages]);
+  const ranges = useMemo(() => rows.map(rowRange), [rows]);
+  const start = windowStart(ranges, fromSeq);
+  windowRef.current = { start, ranges };
+  const firstSeq = ranges[start]?.first;
   useLayoutEffect(() => {
     const a = anchorRef.current;
     const el = listRef.current;
@@ -218,7 +248,11 @@ export function ChatView(props: {
     const f = props.focusApproval;
     if (!f || f.n === focusedRef.current) return;
     const card = listRef.current?.querySelector<HTMLElement>(`.approval[data-seq="${f.seq}"]`);
-    if (!card) return;
+    if (!card) {
+      // Loaded but above the rendered rows: rendered from there.
+      if (firstSeq !== undefined && f.seq < firstSeq && props.messages?.some((m) => m.seq === f.seq)) setFrom({ roomId: props.room.id, seq: f.seq });
+      return;
+    }
     focusedRef.current = f.n;
     stickRef.current = false;
     card.scrollIntoView({ block: 'center' });
@@ -239,7 +273,6 @@ export function ChatView(props: {
     }
     return map;
   }, [props.deliveries]);
-  const rows = useMemo(() => groupRows(props.messages ?? []), [props.messages]);
   // Where a message without an @mention goes (as the server routes it): the room's one default responder, else the
   // member that last posted a chat message. Several default responders: none (a command goes to one member).
   const defaultMemberId = useMemo(() => {
@@ -284,7 +317,7 @@ export function ChatView(props: {
       onErrorNow.current(err);
     }
   }, []);
-  // A queued message of the user's can be added to the running turn; members it cannot go to are shown by the composer.
+  // A queued message (the user's, or one a member handed on) can be added to the running turn; members it cannot go to are shown by the composer.
   const steerSkipsRef = useRef<((skips: SteerSkip[]) => void) | null>(null);
   const steerQueued = useCallback(async (m: Message) => {
     try {
@@ -451,7 +484,8 @@ export function ChatView(props: {
             <p>{n === 0 ? t('chat.noMembers') : t('chat.noMessages')}</p>
           </div>
         )}
-        {rows.map((row, i) => {
+        {rows.slice(start).map((row, j) => {
+          const i = start + j;
           const showAvatar = leadsRun(rows[i - 1], row);
           if (row.kind === 'group') {
             const first = row.messages[0]!;

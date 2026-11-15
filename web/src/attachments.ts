@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ATTACHMENT_LIMITS, IMAGE_MIME_TYPES, type AttachmentInfo } from '../../shared/protocol.ts';
 import { api } from './api.ts';
+import { viewQuery } from './auth.ts';
 import type { TFunc } from './i18n.tsx';
 
 /** An attachment in the composer before the message is sent. */
@@ -152,7 +153,7 @@ export function useAttachmentDrafts(roomId: string, t: TFunc, onError: (err: unk
 
 /** Same-origin URL of a stored attachment (the session cookie authenticates it). */
 export function attachmentUrl(id: string): string {
-  return `/api/attachments/${encodeURIComponent(id)}/raw`;
+  return `/api/attachments/${encodeURIComponent(id)}/raw${viewQuery()}`;
 }
 
 export function formatBytes(n: number): string {

@@ -43,15 +43,26 @@ export function usePlanOf(agent: Pick<AgentWithStatus, 'runtimeKind' | 'billing'
   return u && u.billing !== 'metered_api' && u.windows.some((w) => w.kind !== 'extra') ? u : null;
 }
 
-/** A small ring in the harness's tag color: the fullest window of the plan. */
+/**
+ * What the ring shows: the fuller of the 5-hour and weekly windows (any other window when the plan has neither) and
+ * how close that is to the limit: ok under 75%, warn up to 90%, high above (or when the plan reports a limit hit).
+ */
+export function planRingLevel(usage: PlanUsage): { percent: number; level: 'ok' | 'warn' | 'high' } {
+  const main = usage.windows.filter((w) => w.kind === 'session' || w.kind === 'weekly');
+  const pool = main.length ? main : usage.windows.filter((w) => w.kind !== 'extra');
+  const percent = Math.max(0, ...pool.map((w) => w.usedPercent));
+  return { percent, level: usage.limitReached || percent > 90 ? 'high' : percent >= 75 ? 'warn' : 'ok' };
+}
+
+/** A small ring next to the member's tag: how much of the plan is used (planRingLevel). */
 export function PlanRing({ usage }: { usage: PlanUsage }) {
   const { t, locale } = usePrefs();
-  const top = Math.max(0, ...usage.windows.filter((w) => w.kind !== 'extra').map((w) => w.usedPercent));
+  const { percent: top, level } = planRingLevel(usage);
   const lines = usage.windows.map((w) => `${windowLabel(w, t)} ${t('plan.used', { pct: Math.round(w.usedPercent) })}${w.resetsAt ? ` · ${t('plan.resets', { time: resetTime(w.resetsAt, locale) })}` : ''}`);
   const r = 5.5;
   const c = 2 * Math.PI * r;
   return (
-    <span className={`plan-ring${usage.limitReached ? ' plan-ring-full' : ''}`} title={lines.join('\n')} aria-label={lines.join('; ')} role="img">
+    <span className={`plan-ring plan-ring-${level}`} title={lines.join('\n')} aria-label={lines.join('; ')} role="img">
       <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
         <circle cx="7" cy="7" r={r} className="plan-ring-track" />
         <circle cx="7" cy="7" r={r} className="plan-ring-value" strokeDasharray={`${(c * Math.min(100, top)) / 100} ${c}`} />
@@ -60,15 +71,31 @@ export function PlanRing({ usage }: { usage: PlanUsage }) {
   );
 }
 
-/** How full the member's context window is in this chat; the tokens on hover. */
+/** How close the context is to being compacted (or to its window when the harness compacts nothing): 75 / 90 %. */
+export function contextLevel(usage: ContextUsage): 'ok' | 'warn' | 'high' {
+  const share = usage.compactAt ? (usage.usedTokens / usage.compactAt) * 100 : usage.percent;
+  return share > 90 ? 'high' : share >= 75 ? 'warn' : 'ok';
+}
+
+/**
+ * How full the member's context window is in this chat: a tag with a small meter of the share used and a tick where the
+ * harness compacts on its own; the tokens on hover.
+ */
 export function ContextLabel({ usage }: { usage: ContextUsage }) {
   const { t, locale } = usePrefs();
   const n = (v: number) => v.toLocaleString(locale);
+  const pct = Math.round(usage.percent);
   const tip = [t('context.tokens', { used: n(usage.usedTokens), max: n(usage.maxTokens) }), ...(usage.compactAt ? [t('context.compactAt', { n: n(usage.compactAt) })] : [])];
-  const high = usage.compactAt ? usage.usedTokens >= usage.compactAt * 0.85 : usage.percent >= 80;
+  const mark = usage.compactAt && usage.maxTokens > 0 ? Math.min(100, (usage.compactAt / usage.maxTokens) * 100) : null;
+  const fill = `${Math.min(100, Math.max(0, usage.percent))}%`;
   return (
-    <span className={`member-context${high ? ' member-context-high' : ''}`} title={tip.join('\n')}>
-      {t('context.label', { pct: Math.round(usage.percent) })}
+    <span className={`ctx-tag ctx-${contextLevel(usage)}`} title={tip.join('\n')} aria-label={`${t('context.label')} ${pct}% · ${tip.join('; ')}`} role="img">
+      <span className="ctx-tag-name" aria-hidden="true">{t('context.label')}</span>
+      <span className="ctx-meter" aria-hidden="true">
+        <span className="ctx-meter-fill" style={{ width: fill }} />
+        {mark !== null && <span className="ctx-meter-mark" style={{ left: `${mark}%` }} />}
+      </span>
+      <span className="ctx-tag-pct" aria-hidden="true">{pct}%</span>
     </span>
   );
 }

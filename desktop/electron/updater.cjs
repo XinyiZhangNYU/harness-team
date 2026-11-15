@@ -79,27 +79,40 @@ function createUpdater({ currentVersion, dir, fetch, log, onState }) {
     onState({ ...st });
   };
 
+  /**
+   * Reads the latest release. While an installer is downloaded and waits for the restart (ready), the check still
+   * runs, without leaving that state: a newer release than the downloaded one replaces it (available again, the old
+   * file is dropped by the next download); otherwise the downloaded one stays. A running download is left alone.
+   */
   async function check() {
     if (checking) return checking;
-    if (st.state === 'downloading' || st.state === 'ready') return { update: offer };
+    if (st.state === 'downloading') return { update: offer };
     checking = (async () => {
       const before = st;
-      set({ state: 'checking' });
+      const ready = before.state === 'ready';
+      if (!ready) set({ state: 'checking' });
       try {
         const res = await fetch(LATEST_URL, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Harness-Team-Updater' } });
         // No release published yet.
-        if (res.status === 404) {
+        if (res.status === 404 && !ready) {
           offer = null;
           set({ state: 'idle' });
           return { update: null };
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        offer = pickUpdate(await res.json(), currentVersion);
+        const found = pickUpdate(await res.json(), currentVersion);
+        if (ready) {
+          // The downloaded installer stays unless the release is newer than it.
+          if (!found || !offer || !(compareVersions(found.version, offer.version) > 0)) return { update: offer };
+          log(`[update] ${found.version} replaces the downloaded ${offer.version}`);
+          file = null;
+        }
+        offer = found;
         set(offer ? { state: 'available', version: offer.version } : { state: 'idle' });
         return { update: offer };
       } catch (e) {
         log(`[update] check failed: ${e && e.message}`);
-        set(before.state === 'available' ? before : { state: 'idle' });
+        set(before.state === 'available' || ready ? before : { state: 'idle' });
         return { update: offer, error: String((e && e.message) || e) };
       } finally {
         checking = null;

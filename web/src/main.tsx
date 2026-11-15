@@ -1,3 +1,4 @@
+import './auth.ts'; // takes the token out of the launch link's fragment before anything else runs
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.tsx';

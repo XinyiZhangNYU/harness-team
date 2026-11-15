@@ -133,8 +133,9 @@ export interface CodexDetection {
 export const MIN_CODEX_VERSION = '0.96.0';
 /**
  * thread/resume `excludeTurns` (skip sending the whole history back) is experimental before 0.151.0: those builds
- * refuse it ("requires experimentalApi capability") and Harness Team does not opt into experimental APIs. Checked in
- * the published protocol sources (`#[experimental("thread/resume.excludeTurns")]` through rust-v0.150.1).
+ * refuse it ("requires experimentalApi capability"). Checked in the published protocol sources
+ * (`#[experimental("thread/resume.excludeTurns")]` through rust-v0.150.1). Harness Team opts into experimental APIs
+ * only for `thread/backgroundTerminals/*` (CodexSession.close, CodexTurn.stopTurnTerminals) and keeps this gate.
  */
 const EXCLUDE_TURNS_SINCE = '0.151.0';
 
@@ -298,7 +299,9 @@ class CodexConnection {
         'initialize',
         {
           clientInfo: { name: 'harness-team', title: 'Harness Team', version: opts.clientVersion ?? '0.0.0' },
-          capabilities: { experimentalApi: false, requestAttestation: false },
+          // For thread/backgroundTerminals/*: commands a turn leaves running in the background are not ended by
+          // turn/interrupt, only by these (Codex 0.167). Requests it adds that Harness Team does not know are refused.
+          capabilities: { experimentalApi: true, requestAttestation: false },
         },
         30_000,
       );
@@ -501,6 +504,13 @@ export class CodexAdapter implements RuntimeAdapter {
   get alwaysApps(): AlwaysApprovals | undefined {
     return this.opts.alwaysApps;
   }
+  /** Thread id -> MCP approvals allowed "for this session" on it; kept here so a thread closed for being idle and reopened keeps them. */
+  private readonly threadApprovals = new Map<string, Set<string>>();
+  sessionApprovalsOf(threadId: string): Set<string> {
+    let set = this.threadApprovals.get(threadId);
+    if (!set) this.threadApprovals.set(threadId, (set = new Set()));
+    return set;
+  }
   private conn: CodexConnection | null = null;
   private starting: Promise<CodexConnection> | null = null;
   /** cwd ('' = none) -> catalog; config/read is cwd-specific (project config layers). */
@@ -681,6 +691,7 @@ export class CodexAdapter implements RuntimeAdapter {
     const s = new CodexSession(this, conn, res.threadId, cwd, res.info, this.opts.interruptTimeoutMs ?? 20_000, args.teamMcp, args.instructions);
     s.browserMcp = args.browserMcp;
     if (args.language) s.language = args.language;
+    if (args.onContext) s.onContext = args.onContext;
     const source = args.resumeNativeSessionId ? RESUME_SOURCE : L('Codex thread/start 响应', 'Codex thread/start response');
     s.current = { model: res.model, effort: res.effort, source };
     s.notePermission(res.sandbox, res.approvalPolicy, want, source, res.reviewer);
@@ -962,10 +973,21 @@ export function codexSpeeds(tiers: unknown): RuntimeSpeedOption[] {
  * key replaces only this one entry). Its tools are collaboration-only, so they are approved without a prompt; every
  * other tool keeps the user's sandbox/approval policy and human reviewer.
  */
-export function teamMcpThreadConfig(team: TeamMcpConfig | undefined, browser?: TeamMcpConfig): Record<string, unknown> {
-  if (!team && !browser) return {};
+/**
+ * Config every Harness Team thread is opened with. Codex runs turns in Default mode, where request_user_input (the
+ * model's question to the user, a question card in the chat) is off unless this under-development feature is on;
+ * Codex builds that do not know the key ignore it. Codex warns about enabled under-development features on every
+ * thread start, so that warning is turned off with it.
+ */
+export const CODEX_THREAD_CONFIG: Record<string, unknown> = {
+  'features.default_mode_request_user_input': true,
+  suppress_unstable_features_warning: true,
+};
+
+export function codexThreadConfig(team: TeamMcpConfig | undefined, browser?: TeamMcpConfig): Record<string, unknown> {
   return {
     config: {
+      ...CODEX_THREAD_CONFIG,
       ...(team
         ? {
             [`mcp_servers.${team.serverName}`]: {
@@ -1151,7 +1173,7 @@ async function openThread(
   // developerInstructions: the official per-thread option for extra developer instructions (the Harness Team rules).
   // A chosen permission mode is the official sandbox / approvalPolicy thread option; nothing is sent for "follow".
   const extra = {
-    ...teamMcpThreadConfig(team, browser),
+    ...codexThreadConfig(team, browser),
     ...(instructions ? { developerInstructions: instructions } : {}),
     ...(perm ? { sandbox: CODEX_MODES[perm].sandbox, approvalPolicy: CODEX_MODES[perm].approvalPolicy } : {}),
   };
@@ -1309,8 +1331,12 @@ class CodexSession implements AgentSession {
   private usageTotal: TokenBreakdown | null = null;
   /** How full the thread's context window was at Codex's last token report. */
   private context: ContextUsage | null = null;
+  /** OpenSessionArgs.onContext. */
+  onContext: ((nativeSessionId: string, usage: ContextUsage) => void) | null = null;
   /** MCP approvals the user allowed "for this session" on this thread (PersistableApproval.key). */
-  private readonly sessionApprovals = new Set<string>();
+  private get sessionApprovals(): Set<string> {
+    return this.adapter.sessionApprovalsOf(this.nativeSessionId);
+  }
   private readonly adapter: CodexAdapter;
   private readonly cwd: string;
   private readonly interruptTimeoutMs: number;
@@ -1419,7 +1445,10 @@ class CodexSession implements AgentSession {
         base: this.usageTotal,
         model: () => this.current?.model ?? null,
         onTotal: (t) => (this.usageTotal = t),
-        onContext: (c) => (this.context = c),
+        onContext: (c) => {
+          this.context = c;
+          this.onContext?.(this.nativeSessionId, c);
+        },
       });
       turn.language = this.language;
       turn.remembered = { session: this.sessionApprovals, always: this.adapter.alwaysApps };
@@ -1502,7 +1531,11 @@ class CodexSession implements AgentSession {
     return this.current;
   }
 
+  /** Unloaded to be opened again (idle, or reopened with other settings): its background commands keep running. */
+  private unloaded = false;
+
   async unload(): Promise<void> {
+    this.unloaded = true;
     // thread/resume on a thread the app-server still has loaded keeps that thread's MCP servers; unsubscribed, the
     // thread is unloaded and the next thread/resume starts it with the new ones.
     if (!this.conn.alive || this.running) return;
@@ -1514,7 +1547,11 @@ class CodexSession implements AgentSession {
   }
 
   async close(): Promise<void> {
-    // The shared process is owned by the adapter; the thread stays resumable on disk.
+    // The shared process is owned by the adapter; the thread stays resumable on disk. Closed for good (the member left
+    // the chat or was deleted, the chat was deleted, the app quits): the commands its turns left running in the
+    // background are ended. A Codex without the method refuses it and they keep running, as before.
+    if (this.unloaded || !this.conn.alive) return;
+    await this.conn.rpc.request('thread/backgroundTerminals/clean', { threadId: this.nativeSessionId }, 10_000).catch(() => {});
   }
 }
 
@@ -1822,6 +1859,30 @@ class TurnRun {
     } catch (e) {
       this.emit(noticeEvent(N('codex.interruptFailed', { error: (e as Error).message })));
     }
+    await this.stopTurnTerminals().catch(() => {});
+  }
+
+  /**
+   * Ends the background commands this turn started: turn/interrupt leaves them running. Ones earlier turns left (a dev
+   * server asked for then) are kept. A Codex without these methods refuses them and the commands keep running.
+   */
+  private async stopTurnTerminals(): Promise<void> {
+    if (!this.conn.alive || !this.items.size) return;
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 20; page++) {
+      const res: any = await this.conn.rpc.request('thread/backgroundTerminals/list', { threadId: this.threadId, cursor, limit: 100 }, 10_000);
+      for (const t of Array.isArray(res?.data) ? res.data : []) {
+        if (t?.processId != null && this.items.has(String(t.itemId))) ids.push(String(t.processId));
+      }
+      cursor = typeof res?.nextCursor === 'string' ? res.nextCursor : null;
+      if (!cursor) break;
+    }
+    await Promise.all(
+      ids.map((processId) =>
+        this.conn.rpc.request('thread/backgroundTerminals/terminate', { threadId: this.threadId, processId }, 10_000).catch(() => {}),
+      ),
+    );
   }
 
   /**

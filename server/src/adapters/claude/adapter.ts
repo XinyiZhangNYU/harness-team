@@ -180,6 +180,8 @@ const CATALOG_TTL_MS = 10 * 60_000;
  * usage credits as off before it has read the account's state (seen with 2.1.319; a probe seconds later reports "on").
  */
 const FAST_OFF_TTL_MS = 60_000;
+/** While a turn runs, the context is read again after the model answers, at most this often. */
+const CONTEXT_READ_MS = 10_000;
 const catalogTtl = (c: RuntimeModelCatalog) =>
   [...c.models, ...(c.nativeDefault ? [c.nativeDefault] : [])].some((m) => m.speeds?.some((s) => !s.available)) ? FAST_OFF_TTL_MS : CATALOG_TTL_MS;
 
@@ -422,8 +424,10 @@ export class ClaudeAdapter implements RuntimeAdapter {
     );
     if (args.browserMcp) session.browserMcp = args.browserMcp;
     if (args.language) session.language = args.language;
+    if (args.reopened) session.initShownForPid = null;
     if (args.billing) session.shownBilling = args.billing;
     if (args.onBilling) session.onBilling = args.onBilling;
+    if (args.onContext) session.onContext = args.onContext;
     await session.start();
     this.sessions.add(session);
     return session;
@@ -691,7 +695,8 @@ class ClaudeSession implements AgentSession {
   /** True once the CLI has a transcript for this id (resumed, or at least one turn was sent). */
   private persisted: boolean;
   private closed = false;
-  initShownForPid: number | undefined;
+  /** The process whose start was shown in the room; null: the next start is not shown (OpenSessionArgs.reopened). */
+  initShownForPid: number | null | undefined;
   overageWarned = false;
   /** How the member's own login was billed when its current process started (what the member shows). */
   billing: RuntimeBilling | null = null;
@@ -699,6 +704,9 @@ class ClaudeSession implements AgentSession {
   shownBilling: () => RuntimeBilling | null = () => this.adapter.login().billing;
   /** Reports how the runtime says the own login is billed (OpenSessionArgs.onBilling). */
   onBilling: (billing: RuntimeBilling) => void = () => {};
+  /** OpenSessionArgs.onContext. */
+  onContext: ((nativeSessionId: string, usage: ContextUsage) => void) | null = null;
+  private contextRead: { timer: NodeJS.Timeout | null; at: number } = { timer: null, at: 0 };
   /** Permission mode Claude Code last reported (initialize, then system/init of every turn). */
   permission: EffectivePermission | null = null;
   /** You approved a plan (ExitPlanMode): Claude Code leaves plan mode inside the process, without reporting it. */
@@ -1035,8 +1043,24 @@ class ClaudeSession implements AgentSession {
     return claudeContextUsage(await proc.control({ subtype: 'get_context_usage', detail: 'summary' }, 15_000));
   }
 
+  /** The model answered while a turn runs (the context grew): read it again, at most every CONTEXT_READ_MS. */
+  contextChanged(): void {
+    if (!this.onContext || this.contextRead.timer || this.closed) return;
+    const wait = Math.max(0, this.contextRead.at + CONTEXT_READ_MS - Date.now());
+    this.contextRead.timer = setTimeout(() => {
+      this.contextRead.timer = null;
+      this.contextRead.at = Date.now();
+      this.contextUsage().then(
+        (u) => u && !this.closed && this.onContext?.(this.nativeSessionId, u),
+        () => {},
+      );
+    }, wait);
+    this.contextRead.timer.unref?.();
+  }
+
   async close(): Promise<void> {
     this.closed = true;
+    if (this.contextRead.timer) clearTimeout(this.contextRead.timer);
     this.adapter.forget(this);
     await this.proc?.close();
   }
@@ -1525,7 +1549,9 @@ class ClaudeTurn {
           this.emit({ type: 'permission.effective', permission });
         }
         if (this.session.initShownForPid !== this.proc.pid) {
+          const quiet = this.session.initShownForPid === null;
           this.session.initShownForPid = this.proc.pid;
+          if (quiet) return;
           this.emit(noticeEvent(describeInit(msg)));
           const trust = untrustedWorkspaceNotice(this.proc.stderrTail);
           if (trust) this.emit(noticeEvent(trust));
@@ -1607,6 +1633,7 @@ class ClaudeTurn {
   private onAssistant(msg: any) {
     const m = msg.message ?? {};
     const sub = !!msg.parent_tool_use_id;
+    if (!sub) this.session.contextChanged();
     if (msg.error) {
       this.assistantError = String(msg.error);
       this.assistantErrorText = (m.content ?? []).filter((b: any) => b?.type === 'text').map((b: any) => b.text).join('\n') || null;

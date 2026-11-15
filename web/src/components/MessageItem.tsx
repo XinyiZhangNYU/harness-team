@@ -132,7 +132,7 @@ export const MessageItem = memo(function MessageItem(props: {
   showAvatar?: boolean;
   /** Takes back the user's queued message (`edit`: its text goes back to the composer). */
   onWithdraw?: (message: Message, edit: boolean) => void;
-  /** Adds the user's queued message to the running turn (as Ctrl+Enter). */
+  /** Adds a queued message (the user's, or one a member handed on) to the running turn (as Ctrl+Enter). */
   onSteer?: (message: Message) => void;
   /** The sender's working folder in this chat, when it is not its own (Room.memberWorkspaces). */
   senderWorkspace?: string;
@@ -152,7 +152,7 @@ export const MessageItem = memo(function MessageItem(props: {
       deliveries={props.deliveries}
       agents={props.agents ?? {}}
       onWithdraw={m.senderKind === 'user' && onWithdraw ? (edit) => onWithdraw(m, edit) : undefined}
-      onSteer={m.senderKind === 'user' && m.meta?.type !== 'command' && onSteer ? () => onSteer(m) : undefined}
+      onSteer={(m.senderKind === 'user' || m.senderKind === 'agent') && m.meta?.type !== 'command' && onSteer ? () => onSteer(m) : undefined}
     />
   ) : null;
   if (m.meta?.type === 'withdrawn') {

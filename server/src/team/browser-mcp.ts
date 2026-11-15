@@ -111,21 +111,23 @@ export function createBrowserMcpHandler(opts: BrowserMcpOptions) {
     }
     return e;
   };
-  const closeWhere = (match: (key: string) => boolean): Promise<void> => {
+  /** Closes the matching browsers; undefined when none was open. */
+  const closeWhere = (match: (key: string) => boolean): Promise<void> | undefined => {
     const closing: Promise<void>[] = [];
     for (const [key, e] of browsers) {
       if (!match(key)) continue;
       browsers.delete(key);
       closing.push(e.process.close().catch(() => {}));
     }
-    return Promise.all(closing).then(() => {});
+    return closing.length ? Promise.all(closing).then(() => {}) : undefined;
   };
-  const unsubscribe = opts.core.onRelease((agentId, roomId) => {
-    void closeWhere((key) => {
+  // The Core deletes the member's profile once this has closed its browser.
+  const unsubscribe = opts.core.onRelease((agentId, roomId) =>
+    closeWhere((key) => {
       const [a, r] = key.split(':');
       return (agentId === null || a === agentId) && (roomId === null || r === roomId);
-    });
-  });
+    }),
+  );
 
   const audit = (entry: object) => {
     if (!opts.auditLog) return;

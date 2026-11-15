@@ -40,6 +40,7 @@ import type {
   UpdateAgentResponse,
   WithdrawMessageResponse,
 } from '../../shared/protocol.ts';
+import { authHeaders, wsProtocols } from './auth.ts';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -56,7 +57,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   const res = await fetch(path, {
     method,
     credentials: 'same-origin',
-    headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
+    headers: body !== undefined ? { ...authHeaders(), 'content-type': 'application/json' } : authHeaders(),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -169,7 +170,7 @@ export const api = {
     const res = await fetch(`/api/rooms/${roomId}/attachments`, {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'content-type': 'application/octet-stream', 'x-filename': encodeURIComponent(file.name ?? '') },
+      headers: { ...authHeaders(), 'content-type': 'application/octet-stream', 'x-filename': encodeURIComponent(file.name ?? '') },
       body: file,
     });
     const text = await res.text();
@@ -219,7 +220,7 @@ export function connectEvents(handlers: {
     if (stopped) return;
     handlers.onState('connecting');
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(`${proto}://${location.host}/ws`);
+    ws = new WebSocket(`${proto}://${location.host}/ws`, wsProtocols());
     ws.onopen = () => {
       attempt = 0;
       handlers.onState('open');

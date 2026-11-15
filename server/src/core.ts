@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type {
   ContextUsage,
@@ -175,6 +176,14 @@ const SKILLS_WAIT_MS = 8_000;
 const SKILLS_RETRY_MS = 30_000;
 const FLUSH_MS = 250;
 const CONTEXT_COUNT = 12;
+/**
+ * A member's session in a chat that has not run a turn for this long is closed (Claude Code and the ACP runtimes end
+ * their process, Codex unloads the thread); the next turn reopens the same native session.
+ */
+const IDLE_SESSION_MS = 30 * 60_000;
+const IDLE_SWEEP_MS = 60_000;
+/** After a browser closed, its profile folder is checked once more this much later (see forgetBrowser). */
+const BROWSER_RECHECK_MS = 2_000;
 const MAX_HOP_LIMIT = 20;
 const DUPLICATE_WINDOW_MS = 120_000;
 /** Delivery error of an agent-to-agent message that Antigravity's restricted mode did not deliver. */
@@ -203,7 +212,6 @@ export class Core {
   private readonly lanes = new Map<string, MemberLane>();
   private readonly sessions = new Map<string, AgentSession>();
   /** How full each member's context window is in each chat (`agentId:roomId`), as its harness last reported it. */
-  private readonly contextUsage = new Map<string, ContextUsage>();
   /** Only direct pending deliveries may use these originals; history always uses the stored copy. */
   private readonly pendingUserInputs = new Map<string, { roomId: string; body: string; commandArgs?: string }>();
   /** Per agent:room, the reply of the turn that runs or ran last (a cost the runtime reports late is recorded there). */
@@ -225,7 +233,9 @@ export class Core {
   /** Whether a session was opened with Harness Team's browser (Agent.browser at that time). */
   private readonly sessionBrowser = new WeakMap<AgentSession, boolean>();
   /** Told when a member's live handles in a room go away (room null: every room), e.g. to close its browser. */
-  private readonly releaseListeners = new Set<(agentId: string | null, roomId: string | null) => void>();
+  private readonly releaseListeners = new Set<(agentId: string | null, roomId: string | null) => void | Promise<void>>();
+  /** What release listeners are still closing (a member's browser): its profile is deleted once they are done. */
+  private readonly releasing = new Set<Promise<void>>();
   private readonly teamTokenByKey = new Map<string, string>();
   /**
    * "agent:room" -> the room message asking the user what to do with a session that could not be resumed (binding
@@ -256,6 +266,14 @@ export class Core {
   private readonly skillFailures = new Map<string, number>();
   private started = false;
   private sweepTimer: NodeJS.Timeout | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private readonly idleSessionMs: number;
+  /** "agent:room" -> when its live session last started or ended a turn (closeIdleSessions). */
+  private readonly sessionUsed = new Map<string, { at: number; agentId: string; roomId: string }>();
+  /** "agent:room" -> an idle session still closing; its next open waits for it. */
+  private readonly sessionClosing = new Map<string, Promise<void>>();
+  /** "agent:room" -> the native session closed for being idle and the notices it opened with (not repeated when it reopens unchanged). */
+  private readonly quietReopen = new Map<string, { id: string; notices: string }>();
   private scheduleTimer: NodeJS.Timeout | null = null;
 
   /** Directories no agent workspace may contain or sit inside (the data directory: token, database, backups). */
@@ -264,15 +282,28 @@ export class Core {
   private readonly files: AttachmentFiles | null;
   /** The chat members' providers and models (null = chat members are not available). */
   private readonly chatModels: ChatModelResolver | null;
+  /** Where each member's browser profile in each chat is kept (`<dataDir>/browser/<agent>/<room>`). */
+  private readonly browserDir: string | null;
+  /** Browser profiles being deleted (tests wait for them). */
+  readonly removing = new Set<Promise<void>>();
 
   constructor(
     store: Store,
     bus: EventBus,
     registry: AdapterRegistry,
-    opts: { protectedDirs?: string[]; attachmentsDir?: string; chatModels?: ChatModelResolver; planUsage?: (kind: PlanUsage['runtime']) => PlanUsage | null } = {},
+    opts: {
+      protectedDirs?: string[];
+      attachmentsDir?: string;
+      browserDir?: string;
+      chatModels?: ChatModelResolver;
+      planUsage?: (kind: PlanUsage['runtime']) => PlanUsage | null;
+      idleSessionMs?: number;
+    } = {},
   ) {
+    this.browserDir = opts.browserDir ?? null;
     this.chatModels = opts.chatModels ?? null;
     this.planUsage = opts.planUsage ?? (() => null);
+    this.idleSessionMs = opts.idleSessionMs ?? IDLE_SESSION_MS;
     this.store = store;
     this.bus = bus;
     this.registry = registry;
@@ -456,6 +487,10 @@ export class Core {
       this.sweepTimer = setInterval(sweep, 3600_000);
       this.sweepTimer.unref();
     }
+    if (!this.idleTimer) {
+      this.idleTimer = setInterval(() => this.closeIdleSessions(), Math.min(IDLE_SWEEP_MS, this.idleSessionMs));
+      this.idleTimer.unref();
+    }
     for (const ln of this.lanes.values()) if (ln.queue.length) this.kick(ln);
     this.runDueSchedules();
   }
@@ -558,7 +593,13 @@ export class Core {
 
   private contextOf(roomId: string): Record<string, ContextUsage> {
     const out: Record<string, ContextUsage> = {};
-    for (const [key, u] of this.contextUsage) if (key.endsWith(`:${roomId}`)) out[key.slice(0, key.length - roomId.length - 1)] = u;
+    for (const { agentId, json } of this.store.roomContexts(roomId)) {
+      try {
+        out[agentId] = JSON.parse(json) as ContextUsage;
+      } catch {
+        // Unreadable: not shown.
+      }
+    }
     return out;
   }
 
@@ -566,15 +607,22 @@ export class Core {
   private async readContext(agentId: string, roomId: string, session: AgentSession): Promise<void> {
     if (!session.contextUsage) return;
     const usage = await session.contextUsage().catch(() => null);
-    const key = `${agentId}:${roomId}`;
-    if (!usage || this.sessions.get(key) !== session) return;
-    this.contextUsage.set(key, usage);
+    if (!usage || this.sessions.get(`${agentId}:${roomId}`) !== session) return;
+    this.noteContext(agentId, roomId, session.nativeSessionId, usage);
+  }
+
+  /**
+   * How full a session's context is, after a turn or while one runs (OpenSessionArgs.onContext): saved with the
+   * session's binding, so it is shown again after a restart, and sent to the clients.
+   */
+  private noteContext(agentId: string, roomId: string, nativeSessionId: string, usage: ContextUsage): void {
+    if (!this.store.setBindingContext(agentId, roomId, nativeSessionId, JSON.stringify(usage))) return;
     this.bus.publish({ type: 'context.updated', roomId, agentId, usage });
   }
 
   /** The member's session in this chat is gone or replaced: its context is no longer known. */
   private dropContext(agentId: string, roomId: string): void {
-    if (this.contextUsage.delete(`${agentId}:${roomId}`)) this.bus.publish({ type: 'context.updated', roomId, agentId, usage: null });
+    if (this.store.clearBindingContext(agentId, roomId)) this.bus.publish({ type: 'context.updated', roomId, agentId, usage: null });
   }
 
   /** The page of messages before `beforeSeq` (scrolling back in a chat), with their deliveries. */
@@ -721,7 +769,6 @@ export class Core {
     const suffix = `:${roomId}`;
     for (const key of [...this.teamTokenByKey.keys()]) if (key.endsWith(suffix)) this.teamTokenByKey.delete(key);
     for (const key of [...this.lastReply.keys()]) if (key.endsWith(suffix)) this.lastReply.delete(key);
-    for (const key of [...this.contextUsage.keys()]) if (key.endsWith(suffix)) this.contextUsage.delete(key);
     const sessions: AgentSession[] = [];
     for (const [key, s] of this.sessions) {
       if (!key.endsWith(suffix)) continue;
@@ -739,6 +786,7 @@ export class Core {
     this.notifyIdle();
     // Release the room's native session handles (the native session history itself stays with the runtime).
     await Promise.all(sessions.map((s) => s.close().catch(() => {})));
+    this.forgetBrowser(null, roomId);
   }
 
   /**
@@ -1277,6 +1325,7 @@ export class Core {
     this.systemNotice(roomId, N('agent.removed', { handle: agent.handle }));
     this.notifyIdle();
     await session?.close().catch(() => {});
+    this.forgetBrowser(agentId, roomId);
   }
 
   /**
@@ -1342,7 +1391,9 @@ export class Core {
     if (!agent || !this.store.isMember(roomId, agentId)) throw new CoreError(404, 'member not found');
     if (!agent.workspace) throw new CoreError(400, L('@{handle} 没有工作目录', '@{handle} has no working folder', { handle: agent.handle }));
     const cur = this.store.memberWorkspace(roomId, agentId) ?? agent.workspace;
-    if (isWorktreePath(cur) === on) return this.store.getRoom(roomId)!;
+    // On while its worktree folder was deleted by hand: made again.
+    const lost = on && isWorktreePath(cur) && !existsSync(cur);
+    if (isWorktreePath(cur) === on && !lost) return this.store.getRoom(roomId)!;
     if (this.lanes.get(`${agentId}:${roomId}`)?.active) {
       throw new CoreError(
         409,
@@ -1350,7 +1401,7 @@ export class Core {
       );
     }
     let target: string;
-    if (on) target = createWorktree(cur, agent.handle);
+    if (on) target = createWorktree(lost ? (isWorktreePath(agent.workspace) ? projectDirOf(cur) : agent.workspace) : cur, agent.handle);
     else {
       const repo = projectDirOf(cur);
       const own = agent.workspace;
@@ -1400,6 +1451,46 @@ export class Core {
     this.publishAgent(agentId);
     this.notifyIdle();
     await Promise.all(sessions.map((s) => s?.close().catch(() => {})));
+    this.forgetBrowser(agentId, null);
+  }
+
+  /**
+   * Deletes the browser profiles (sign-ins, page snapshots, screenshots) of a member in a chat, of a whole chat, or of a
+   * member in every chat. Their browsers are closing (`release`): the profiles are deleted once they have closed, as a
+   * closing browser still writes its session files (seen on macOS: the folder was back the same second). Windows keeps
+   * the files locked a little longer, so a locked file is retried for a few seconds; and when a browser was closing, the
+   * folders are checked once more a moment later, for one that kept running after its MCP server exited.
+   */
+  private forgetBrowser(agentId: string | null, roomId: string | null): void {
+    const root = this.browserDir;
+    if (!root) return;
+    let dirs: string[];
+    try {
+      if (agentId) dirs = [roomId ? join(root, agentId, roomId) : join(root, agentId)];
+      else {
+        dirs = readdirSync(root, { withFileTypes: true })
+          .filter((d) => d.isDirectory())
+          .map((d) => join(root, d.name, roomId!));
+      }
+    } catch {
+      return; // no browser was ever used
+    }
+    const closing = [...this.releasing];
+    const remove = (dir: string) =>
+      rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }).catch((err) =>
+        console.error(`could not delete the browser profile ${dir}: ${errorText(err)}`),
+      );
+    for (const dir of dirs) {
+      if (!existsSync(dir)) continue;
+      const done: Promise<void> = (async () => {
+        await Promise.all(closing);
+        await remove(dir);
+        if (!closing.length) return;
+        await new Promise((r) => setTimeout(r, BROWSER_RECHECK_MS));
+        if (existsSync(dir)) await remove(dir);
+      })().finally(() => this.removing.delete(done));
+      this.removing.add(done);
+    }
   }
 
   /** Drops an agent's pending work in one room and forgets its live handles there; returns the session to close. */
@@ -1424,8 +1515,11 @@ export class Core {
     return session;
   }
 
-  /** Runs `cb` whenever a member's handles in a room go away (agentId/roomId null: all of them). Returns an unsubscribe. */
-  onRelease(cb: (agentId: string | null, roomId: string | null) => void): () => void {
+  /**
+   * Runs `cb` whenever a member's handles in a room go away (agentId/roomId null: all of them). A promise it returns is
+   * waited for before that member's browser profile is deleted. Returns an unsubscribe.
+   */
+  onRelease(cb: (agentId: string | null, roomId: string | null) => void | Promise<void>): () => void {
     this.releaseListeners.add(cb);
     return () => this.releaseListeners.delete(cb);
   }
@@ -1433,7 +1527,12 @@ export class Core {
   private release(agentId: string | null, roomId: string | null) {
     for (const cb of this.releaseListeners) {
       try {
-        cb(agentId, roomId);
+        const closing = cb(agentId, roomId);
+        if (!closing) continue;
+        const tracked: Promise<void> = Promise.resolve(closing)
+          .catch(() => {})
+          .finally(() => this.releasing.delete(tracked));
+        this.releasing.add(tracked);
       } catch {
         // a listener's failure must not stop the caller
       }
@@ -1696,15 +1795,16 @@ export class Core {
   }
 
   /**
-   * The user adds a queued message of theirs to the turn its member is running in this chat now (as if it had been sent
-   * with Ctrl+Enter). Each copy still waiting in a member's queue goes to that member's running turn when its runtime
-   * can take it; the members it cannot go to (`unsupported`, `elsewhere`) are listed and it stays queued for them.
+   * The user adds a queued message to the turn its member is running in this chat now (as if it had been sent with
+   * Ctrl+Enter): one of their own, or one another member handed on (a relay). Each copy still waiting in a member's
+   * queue goes to that member's running turn when its runtime can take it; the members it cannot go to
+   * (`unsupported`, `elsewhere`) are listed and it stays queued for them.
    */
   steerQueuedMessage(messageId: string): SteerQueuedResponse {
     const m = this.store.getMessage(messageId);
     if (!m) throw new CoreError(404, L('找不到这条消息', 'Message not found'));
-    if (m.senderKind !== 'user' || m.kind !== 'chat' || m.meta?.type === 'withdrawn') {
-      throw new CoreError(400, L('只能插话你自己发出、仍在排队的消息', 'Only your own messages that are still queued can be added to a running turn'));
+    if ((m.senderKind !== 'user' && m.senderKind !== 'agent') || m.kind !== 'chat' || m.meta?.type === 'withdrawn') {
+      throw new CoreError(400, L('只能插话仍在排队的你或成员发出的消息', 'Only queued messages from you or a member can be added to a running turn'));
     }
     if (m.meta?.type === 'command') throw new CoreError(400, L('命令不能插话到当前回合', 'A command cannot be added to a running turn'));
     const waiting = this.store.messageDeliveries(m.id).filter((d) => d.state === 'queued');
@@ -1871,7 +1971,10 @@ export class Core {
     }
     // restore / retry: resume the same session on the next turn (a new card if it fails again); new: start fresh.
     this.store.setBindingStatus(agent.id, msg.roomId, choice === 'new' ? 'closed' : 'active');
-    if (choice === 'new') this.sessionReset.add(key);
+    if (choice === 'new') {
+      this.sessionReset.add(key);
+      this.dropContext(agent.id, msg.roomId);
+    }
     settle(choice);
     const waiting = (this.parked.get(key) ?? []).map((d) => this.store.getDelivery(d.id)).filter((d): d is DeliveryInfo => d?.state === 'queued');
     this.parked.delete(key);
@@ -2045,7 +2148,8 @@ export class Core {
       const due = new Date(s.nextRunAt!);
       let result: 'sent' | 'missed' | 'failed' = 'missed';
       let error: NoticeText | null = null;
-      if (at.getTime() - due.getTime() <= SCHEDULE_GRACE_MS) {
+      // Text order put it here although it is not due (a year past 9999 stored by an older version): never sent.
+      if (due.getTime() <= at.getTime() && at.getTime() - due.getTime() <= SCHEDULE_GRACE_MS) {
         try {
           this.postSchedule(s, `schedule:${s.id}:${due.toISOString()}`);
           result = 'sent';
@@ -2417,6 +2521,8 @@ export class Core {
     this.started = false;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
+    if (this.idleTimer) clearInterval(this.idleTimer);
+    this.idleTimer = null;
     if (this.scheduleTimer) clearTimeout(this.scheduleTimer);
     this.scheduleTimer = null;
     for (const st of this.lanes.values()) {
@@ -2427,8 +2533,10 @@ export class Core {
     // Agents waiting for a shared workspace stop waiting; their deliveries stay queued (persisted) for the next start.
     for (const lock of this.workspaceLocks.values()) for (const w of lock.waiters.splice(0)) w.grant(false);
     await Promise.race([this.whenRunningDone(), new Promise((r) => setTimeout(r, 2000))]);
-    for (const s of this.sessions.values()) await s.close().catch(() => {});
+    // All at once: each close can take seconds (stdin, then a kill), and the desktop app stops waiting after 15 s.
+    await Promise.all([...this.sessions.values()].map((s) => s.close().catch(() => {})));
     this.sessions.clear();
+    await Promise.all(this.sessionClosing.values());
     this.pendingUserInputs.clear();
     this.teamTokens.clear();
     this.teamTokenByKey.clear();
@@ -3269,6 +3377,44 @@ export class Core {
     next.grant(true);
   }
 
+  private markSessionUsed(agentId: string, roomId: string) {
+    this.sessionUsed.set(`${agentId}:${roomId}`, { at: Date.now(), agentId, roomId });
+  }
+
+  /**
+   * Closes the live sessions that have not run a turn for idleSessionMs, so members of chats nobody uses do not keep a
+   * process each. Only sessions their runtime can resume, with nothing running, queued, waiting for an answer or for
+   * the user's session choice; the next turn reopens the same native session (sessionFor).
+   */
+  closeIdleSessions(now = Date.now()): number {
+    let closed = 0;
+    for (const [key, session] of [...this.sessions]) {
+      const used = this.sessionUsed.get(key);
+      if (!used || now - used.at < this.idleSessionMs) continue;
+      const { agentId, roomId } = used;
+      const agent = this.store.getAgent(agentId);
+      if (!agent || !this.registry.get(agent.runtimeKind)?.describe().capabilities.resume) continue;
+      const binding = this.store.getBinding(agentId, roomId);
+      if (binding?.status !== 'active' || binding.nativeSessionId !== session.nativeSessionId) continue;
+      const st = this.lanes.get(key);
+      if (st && (st.status !== 'idle' || st.active || st.current || st.waiting || st.unsettled || st.draining || st.queue.length)) continue;
+      if (this.parked.get(key)?.length || this.sessionChoices.has(key)) continue;
+      if ([...this.liveApprovals.values()].some((a) => a.agentId === agentId && a.roomId === roomId)) continue;
+      this.sessions.delete(key);
+      this.sessionUsed.delete(key);
+      this.quietReopen.set(key, { id: session.nativeSessionId, notices: sessionNotices(session) });
+      const closing = (async () => {
+        await session.unload?.().catch(() => {});
+        await session.close().catch(() => {});
+      })().finally(() => {
+        if (this.sessionClosing.get(key) === closing) this.sessionClosing.delete(key);
+      });
+      this.sessionClosing.set(key, closing);
+      closed++;
+    }
+    return closed;
+  }
+
   private async sessionFor(agent: Agent, roomId: string): Promise<AgentSession> {
     const key = `${agent.id}:${roomId}`;
     const adapter = this.registry.get(agent.runtimeKind)!;
@@ -3278,11 +3424,16 @@ export class Core {
     const cached = this.sessions.get(key);
     if (cached) {
       // Turned on or off since it opened: reopened on the same native session (where the runtime can resume one).
-      if ((this.sessionBrowser.get(cached) ?? false) === browserOn || !caps.resume) return cached;
+      if ((this.sessionBrowser.get(cached) ?? false) === browserOn || !caps.resume) {
+        this.markSessionUsed(agent.id, roomId);
+        return cached;
+      }
       this.sessions.delete(key);
       await cached.unload?.().catch(() => {});
       await cached.close().catch(() => {});
     }
+    // Closed for being idle a moment ago: the runtime lets go of it before it is resumed.
+    await this.sessionClosing.get(key);
     const binding = this.store.getBinding(agent.id, roomId);
     if (agent.providerId && !chat) throw this.legacyProviderError(agent);
     // Chat members call the Team tools in-process: no token or URL.
@@ -3309,6 +3460,7 @@ export class Core {
       if (!this.store.setBindingAdapterState(agent.id, roomId, nativeSessionId, state)) throw new Error(`no binding for session ${nativeSessionId}`);
     };
     const onLateUsage = (usage: TurnUsage) => this.recordLateUsage(agent.id, roomId, usage);
+    const onContext = (nativeSessionId: string, usage: ContextUsage) => this.noteContext(agent.id, roomId, nativeSessionId, usage);
     const version = instructions ? instructionsVersion(instructions) : null;
     let session: AgentSession;
     let sessionVersion = version;
@@ -3335,6 +3487,8 @@ export class Core {
           onBilling,
           onAdapterState,
           onLateUsage,
+          onContext,
+          ...(this.quietReopen.get(key)?.id === binding.nativeSessionId ? { reopened: true } : {}),
         });
       } catch (err) {
         if (!(err instanceof ResumeFailedError)) throw err;
@@ -3345,8 +3499,10 @@ export class Core {
         throw new SessionChoicePending();
       }
     } else {
-      session = await adapter.openSession({ agent, roomId, teamMcp, ...(browserMcp ? { browserMcp } : {}), instructions, readableDirs, language, billing, onBilling, onAdapterState, onLateUsage });
+      session = await adapter.openSession({ agent, roomId, teamMcp, ...(browserMcp ? { browserMcp } : {}), instructions, readableDirs, language, billing, onBilling, onAdapterState, onLateUsage, onContext });
     }
+    // Another session now: the old one's context is no longer shown.
+    if (binding && binding.nativeSessionId !== session.nativeSessionId) this.dropContext(agent.id, roomId);
     this.store.upsertBinding({
       agentId: agent.id,
       roomId,
@@ -3356,15 +3512,20 @@ export class Core {
     });
     this.saveAdapterState(agent.id, roomId, session);
     if (version !== null && sessionVersion === version) this.standing.set(session, version);
-    if (session.info?.length) this.systemNotice(roomId, N('session.info', { handle: agent.handle, lines: { lines: session.info } }));
+    // Reopened after being closed for being idle: the same session with the same settings says nothing again.
+    const quiet = this.quietReopen.get(key);
+    this.quietReopen.delete(key);
+    const repeat = quiet?.id === session.nativeSessionId && quiet.notices === sessionNotices(session);
+    if (session.info?.length && !repeat) this.systemNotice(roomId, N('session.info', { handle: agent.handle, lines: { lines: session.info } }));
     if (session.effective) this.recordEffective(agent.id, session.effective);
     if (session.permission) {
       this.recordPermission(agent.id, session.permission);
       // Every newly opened session says it again when tools run without asking you (or are denied silently).
-      for (const w of [session.permission.mismatch, session.permission.risky]) if (w) this.systemNotice(roomId, N('turn.mismatch', { text: w }));
+      if (!repeat) for (const w of [session.permission.mismatch, session.permission.risky]) if (w) this.systemNotice(roomId, N('turn.mismatch', { text: w }));
     }
     this.sessionBrowser.set(session, browserOn);
     this.sessions.set(key, session);
+    this.markSessionUsed(agent.id, roomId);
     return session;
   }
 
@@ -3579,6 +3740,7 @@ export class Core {
   private setStatus(st: MemberLane, status: MemberLane['status']) {
     if (st.status === status) return;
     st.status = status;
+    if (status === 'idle' && this.sessions.has(`${st.agentId}:${st.roomId}`)) this.markSessionUsed(st.agentId, st.roomId);
     const agent = this.store.getAgent(st.agentId);
     const busyIn = this.busyIn(st.agentId);
     const overall: AgentStatus = agent ? this.statusOf(agent) : status;
@@ -3746,6 +3908,13 @@ export function handleBase(displayName: string, runtimeKind: RuntimeKind): { bas
   return { base: [...full].slice(0, 24).join('').replace(/[-_]+$/, ''), numbered: false };
 }
 
+/** What a newly opened session says in the chat (its settings and permission warnings), to tell an unchanged reopen. */
+function sessionNotices(session: AgentSession): string {
+  // "New thread" on the first open and "resumed thread" on the reopen is no change.
+  const info = (session.info ?? []).filter((l) => !(typeof l === 'object' && 'code' in l && /\.(thread|session)(New|Resumed)$/.test(l.code)));
+  return JSON.stringify([info, session.permission?.mismatch ?? null, session.permission?.risky ?? null]);
+}
+
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -3780,24 +3949,54 @@ const isWorktreePath = (p: string) => pathKey(projectDirOf(p)) !== pathKey(resol
 /**
  * Creates `<repo-parent>/<repo-name>.ht-worktrees/<handle>` as a Git worktree on a new branch `ht/<handle>` from the
  * repository's current HEAD (uncommitted changes are not copied), or reuses the member's existing worktree or branch.
- * Local Git only: nothing is pushed or merged.
+ * Returns the folder in it that matches `workspace` (a member working in `packages/a` keeps working there).
+ * Local Git only: nothing is pushed or merged, and the repository's hooks and fsmonitor are not run (a click in Harness
+ * Team is not a checkout the user typed; a member may have written them).
  */
 function createWorktree(workspace: string, handle: string): string {
   const git = (args: string[], cwd: string) =>
-    execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 30_000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 30_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
   let root: string;
+  let prefix: string;
   try {
     root = resolve(git(['rev-parse', '--show-toplevel'], workspace));
+    prefix = git(['rev-parse', '--show-prefix'], workspace);
   } catch (e) {
     throw new CoreError(400, L('工作目录不是 Git 仓库，无法创建 Worktree（git rev-parse 失败）：{error}', 'The working folder is not a Git repository, so no worktree can be created (git rev-parse failed): {error}', { error: errorText(e).split('\n')[0] }));
   }
   const path = join(dirname(root), `${basename(root)}.ht-worktrees`, handle);
+  const inside = () => {
+    if (!prefix) return resolve(path);
+    const sub = resolve(path, ...prefix.split('/').filter(Boolean));
+    // A folder Git does not track is not checked out: it is made empty, so the member keeps its narrower scope.
+    mkdirSync(sub, { recursive: true });
+    return sub;
+  };
   // Turned on again in a chat (or in another chat of the same project): the member's worktree of this repository is reused.
-  const listed = git(['worktree', 'list', '--porcelain'], root)
-    .split(/\r?\n/)
-    .filter((l) => l.startsWith('worktree '))
-    .map((l) => l.slice('worktree '.length));
-  if (listed.some((p) => pathKey(realPath(resolve(p))) === pathKey(realPath(path)))) return resolve(path);
+  const listed = () =>
+    git(['worktree', 'list', '--porcelain'], root)
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('worktree '))
+      .map((l) => l.slice('worktree '.length));
+  const known = (p: string) => pathKey(realPath(resolve(p))) === pathKey(realPath(path));
+  if (listed().some(known)) {
+    if (existsSync(path)) return inside();
+    // Its folder was deleted by hand: Git's record of it is dropped and the worktree made again on the same branch.
+    try {
+      git(['worktree', 'prune'], root);
+    } catch {
+      // checked below
+    }
+    if (listed().some(known)) {
+      throw new CoreError(409, L('Worktree 目录已被删除，但 Git 仍登记着它（可能被锁定）：{path}。请在仓库里运行 git worktree prune 后再试。', 'The worktree folder was deleted but Git still lists it (it may be locked): {path}. Run git worktree prune in the repository and try again.', { path }));
+    }
+  }
   if (existsSync(path)) throw new CoreError(409, L('Worktree 目录已存在：{path}', 'The worktree folder already exists: {path}', { path }));
   const branch = `ht/${handle}`;
   let branchExists = true;
@@ -3812,7 +4011,7 @@ function createWorktree(workspace: string, handle: string): string {
   } catch (e) {
     throw new CoreError(400, L('git worktree add 失败：{error}', 'git worktree add failed: {error}', { error: errorText(e).split('\n').slice(0, 3).join(' ') }));
   }
-  return resolve(path);
+  return inside();
 }
 
 /** Thrown by `sessionFor` while the user has not decided what to do with a session that could not be resumed. */

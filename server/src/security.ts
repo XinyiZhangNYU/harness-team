@@ -1,9 +1,24 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
 
+/**
+ * The cookie older versions kept the access token in. Cookies are shared by every port of a host, so the token went to
+ * any other server on 127.0.0.1 the same browser visited; it is no longer accepted, only cleared by the launch link.
+ */
 export const TOKEN_COOKIE = 'ht_token';
+/** WebSocket subprotocol the page asks for; the token travels as a second one, `ht.token.<token>`. */
+export const WS_PROTOCOL = 'ht';
+const WS_TOKEN_PREFIX = 'ht.token.';
+
+/**
+ * Key that only lets the page's own `<img>` and download links read attachments (they cannot send a header). Derived
+ * from the token so it stays the same across restarts.
+ */
+export function viewKeyFor(token: string): string {
+  return createHmac('sha256', token).update('attachment-view').digest('hex');
+}
 
 /** Loads the local access token from the data dir, creating it on first run. */
 export function loadOrCreateToken(dataDir: string): string {
@@ -33,7 +48,12 @@ export function parseCookies(header: string | undefined): Record<string, string>
     if (i < 0) continue;
     const k = part.slice(0, i).trim();
     const v = part.slice(i + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v; // a cookie another site set with a bare "%": keep it as it is
+    }
   }
   return out;
 }
@@ -44,6 +64,8 @@ export interface AccessPolicy {
   /** Exact origins we accept from browsers, e.g. "http://127.0.0.1:4317". */
   allowedOrigins: Set<string>;
   token: string;
+  /** See `viewKeyFor`. */
+  viewKey: string;
 }
 
 export function policyFor(port: number, token: string): AccessPolicy {
@@ -52,6 +74,7 @@ export function policyFor(port: number, token: string): AccessPolicy {
     allowedHosts: new Set(hosts),
     allowedOrigins: new Set(hosts.map((h) => `http://${h}`)),
     token,
+    viewKey: viewKeyFor(token),
   };
 }
 
@@ -66,7 +89,13 @@ export function checkHost(req: IncomingMessage, policy: AccessPolicy): AccessChe
 function presentedToken(req: IncomingMessage): string | undefined {
   const auth = req.headers.authorization;
   if (auth?.startsWith('Bearer ')) return auth.slice(7).trim();
-  return parseCookies(req.headers.cookie)[TOKEN_COOKIE];
+  return undefined;
+}
+
+/** A browser cannot set headers on a WebSocket, so the page sends the token as a subprotocol. */
+function presentedWsToken(req: IncomingMessage): string | undefined {
+  const offered = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
+  return offered.find((p) => p.startsWith(WS_TOKEN_PREFIX))?.slice(WS_TOKEN_PREFIX.length) ?? presentedToken(req);
 }
 
 /**
@@ -76,8 +105,9 @@ function presentedToken(req: IncomingMessage): string | undefined {
 /**
  * `binary`: the endpoint takes raw file bytes (attachment upload) and also accepts application/octet-stream. Like
  * application/json it is not a CORS-safelisted type, so a cross-site page still cannot send it without a preflight.
+ * `viewKey`: the key the request carried in its URL, on the one route that accepts it (reading an attachment).
  */
-export function checkApi(req: IncomingMessage, policy: AccessPolicy, opts: { binary?: boolean } = {}): AccessCheck {
+export function checkApi(req: IncomingMessage, policy: AccessPolicy, opts: { binary?: boolean; viewKey?: string | null } = {}): AccessCheck {
   const host = checkHost(req, policy);
   if (!host.ok) return host;
   const origin = req.headers.origin;
@@ -88,10 +118,11 @@ export function checkApi(req: IncomingMessage, policy: AccessPolicy, opts: { bin
   if (site !== undefined && site !== 'same-origin' && site !== 'none') {
     return { ok: false, status: 403, reason: 'cross-site request blocked' };
   }
-  if (!tokenEquals(presentedToken(req), policy.token)) {
+  const method = req.method ?? 'GET';
+  const viewing = (method === 'GET' || method === 'HEAD') && tokenEquals(opts.viewKey ?? undefined, policy.viewKey);
+  if (!viewing && !tokenEquals(presentedToken(req), policy.token)) {
     return { ok: false, status: 401, reason: 'missing or invalid access token' };
   }
-  const method = req.method ?? 'GET';
   if (method !== 'GET' && method !== 'HEAD') {
     const ct = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
     if (ct !== 'application/json' && !(opts.binary && ct === 'application/octet-stream')) {
@@ -107,7 +138,7 @@ export function checkWebSocket(req: IncomingMessage, policy: AccessPolicy): Acce
   if (!host.ok) return host;
   const origin = req.headers.origin;
   if (!origin || !policy.allowedOrigins.has(origin)) return { ok: false, status: 403, reason: 'origin not allowed' };
-  if (!tokenEquals(presentedToken(req), policy.token)) {
+  if (!tokenEquals(presentedWsToken(req), policy.token)) {
     return { ok: false, status: 401, reason: 'missing or invalid access token' };
   }
   return { ok: true };

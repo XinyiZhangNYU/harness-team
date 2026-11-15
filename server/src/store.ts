@@ -1479,6 +1479,7 @@ export class Store {
          VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
          ON CONFLICT (agent_id, room_id) DO UPDATE SET
            adapter_state = CASE WHEN native_session_id = excluded.native_session_id THEN adapter_state ELSE NULL END,
+           context_json = CASE WHEN native_session_id = excluded.native_session_id THEN context_json ELSE NULL END,
            native_session_id = excluded.native_session_id, status = 'active',
            instructions_version = excluded.instructions_version, updated_at = excluded.updated_at`,
       )
@@ -1492,6 +1493,30 @@ export class Store {
       .prepare('UPDATE native_session_bindings SET adapter_state = ? WHERE agent_id = ? AND room_id = ? AND native_session_id = ?')
       .run(state, agentId, roomId, nativeSessionId);
     return Number(r.changes) > 0;
+  }
+
+  /** How full the session's context is (ContextUsage JSON), only for that session; false when nothing was saved. */
+  setBindingContext(agentId: string, roomId: string, nativeSessionId: string, json: string): boolean {
+    const r = this.db
+      .prepare('UPDATE native_session_bindings SET context_json = ? WHERE agent_id = ? AND room_id = ? AND native_session_id = ?')
+      .run(json, agentId, roomId, nativeSessionId);
+    return Number(r.changes) > 0;
+  }
+
+  /** True when there was one to clear. */
+  clearBindingContext(agentId: string, roomId: string): boolean {
+    const r = this.db
+      .prepare('UPDATE native_session_bindings SET context_json = NULL WHERE agent_id = ? AND room_id = ? AND context_json IS NOT NULL')
+      .run(agentId, roomId);
+    return Number(r.changes) > 0;
+  }
+
+  /** The saved context usage of each member's session in this chat (sessions not closed), by agent id. */
+  roomContexts(roomId: string): { agentId: string; json: string }[] {
+    const rows = this.db
+      .prepare(`SELECT agent_id, context_json FROM native_session_bindings WHERE room_id = ? AND status != 'closed' AND context_json IS NOT NULL`)
+      .all(roomId) as Row[];
+    return rows.map((r) => ({ agentId: String(r.agent_id), json: String(r.context_json) }));
   }
 
   setBindingStatus(agentId: string, roomId: string, status: SessionBinding['status']) {

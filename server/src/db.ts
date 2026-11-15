@@ -876,6 +876,13 @@ export const MIGRATIONS: Migration[] = [
         update.run(f.input_tokens, f.cache_read_tokens, f.cache_write_tokens, f.output_tokens, f.reasoning_tokens, f.cost_usd, f.id);
     },
   },
+  {
+    version: 39,
+    name: 'context usage per binding',
+    // How full the native session's context window is (ContextUsage JSON), as its harness last reported it: shown again
+    // after a restart. Cleared when the binding moves to another session.
+    sql: `ALTER TABLE native_session_bindings ADD COLUMN context_json TEXT;`,
+  },
 ];
 
 /**
@@ -1125,13 +1132,28 @@ function backupKey(prefix: string, f: string): [string, number] {
   return m ? [m[1]!, Number(m[2] ?? 1)] : ['', 0];
 }
 
+/** Earlier days that keep their newest backup beyond the newest `keep` ones. */
+const BACKUP_DAYS = 7;
+
+/**
+ * Keeps the newest `keep` backups, and the newest backup of each of the last `BACKUP_DAYS` earlier days that has one:
+ * restarts in quick succession (a crash loop) would otherwise leave only copies from the last few minutes.
+ */
 function pruneBackups(dir: string, prefix: string, keep: number) {
   const files = readdirSync(dir)
     .filter((f) => f.startsWith(prefix + '-') && f.endsWith('.sqlite'))
     .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs, k: backupKey(prefix, f) }))
     // Newest first: by write time, then by the name's timestamp and sequence (several backups can share a second).
     .sort((a, b) => b.t - a.t || (a.k[0] < b.k[0] ? 1 : a.k[0] > b.k[0] ? -1 : b.k[1] - a.k[1]));
-  for (const { f } of files.slice(Math.max(keep, 1))) {
+  const kept = files.slice(0, Math.max(keep, 1));
+  const day = (t: number) => new Date(t).toDateString();
+  const days = new Set(kept.map((x) => day(x.t)));
+  const older = files.slice(kept.length).filter((x) => {
+    if (days.size >= BACKUP_DAYS + 1 || days.has(day(x.t))) return true;
+    days.add(day(x.t));
+    return false;
+  });
+  for (const { f } of older) {
     try {
       unlinkSync(join(dir, f));
     } catch {

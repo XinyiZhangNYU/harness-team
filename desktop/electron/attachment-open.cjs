@@ -22,6 +22,10 @@ const NO_DIRECT_OPEN = new Set(
     'command terminal tool fileloc webloc inetloc afploc ftploc pkg mpkg dmg sparseimage sparsebundle mobileconfig ' +
     'mobileprovision shortcut scpt scptd applescript workflow wflow action app prefpane kext plugin bundle osax saver ' +
     'qlgenerator mdimporter xpc webarchive jnlp zsh bash csh tcsh ksh fish ' +
+    // macOS, found by asking LaunchServices: services and libraries it runs, interpreters (Wish, Java), Terminal and
+    // Screen Sharing locations, profiles, disk images, network settings, certificates and keychains.
+    'service dylib so framework appex dext systemextension tcl term class vncloc configprofile cdr toast udif dmgpart ' +
+    'internetconnect networkconnect ipa cer crt der p12 pfx keychain keychain-db ' +
     // Linux desktops: launchers and self-running packages.
     'desktop appimage run deb rpm flatpakref snap'
   ).split(' '),
@@ -38,12 +42,37 @@ function canOpenDirectly(name) {
 
 /**
  * A folder opens in the file manager, except one whose name has an extension of the list: on macOS a `.app`,
- * `.prefPane`, `.workflow` or `.bundle` is a folder that opening runs; it is shown in its folder instead.
+ * `.prefPane`, `.workflow` or `.bundle` is a folder that opening runs; it is shown in its folder instead. On macOS
+ * that holds for any extension: whether a folder is a package that runs (`.service`, …) is up to what is installed.
  * @param {string} name
+ * @param {NodeJS.Platform} [platform]
  */
-function canOpenFolderDirectly(name) {
+function canOpenFolderDirectly(name, platform = process.platform) {
   const n = name.replace(/[\\/]+$/, '');
-  return !/\.([^.\\/]+)$/.test(n.replace(/[. ]+$/, '')) || canOpenDirectly(n);
+  const ext = /\.([^.\\/]+)$/.test(n.replace(/[. ]+$/, ''));
+  if (platform === 'darwin') return !ext;
+  return !ext || canOpenDirectly(n);
+}
+
+/**
+ * Whether an existing file or folder may be handed straight to its default program. Beyond the name: on macOS a folder
+ * laid out as a bundle (`Contents/`) is shown in Finder, and outside Windows a file anyone may execute is too (macOS
+ * runs a `.dylib` or a script in Terminal however it is named).
+ * @param {string} p
+ * @param {boolean} folder
+ * @param {NodeJS.Platform} [platform]
+ */
+function mayOpenDirectly(p, folder, platform = process.platform) {
+  try {
+    if (folder) {
+      if (!canOpenFolderDirectly(p, platform)) return false;
+      return !(platform === 'darwin' && fs.existsSync(path.join(p, 'Contents')));
+    }
+    if (!canOpenDirectly(p)) return false;
+    return platform === 'win32' || (fs.statSync(p).mode & 0o111) === 0;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -97,4 +126,4 @@ function localFilePath(raw, platform = process.platform) {
   return p;
 }
 
-module.exports = { attachmentPath, canOpenDirectly, canOpenFolderDirectly, localFilePath };
+module.exports = { attachmentPath, canOpenDirectly, canOpenFolderDirectly, localFilePath, mayOpenDirectly };

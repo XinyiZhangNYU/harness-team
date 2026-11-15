@@ -13,7 +13,7 @@ const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativ
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { attachmentPath, canOpenDirectly, canOpenFolderDirectly, localFilePath } = require('./attachment-open.cjs');
+const { attachmentPath, localFilePath, mayOpenDirectly } = require('./attachment-open.cjs');
 const { editorArgs, findEditors, looksLikeText } = require('./editors.cjs');
 const { readState, restoreBounds, writeState } = require('./window-state.cjs');
 const { keepAwakeWanted, readPrefs, writePrefs } = require('./prefs.cjs');
@@ -201,10 +201,12 @@ function main() {
       });
       let stderr = '';
       let settled = false;
-      child.stdout?.on('data', (d) => log.write(String(d)));
+      const out = log.lines();
+      const errLines = log.lines();
+      child.stdout?.on('data', (d) => out.write(String(d)));
       child.stderr?.on('data', (d) => {
         stderr = (stderr + String(d)).slice(-4000);
-        log.write(String(d));
+        errLines.write(String(d));
       });
       child.on('message', (m) => {
         if (m && m.type === 'secret') {
@@ -218,6 +220,8 @@ function main() {
         }
       });
       child.on('exit', (code) => {
+        out.flush();
+        errLines.flush();
         if (!settled) {
           settled = true;
           const err = new Error(stderr.trim().split('\n').slice(-3).join('\n') || `Core exited with code ${code}`);
@@ -367,7 +371,7 @@ function main() {
       if (action !== 'open' && action !== 'reveal') return { ok: false, error: 'denied' };
       const p = attachmentPath(dataDir, ref);
       if (!p) return { ok: false, error: 'missing' };
-      if (action === 'open' && canOpenDirectly(p)) {
+      if (action === 'open' && mayOpenDirectly(p, false)) {
         const err = await shell.openPath(p);
         if (!err) return { ok: true, revealed: false };
         log.write(`[shell] open attachment failed: ${err}`);
@@ -390,7 +394,7 @@ function main() {
       } catch {
         return { ok: false, error: 'missing' };
       }
-      if (action === 'open' && (folder ? canOpenFolderDirectly(p) : canOpenDirectly(p))) {
+      if (action === 'open' && mayOpenDirectly(p, folder)) {
         const err = await shell.openPath(p);
         if (!err) return { ok: true, revealed: false };
         log.write(`[shell] open cited file failed: ${err}`);
@@ -428,7 +432,7 @@ function main() {
         }
       }
       await syncPageLang();
-      const direct = folder ? canOpenFolderDirectly(p) : canOpenDirectly(p);
+      const direct = mayOpenDirectly(p, folder);
       const started = (child) =>
         new Promise((resolve, reject) => {
           child.once('spawn', () => {
@@ -680,8 +684,9 @@ function main() {
     ipcMain.removeAllListeners('ht:update-action');
     ipcMain.on('ht:update-action', (event, action) => {
       if (!fromPage(event) || !updater) return;
-      if (action === 'download') void updater.download();
-      else if (action === 'restart') void restartToUpdate();
+      if (action === 'download') {
+        if (!installOnQuit) void updater.download();
+      } else if (action === 'restart') void restartToUpdate();
       else if (action === 'check') void checkUpdatesNow();
     });
     void win.loadURL(info.launchUrl);
@@ -853,8 +858,14 @@ function main() {
       return;
     }
     // On macOS a folder with an extension may be a package (an .app, .prefpane, .pkg…), which opening would launch or
-    // install: it is selected in Finder instead.
-    if (process.platform === 'darwin' && path.extname(path.resolve(dir))) {
+    // install: it is selected in Finder instead. Judged by where a link leads, not by the link's own name.
+    let real = path.resolve(dir);
+    try {
+      real = fs.realpathSync(dir);
+    } catch {
+      // judged by the name given
+    }
+    if (!mayOpenDirectly(real, true)) {
       shell.showItemInFolder(path.resolve(dir));
       return;
     }
@@ -864,7 +875,7 @@ function main() {
 
   /** Help › Check for Updates: says what it found; a found update can be downloaded right away. */
   async function checkUpdatesNow() {
-    if (!updater) return;
+    if (!updater || installOnQuit) return;
     await syncPageLang();
     const r = await updater.check();
     if (r.error && !r.update) {
@@ -876,7 +887,23 @@ function main() {
       return;
     }
     const s = updater.state();
-    if (s.state === 'downloading' || s.state === 'ready') return;
+    if (s.state === 'downloading') {
+      await message({ type: 'info', buttons: [tr('好', 'OK')], title: tr('检查更新', 'Check for Updates'), message: tr(`正在下载 Harness Team ${s.version}`, `Downloading Harness Team ${s.version}`) });
+      return;
+    }
+    if (s.state === 'ready') {
+      const a = await message({
+        type: 'info',
+        buttons: [tr('重启以更新', 'Restart to Update'), tr('稍后', 'Later')],
+        defaultId: 0,
+        cancelId: 1,
+        title: tr('检查更新', 'Check for Updates'),
+        message: tr(`Harness Team ${s.version} 已下载（当前 ${app.getVersion()}）`, `Harness Team ${s.version} is downloaded (you have ${app.getVersion()})`),
+      });
+      if (a.response === 0) void restartToUpdate();
+      return;
+    }
+    if (installOnQuit) return;
     const a = await message({
       type: 'info',
       buttons: [tr('下载', 'Download'), tr('稍后', 'Later'), tr('查看说明', 'Release Notes')],
@@ -908,9 +935,10 @@ function main() {
 
   /** A scheduled check; a found update is downloaded and verified, and waits for the user's "Restart to update". */
   async function autoUpdateCheck() {
-    if (!updater || !prefs || !prefs.autoUpdate) return;
+    // After "Restart to update" the chosen installer is kept until the app quits.
+    if (!updater || !prefs || !prefs.autoUpdate || installOnQuit) return;
     const r = await updater.check();
-    if (r.update && prefs.autoUpdate && !quitting && updater.state().state === 'available') void updater.download();
+    if (r.update && prefs.autoUpdate && !quitting && !installOnQuit && updater.state().state === 'available') void updater.download();
   }
 
   /** "Restart to update": quits as the window's close does (asking when members work); the installer runs on exit. */
@@ -1076,8 +1104,31 @@ function openLog(dir) {
   } catch {
     // no previous log
   }
-  return {
+  const log = {
     file,
+    /**
+     * A writer for one output stream that only logs whole lines, so a line split across two chunks is still redacted
+     * as one.
+     */
+    lines() {
+      let rest = '';
+      return {
+        write(chunk) {
+          const text = rest + chunk;
+          const end = text.lastIndexOf('\n');
+          rest = end === -1 ? text : text.slice(end + 1);
+          if (rest.length > 64 * 1024) {
+            log.write(rest);
+            rest = '';
+          }
+          if (end !== -1) log.write(text.slice(0, end));
+        },
+        flush() {
+          if (rest) log.write(rest);
+          rest = '';
+        },
+      };
+    },
     write(text) {
       const safe = String(text)
         .split(/\r?\n/)
@@ -1093,4 +1144,5 @@ function openLog(dir) {
       }
     },
   };
+  return log;
 }

@@ -30,6 +30,7 @@ import {
   loadOrCreateToken,
   policyFor,
   TOKEN_COOKIE,
+  WS_PROTOCOL,
   tokenEquals,
 } from './security.ts';
 import { Store } from './store.ts';
@@ -45,7 +46,7 @@ import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
 import { KeyFiles, type SecretBox } from './adapters/chat/secrets.ts';
 import { PlanUsageService } from './plan-usage.ts';
 
-export const SERVER_VERSION = '0.16.4';
+export const SERVER_VERSION = '0.16.5';
 
 export interface AppOptions {
   /** 0 = pick a free port (tests). */
@@ -372,6 +373,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     core = new Core(store, bus, registry, {
       protectedDirs: [opts.dataDir],
       attachmentsDir: join(opts.dataDir, 'attachments'),
+      browserDir: join(opts.dataDir, 'browser'),
       chatModels: chatProviders,
       planUsage: (k) => planUsage.get(k),
     });
@@ -492,7 +494,12 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     auditLog: opts.teamMcpAuditLog,
     extensionTokens,
   });
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 64 * 1024,
+    // Answer with the page's own subprotocol, never the one that carries the token.
+    handleProtocols: (offered) => (offered.has(WS_PROTOCOL) ? WS_PROTOCOL : false),
+  });
 
   let vite: { middlewares: (req: IncomingMessage, res: ServerResponse, next: () => void) => void; close(): Promise<void> } | null =
     null;
@@ -524,7 +531,12 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse) {
     setSecurityHeaders(res, !!opts.dev, policy);
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      return sendText(res, 400, 'bad request');
+    }
 
     if (url.pathname.startsWith(TEAM_MCP_PATH)) {
       // Agent-side collaboration endpoint; authenticated only by the per-session token in the path.
@@ -536,7 +548,10 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     }
 
     if (url.pathname.startsWith('/api/')) {
-      const check = checkApi(req, policy, { binary: UPLOAD_PATH.test(url.pathname) });
+      const check = checkApi(req, policy, {
+        binary: UPLOAD_PATH.test(url.pathname),
+        viewKey: RAW_ATTACHMENT_PATH.test(url.pathname) ? url.searchParams.get('k') : null,
+      });
       if (!check.ok) return sendJson(res, check.status, { error: check.reason });
       return handleApi(req, res, url);
     }
@@ -545,11 +560,14 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     if (!host.ok) return sendText(res, host.status, host.reason);
 
     if (url.pathname === '/auth') {
-      // One-time login link printed on the console: sets an HttpOnly, SameSite=Strict cookie, then strips the token from the URL.
+      // Login link printed on the console. The token goes to the page in the fragment (never sent to a server), and the
+      // page keeps it in its own storage, which, unlike a cookie, no other port of this host can read. The cookie older
+      // versions set is cleared.
       if (!tokenEquals(url.searchParams.get('token') ?? undefined, token)) return sendText(res, 401, 'invalid token');
-      res.setHeader('Set-Cookie', `${TOKEN_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`);
+      res.setHeader('Set-Cookie', `${TOKEN_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+      res.setHeader('Cache-Control', 'no-store');
       res.statusCode = 302;
-      res.setHeader('Location', '/');
+      res.setHeader('Location', `/#ht=${token}&hv=${policy.viewKey}`);
       return res.end();
     }
 
@@ -909,16 +927,33 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   }
 
   // ---- WebSocket: server -> client event stream ----
+  const refuse = (socket: Duplex, status: number, reason: string) => {
+    socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.destroy();
+  };
+  // Upgrades left to Vite's HMR in dev; closed with the server so they cannot hold it open.
+  const devUpgrades = new Set<Duplex>();
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    if (url.pathname !== '/ws') return; // leave other upgrades (e.g. Vite HMR in dev) alone
-    const check = checkWebSocket(req, policy);
-    if (!check.ok) {
-      socket.write(`HTTP/1.1 ${check.status} ${check.reason}\r\nConnection: close\r\n\r\n`);
+    // Runs before any check, for anyone who can reach the port: nothing here may throw.
+    try {
+      let pathname: string;
+      try {
+        pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+      } catch {
+        return refuse(socket, 400, 'Bad Request');
+      }
+      if (pathname !== '/ws') {
+        if (!vite) return refuse(socket, 404, 'Not Found');
+        devUpgrades.add(socket);
+        socket.once('close', () => devUpgrades.delete(socket));
+        return;
+      }
+      const check = checkWebSocket(req, policy);
+      if (!check.ok) return refuse(socket, check.status, check.reason);
+      wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws));
+    } catch {
       socket.destroy();
-      return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws));
   });
 
   function onConnection(ws: WebSocket) {
@@ -969,8 +1004,10 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       for (const client of wss.clients) client.terminate();
       wss.close();
       if (vite) await vite.close();
-      await new Promise<void>((r) => server.close(() => r()));
+      for (const s of devUpgrades) s.destroy();
+      const closed = new Promise<void>((r) => server.close(() => r()));
       server.closeAllConnections();
+      await closed;
       db.close();
       lock.release();
     },
@@ -1024,6 +1061,7 @@ function intParam(url: URL, name: string): number | undefined {
 }
 
 const UPLOAD_PATH = /^\/api\/rooms\/[^/]+\/attachments$/;
+const RAW_ATTACHMENT_PATH = /^\/api\/attachments\/[^/]+\/raw$/;
 const IMAGE_TYPES = new Set<string>(IMAGE_MIME_TYPES);
 
 async function readRaw(req: IncomingMessage, max: number): Promise<Buffer> {

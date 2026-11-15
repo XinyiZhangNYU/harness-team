@@ -20,6 +20,8 @@ interface Texts {
   trigger: string;
   /** Heading of a message the user added to a turn that is running (steer). */
   steer: string;
+  /** Heading of a message another member handed on, added by the user to a turn that is running. */
+  steerRelay: (from: string) => string;
   hint: string;
   pointer: string;
   reply: string;
@@ -74,6 +76,7 @@ const TEXTS: Record<AgentLanguage, Texts> = {
   zh: {
     trigger: '—— 需要你处理的消息 ——',
     steer: '—— 你工作时用户补充了一条消息，请结合它继续当前任务 ——',
+    steerRelay: (from) => `—— 你工作时 ${from} 发来一条消息，用户把它插入了当前回合，请结合它继续当前任务 ——`,
     hint: '协作方式：',
     pointer: '（来源规则与协作方式见会话开头的 Harness Team 说明。）',
     reply: '请用简体中文回复（除非用户另有要求）。',
@@ -120,6 +123,7 @@ const TEXTS: Record<AgentLanguage, Texts> = {
   en: {
     trigger: '—— Messages for you to handle ——',
     steer: '—— The user added a message while you were working; take it into account as you go on ——',
+    steerRelay: (from) => `—— ${from} sent a message while you were working, and the user added it to this turn; take it into account as you go on ——`,
     hint: 'How to work together: ',
     pointer: '(The source rule and how to work together are in the Harness Team notes at the start of this session.)',
     reply: 'Reply in English unless the user asks otherwise.',
@@ -347,10 +351,12 @@ export function buildEnvelope(input: EnvelopeInput): string {
 }
 
 /**
- * The text of a user message added to the turn that is running (steer): the message as it would appear among the
- * messages to handle, under its own heading. The rest of the envelope is already in the turn.
+ * The text of a message added to the turn that is running (steer), the user's own or one another member handed on:
+ * the message as it would appear among the messages to handle, under its own heading. The rest of the envelope is already in the turn.
  */
 export function buildSteerText(input: Pick<EnvelopeInput, 'room' | 'language' | 'agentById' | 'seqOf' | 'attachmentPath'>, m: Message): string {
   const full = { ...input, self: {} as Agent, members: [], triggers: [m], context: [], omitted: 0, teamMcp: false } as EnvelopeInput;
-  return [T(langOf(full)).steer, line(m, full, TRIGGER_MAX, true)].join('\n');
+  const lang = langOf(full);
+  const head = m.senderKind === 'agent' ? T(lang).steerRelay(senderLabel(m, input.agentById, lang)) : T(lang).steer;
+  return [head, line(m, full, TRIGGER_MAX, true)].join('\n');
 }

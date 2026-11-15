@@ -5,12 +5,22 @@ const MAX_INTERVAL_MINUTES = 30 * 24 * 60;
 
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
+/**
+ * A one-off time the scheduler can hold: years 1970–9999. Run times are stored and compared as ISO text, where a year
+ * past 9999 (`+010000-…`) sorts before every ordinary time and would fire at once and keep the scheduler busy.
+ */
+function onceTime(text: string): Date | null {
+  const at = new Date(text);
+  const year = at.getUTCFullYear();
+  return Number.isNaN(at.getTime()) || year < 1970 || year > 9999 ? null : at;
+}
+
 /** Checks a repeat rule from the client and returns it in its stored form, or an error (L-style pair). */
 export function normalizeRepeat(r: ScheduleRepeat): { repeat: ScheduleRepeat } | { error: [string, string] } {
   switch (r.kind) {
     case 'once': {
-      const at = new Date(r.at);
-      if (!r.at || Number.isNaN(at.getTime())) return { error: ['时间无效', 'Invalid time'] };
+      const at = r.at ? onceTime(r.at) : null;
+      if (!at) return { error: ['时间无效', 'Invalid time'] };
       return { repeat: { kind: 'once', at: at.toISOString() } };
     }
     case 'daily':
@@ -36,8 +46,9 @@ export function normalizeRepeat(r: ScheduleRepeat): { repeat: ScheduleRepeat } |
 export function nextRunAfter(r: ScheduleRepeat, from: Date): Date | null {
   switch (r.kind) {
     case 'once': {
-      const at = new Date(r.at);
-      return at.getTime() > from.getTime() ? at : null;
+      // A task stored before years were checked never fires.
+      const at = onceTime(r.at);
+      return at && at.getTime() > from.getTime() ? at : null;
     }
     case 'interval':
       return new Date(from.getTime() + r.minutes * 60_000);

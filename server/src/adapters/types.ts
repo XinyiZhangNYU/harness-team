@@ -127,6 +127,8 @@ export interface OpenSessionArgs {
   onAdapterState?: (nativeSessionId: string, state: string | null) => void;
   /** A cost the runtime reported after the turn it belongs to ended (no turn runs): recorded for the last turn. */
   onLateUsage?: (usage: TurnUsage) => void;
+  /** How full the session's context is, whenever the runtime reports it (also while a turn runs). */
+  onContext?: (nativeSessionId: string, usage: ContextUsage) => void;
   /** Present when the runtime declares capabilities.teamMcp and the Core serves Team MCP. */
   teamMcp?: TeamMcpConfig;
   /** Harness Team's browser as an MCP server (Agent.browser), when the runtime declares capabilities.teamMcp. */
@@ -150,6 +152,11 @@ export interface OpenSessionArgs {
   billing?: () => RuntimeBilling | null;
   /** Tells the Core how the runtime itself reports the own login is billed (after the check above). */
   onBilling?: (billing: RuntimeBilling) => void;
+  /**
+   * The session was closed only because it sat idle and is resumed now: what the runtime reports on start was already
+   * shown in the room, so the adapter does not post it again.
+   */
+  reopened?: boolean;
 }
 
 /** Per-agent native model settings. null = leave it to the runtime's own default configuration. */
