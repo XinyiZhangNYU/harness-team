@@ -443,7 +443,7 @@ function ProviderForm(props: {
             </div>
             {unlisted.length > 0 && (
               <details className="sessions">
-                <summary>{t('cp.fromList', { n: unlisted.length })}</summary>
+                <summary>{t(check?.listed ? 'cp.fromList' : 'cp.fromPreset', { n: unlisted.length })}</summary>
                 <ul className="model-list">
                   {unlisted.map((id) => (
                     <li key={id}>

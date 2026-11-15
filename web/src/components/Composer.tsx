@@ -406,10 +406,7 @@ export function Composer(props: {
     <div className={`composer${hasAttachments ? ' has-attachments' : ''}${quotes.length ? ' has-quotes' : ''}`}>
       {steerSkips.length > 0 && (
         <div className="steer-notice" role="status">
-          {(['unsupported', 'elsewhere'] as const).map((reason) => {
-            const handles = steerSkips.filter((s) => s.reason === reason).map((s) => `@${s.handle}`);
-            return handles.length ? <div key={reason}>{t(reason === 'unsupported' ? 'composer.steerUnsupported' : 'composer.steerElsewhere', { handles: handles.join(t('common.listSep')) })}</div> : null;
-          })}
+          <div>{t('composer.steerUnsupported', { handles: steerSkips.map((s) => `@${s.handle}`).join(t('common.listSep')) })}</div>
         </div>
       )}
       <DraftStrip drafts={atts.drafts} onRemove={atts.remove} />

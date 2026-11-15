@@ -11,7 +11,7 @@ import { AttachmentGrid, FileCitationChip } from './Attachments.tsx';
 import { DeliveryChips } from './DeliveryChips.tsx';
 import { Icon } from './Icon.tsx';
 import { AgentAvatar, RuntimeBadge } from './RuntimeBadge.tsx';
-import { ActivityItem, ApprovalCard, SessionChoiceCard } from './RuntimeEvents.tsx';
+import { ActivityItem, ApprovalCard, QuotaCard, SessionChoiceCard } from './RuntimeEvents.tsx';
 
 function statusLabel(t: TFunc, s: Message['status']): string | null {
   return s === 'streaming' ? t('msg.streaming') : s === 'interrupted' ? t('msg.interrupted') : s === 'failed' ? t('msg.failed') : null;
@@ -126,6 +126,8 @@ export const MessageItem = memo(function MessageItem(props: {
   sender?: AgentWithStatus;
   deliveries?: DeliveryInfo[];
   agents?: Record<string, AgentWithStatus>;
+  /** The chat's members (who a stopped member's work can be handed to). */
+  members?: AgentWithStatus[];
   /** Runtime rows (tool activity, approvals): show the member's avatar in the gutter. */
   showAvatar?: boolean;
   /** Takes back the user's queued message (`edit`: its text goes back to the composer). */
@@ -164,6 +166,9 @@ export const MessageItem = memo(function MessageItem(props: {
 
   const noticeMeta = m.meta?.type === 'notice' ? m.meta.notice : null;
   const body = noticeText(noticeMeta, m.body);
+  if (m.kind === 'system' && m.meta?.type === 'notice' && m.meta.quota) {
+    return <QuotaCard message={m} sender={props.agents?.[m.meta.quota.agentId]} members={props.members ?? []} />;
+  }
   if (m.kind === 'system' && m.meta?.type === 'notice' && m.meta.sessionChoice) {
     return <SessionChoiceCard message={m} sender={props.agents?.[m.meta.sessionChoice.agentId]} />;
   }

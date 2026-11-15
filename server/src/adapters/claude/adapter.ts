@@ -20,6 +20,8 @@ import type {
   FileChange,
   PermissionMode,
   PermissionModeAvailability,
+  ContextUsage,
+  PlanUsage,
   RuntimeBilling,
 } from '../../../../shared/protocol.ts';
 import { PERMISSION_MODES, STANDARD_SPEED } from '../../../../shared/protocol.ts';
@@ -57,6 +59,7 @@ import {
 import { type ClaudeAuthSummary, claudeLogin, type ClaudeLogin, nativeClaudeEnv } from './detect.ts';
 import { StreamJsonProcess } from './process.ts';
 import { TaskBoard } from './tasks.ts';
+import { claudeContextUsage, claudePlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
 import { choiceTexts, elicitationContent, fieldsFromSchema } from '../forms.ts';
 
 /**
@@ -612,6 +615,40 @@ export class ClaudeAdapter implements RuntimeAdapter {
     }
   }
 
+  onPlanUsage?: (usage: PlanUsage) => void;
+
+  /**
+   * The plan's usage from Claude Code's `get_usage` control request (no model request). A running member's process is
+   * asked when there is one; otherwise a short-lived process is started for it. A login billed per token has no plan.
+   */
+  async readPlanUsage(): Promise<PlanUsage | null> {
+    if (this.nativeProblem()) return null;
+    if (this.login().billing === 'metered_api') return meteredPlanUsage('claude');
+    const live = [...this.sessions].map((s) => s.process).find((p) => p?.running && !p.killRequested);
+    if (live) return claudePlanUsage(await live.control({ subtype: 'get_usage', skip_behaviors: true }, 20_000), this.login().billing);
+    const o = this.opts;
+    const args = [...(o.argsPrefix ?? []), ...CLAUDE_FLAGS, '--no-session-persistence', '--session-id', randomUUID()];
+    const proc = new StreamJsonProcess(o.command, args, { cwd: tmpdir(), env: nativeClaudeEnv(o.baseEnv ?? process.env), killTree: o.killTree }, { onMessage() {}, onExit() {} });
+    try {
+      proc.start();
+      const init: any = await proc.control({ subtype: 'initialize' }, o.startTimeoutMs ?? 60_000);
+      const billing = accountBilling(init).billing ?? this.login().billing;
+      if (billing === 'metered_api') return meteredPlanUsage('claude');
+      return claudePlanUsage(await proc.control({ subtype: 'get_usage', skip_behaviors: true }, 20_000), billing);
+    } finally {
+      await proc.terminate().catch(() => {});
+    }
+  }
+
+  /** After a member's turn on the plan: its process is asked for the plan usage, and the answer is reported. */
+  planUsageAfterTurn(proc: StreamJsonProcess): void {
+    if (!this.onPlanUsage || !proc.running) return;
+    proc.control({ subtype: 'get_usage', skip_behaviors: true }, 20_000).then(
+      (res) => this.onPlanUsage?.(claudePlanUsage(res, 'subscription')),
+      () => {},
+    );
+  }
+
   async dispose(): Promise<void> {
     await Promise.all([...this.sessions].map((s) => s.close().catch(() => {})));
     this.sessions.clear();
@@ -991,6 +1028,13 @@ class ClaudeSession implements AgentSession {
     }
   }
 
+  /** Claude Code's `get_context_usage` (what `/context` shows) from the session's running process; no model request. */
+  async contextUsage(): Promise<ContextUsage | null> {
+    const proc = this.proc;
+    if (!proc?.running || proc.killRequested) return null;
+    return claudeContextUsage(await proc.control({ subtype: 'get_context_usage', detail: 'summary' }, 15_000));
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     this.adapter.forget(this);
@@ -1321,6 +1365,7 @@ class ClaudeTurn {
     // A message Claude Code never confirmed goes back to the Core, which queues it for the next turn.
     for (const uuid of this.steered.keys()) this.steerAnswer(uuid, { ok: false, error: NO_TURN });
     this.finished = true;
+    if (this.session.billing === 'subscription') this.session.adapter.planUsageAfterTurn(this.proc);
     this.finish(this.usage ? { ...r, usage: this.usage } : r);
   }
 
@@ -1644,7 +1689,9 @@ class ClaudeTurn {
     this.rateLimit = info;
     if (info.status === 'rejected' && !this.quotaNoticed) {
       this.quotaNoticed = true;
-      this.emit(noticeEvent(N('claude.quotaReached', { type: claudeLimitName(info.rateLimitType), reset: info.resetsAt ? N('claude.quotaReset', { time: fmtTime(info.resetsAt) }) : null })));
+      const notice = N('claude.quotaReached', { type: claudeLimitName(info.rateLimitType), reset: info.resetsAt ? N('claude.quotaReset', { time: fmtTime(info.resetsAt) }) : null });
+      const at = typeof info.resetsAt === 'number' && info.resetsAt > 0 ? new Date(info.resetsAt < 1e12 ? info.resetsAt * 1000 : info.resetsAt).toISOString() : null;
+      this.emit({ type: 'quota.reached', notice, resetsAt: at });
     } else if (info.status === 'allowed_warning') {
       this.emit(
         noticeEvent(

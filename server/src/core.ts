@@ -3,6 +3,9 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type {
+  ContextUsage,
+  PlanUsage,
+  QuotaChoice,
   Agent,
   AgentCommands,
   CollabMode,
@@ -34,8 +37,6 @@ import type {
   RuntimeSpeedOption,
   SessionChoice,
   SessionChoiceOption,
-  Task,
-  TaskStatus,
   ScheduledTask,
   CreateScheduleRequest,
   UpdateScheduleRequest,
@@ -48,7 +49,7 @@ import type {
   SteerSkip,
   SteerQueuedResponse,
 } from '../../shared/protocol.ts';
-import { errorNotice, L, type Localized, N, type NoticeText, permissionLabel, zhOf, zhText } from '../../shared/notices.ts';
+import { errorNotice, L, type Localized, N, type NoticeCode, type NoticeText, permissionLabel, renderNotice, zhOf, zhText } from '../../shared/notices.ts';
 import { ALL_HANDLE, ATTACHMENT_LIMITS, SCHEDULE_MEMBER_MAX_PER_ROOM, SCHEDULE_MEMBER_MIN_INTERVAL_MINUTES, type ScheduleRepeat, SPEED_RUNTIMES, STANDARD_SPEED, type ChatMemberSettings, DEFAULT_CHAT_MEMBER, COLLAB_WARNING_VERSION, PERMISSION_WARNING_VERSION, RISKY_PERMISSION_MODES, browserApprovalMode, type BrowserApprovalMode, HANDLE_MAX, HANDLE_PATTERN, isAgentAvatar, isAvatarDefaultKey, PERMISSION_MODES, type AvatarDefaults, RESERVED_HANDLES, handleKey, handleLength, parseMentions, parseSlashCommand, unquotePath } from '../../shared/protocol.ts';
 import type { AdapterRegistry } from './adapters/registry.ts';
 import { answersSummary, checkAnswers } from './adapters/forms.ts';
@@ -76,6 +77,7 @@ import { redactStrings, redactText, StreamRedactor } from './redact.ts';
 import { redactLocalized } from './message-copy.ts';
 import { pathKey, pathsOverlap, relativeInside } from './path-key.ts';
 import { nextRunAfter, normalizeRepeat } from './schedule.ts';
+import { isPlanRuntime } from './plan-usage.ts';
 
 /** A scheduled run found more than this late (the app was closed, the computer slept) is recorded as missed, not sent. */
 export const SCHEDULE_GRACE_MS = 5 * 60_000;
@@ -93,15 +95,20 @@ export class CoreError extends Error {
   }
 }
 
-interface AgentRuntimeState {
-  status: AgentStatus;
-  /** Queued deliveries (persisted as `queued`), possibly for several rooms. */
+/**
+ * One member in one chat: its own session, queue and turn. A member runs one turn at a time per chat; its chats run at
+ * the same time (a shared working folder still takes turns, see acquireWorkspace).
+ */
+interface MemberLane {
+  agentId: string;
+  roomId: string;
+  status: 'idle' | 'working' | 'waiting';
+  /** Queued deliveries of this member in this chat (persisted as `queued`). */
   queue: DeliveryInfo[];
   current: AbortController | null;
   draining: boolean;
   kick: NodeJS.Immediate | null;
-  /** Room and hop of the batch being processed (used for Team MCP sends during the turn). */
-  turnRoom: string | null;
+  /** Hop of the batch being processed (used for Team MCP sends during the turn). */
   turnHop: number;
   /** Working folder of the batch being processed (workspaceKey), whether or not it holds that folder's lock. */
   turnFolder: string | null;
@@ -114,10 +121,10 @@ interface AgentRuntimeState {
   /** The last turn ended on the platform side, but the runtime has not confirmed the native turn stopped. */
   unsettled: Promise<void> | null;
   /**
-   * Room the drain loop is serving, from waiting for the workspace until the native turn is confirmed ended
-   * (wider than `turnRoom`). A room with an active agent cannot be deleted.
+   * From waiting for the workspace until the native turn is confirmed ended (wider than `current`). A chat with an
+   * active member cannot be deleted.
    */
-  activeRoom: string | null;
+  active: boolean;
   /** The turn running now (from its reply placeholder on): user messages added to it (steer) share its reply. */
   live: LiveTurn | null;
 }
@@ -146,8 +153,10 @@ interface LiveApproval {
 
 /** Exclusive use of one working directory: the holder runs a turn, the others wait in order. */
 interface WorkspaceLock {
+  /** The lane (`agentId:roomId`) holding the folder, and its member. */
   holder: string;
-  waiters: { agentId: string; grant: (ok: boolean) => void }[];
+  holderAgent: string;
+  waiters: { lane: string; agentId: string; grant: (ok: boolean) => void }[];
 }
 
 /** Identity bound to a Team MCP token. Assigned by the Core; never taken from tool arguments. */
@@ -190,8 +199,11 @@ export class Core {
   private readonly store: Store;
   private readonly bus: EventBus;
   private readonly registry: AdapterRegistry;
-  private readonly agents = new Map<string, AgentRuntimeState>();
+  /** Each member's turn state per chat, by `agentId:roomId`. */
+  private readonly lanes = new Map<string, MemberLane>();
   private readonly sessions = new Map<string, AgentSession>();
+  /** How full each member's context window is in each chat (`agentId:roomId`), as its harness last reported it. */
+  private readonly contextUsage = new Map<string, ContextUsage>();
   /** Only direct pending deliveries may use these originals; history always uses the stored copy. */
   private readonly pendingUserInputs = new Map<string, { roomId: string; body: string; commandArgs?: string }>();
   /** Per agent:room, the reply of the turn that runs or ran last (a cost the runtime reports late is recorded there). */
@@ -257,9 +269,10 @@ export class Core {
     store: Store,
     bus: EventBus,
     registry: AdapterRegistry,
-    opts: { protectedDirs?: string[]; attachmentsDir?: string; chatModels?: ChatModelResolver } = {},
+    opts: { protectedDirs?: string[]; attachmentsDir?: string; chatModels?: ChatModelResolver; planUsage?: (kind: PlanUsage['runtime']) => PlanUsage | null } = {},
   ) {
     this.chatModels = opts.chatModels ?? null;
+    this.planUsage = opts.planUsage ?? (() => null);
     this.store = store;
     this.bus = bus;
     this.registry = registry;
@@ -419,7 +432,7 @@ export class Core {
         replyTo: m.id,
       });
     }
-    for (const d of res.requeue) this.state(d.agentId).queue.push(d);
+    for (const d of res.requeue) this.lane(d.agentId, d.roomId).queue.push(d);
   }
 
   /**
@@ -443,7 +456,7 @@ export class Core {
       this.sweepTimer = setInterval(sweep, 3600_000);
       this.sweepTimer.unref();
     }
-    for (const [agentId, st] of this.agents) if (st.queue.length) this.kick(agentId);
+    for (const ln of this.lanes.values()) if (ln.queue.length) this.kick(ln);
     this.runDueSchedules();
   }
 
@@ -538,9 +551,30 @@ export class Core {
       members: this.store.listMembers(roomId).map((a) => this.withStatus(a)),
       messages,
       deliveries: this.store.listRoomDeliveries(roomId, { minSeq: messages[0]?.seq ?? 0 }),
-      tasks: this.store.listTasks(roomId),
       schedules: this.store.listSchedules(roomId),
+      context: this.contextOf(roomId),
     };
+  }
+
+  private contextOf(roomId: string): Record<string, ContextUsage> {
+    const out: Record<string, ContextUsage> = {};
+    for (const [key, u] of this.contextUsage) if (key.endsWith(`:${roomId}`)) out[key.slice(0, key.length - roomId.length - 1)] = u;
+    return out;
+  }
+
+  /** After a turn: the session is asked how full its context is (no model request); a failed read changes nothing. */
+  private async readContext(agentId: string, roomId: string, session: AgentSession): Promise<void> {
+    if (!session.contextUsage) return;
+    const usage = await session.contextUsage().catch(() => null);
+    const key = `${agentId}:${roomId}`;
+    if (!usage || this.sessions.get(key) !== session) return;
+    this.contextUsage.set(key, usage);
+    this.bus.publish({ type: 'context.updated', roomId, agentId, usage });
+  }
+
+  /** The member's session in this chat is gone or replaced: its context is no longer known. */
+  private dropContext(agentId: string, roomId: string): void {
+    if (this.contextUsage.delete(`${agentId}:${roomId}`)) this.bus.publish({ type: 'context.updated', roomId, agentId, usage: null });
   }
 
   /** The page of messages before `beforeSeq` (scrolling back in a chat), with their deliveries. */
@@ -639,9 +673,10 @@ export class Core {
     if (!cur.autoPaused && room.autoPaused) {
       // Pull not-yet-dispatched agent-to-agent deliveries of this room out of the queues.
       let held = 0;
-      for (const st of this.agents.values()) {
+      for (const st of this.lanes.values()) {
+        if (st.roomId !== roomId) continue;
         st.queue = st.queue.filter((d) => {
-          if (d.roomId !== roomId || d.origin !== 'agent') return true;
+          if (d.origin !== 'agent') return true;
           this.publishDelivery(this.store.updateDelivery(d.id, { state: 'held' }));
           held++;
           return false;
@@ -673,19 +708,20 @@ export class Core {
   async deleteRoom(roomId: string): Promise<void> {
     const room = this.store.getRoom(roomId);
     if (!room) throw new CoreError(404, 'room not found');
-    const busy = [...this.agents.entries()]
-      .filter(([, st]) => st.activeRoom === roomId)
-      .map(([id]) => '@' + (this.store.getAgent(id)?.handle ?? id));
+    const busy = [...this.lanes.values()]
+      .filter((st) => st.roomId === roomId && st.active)
+      .map((st) => '@' + (this.store.getAgent(st.agentId)?.handle ?? st.agentId));
     if (busy.length) {
       throw new CoreError(409, L('{who} 仍在这个群聊中运行或等待工作目录，请先中断，等其停止后再删除。', 'Still running or waiting for a working folder in this chat: {who}. Interrupt first, then delete once they have stopped.', { who: busy }));
     }
-    for (const st of this.agents.values()) st.queue = st.queue.filter((d) => d.roomId !== roomId);
+    for (const [key, st] of this.lanes) if (st.roomId === roomId) this.lanes.delete(key);
     for (const [id, input] of this.pendingUserInputs) if (input.roomId === roomId) this.pendingUserInputs.delete(id);
     for (const [id, a] of this.liveApprovals) if (a.roomId === roomId) this.liveApprovals.delete(id);
     for (const [token, id] of this.teamTokens) if (id.roomId === roomId) this.teamTokens.delete(token);
     const suffix = `:${roomId}`;
     for (const key of [...this.teamTokenByKey.keys()]) if (key.endsWith(suffix)) this.teamTokenByKey.delete(key);
     for (const key of [...this.lastReply.keys()]) if (key.endsWith(suffix)) this.lastReply.delete(key);
+    for (const key of [...this.contextUsage.keys()]) if (key.endsWith(suffix)) this.contextUsage.delete(key);
     const sessions: AgentSession[] = [];
     for (const [key, s] of this.sessions) {
       if (!key.endsWith(suffix)) continue;
@@ -1051,17 +1087,14 @@ export class Core {
     if (browserChanged && !patch.browser) this.release(agentId, null);
     if (collabChanged) agent = this.setCollabMode(agent, patch.collabMode!);
     let applies: UpdateAgentResponse['applies'] = 'now'; // a display name, avatar or language applies at once (language: next turn)
-    if (browserChanged) {
-      const st = this.agents.get(agentId);
-      if (st?.current || st?.waiting) applies = 'after_turn';
-    }
+    const running = this.lanesOf(agentId).filter((st) => st.current || st.waiting);
+    if (browserChanged && running.length) applies = 'after_turn';
     if (configChanged) {
-      const st = this.agents.get(agentId);
-      const busy = !!(st?.current || st?.waiting);
+      const busy = running.length > 0;
       applies = busy ? 'after_turn' : 'now';
       const prefix = `${agentId}:`;
       const rooms = new Set([...this.sessions.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length)));
-      if (st?.turnRoom) rooms.add(st.turnRoom);
+      for (const st of running) if (st.current) rooms.add(st.roomId);
       if (rooms.size || busy) this.configPending.add(agentId);
       const saved = N('agent.configSaved', {
         handle: agent.handle,
@@ -1092,7 +1125,7 @@ export class Core {
     for (const roomId of rooms) this.systemNotice(roomId, text);
     if (mode === 'restricted') {
       const pending: DeliveryInfo[] = [];
-      for (const st of this.agents.values()) {
+      for (const st of this.lanes.values()) {
         st.queue = st.queue.filter((d) => {
           if (!this.restrictedDelivery(d)) return true;
           pending.push(d);
@@ -1222,7 +1255,7 @@ export class Core {
     if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
     const agent = this.store.getAgent(agentId);
     if (!agent || !this.store.isMember(roomId, agentId)) throw new CoreError(404, 'member not found');
-    if (this.agents.get(agentId)?.activeRoom === roomId) {
+    if (this.lanes.get(`${agentId}:${roomId}`)?.active) {
       throw new CoreError(409, L('@{handle} 正在这个群聊中运行或等待工作目录，请先中断，等其停止后再移出。', '@{handle} is running or waiting for a working folder in this chat; interrupt it first and remove it once it has stopped.', { handle: agent.handle }));
     }
     const session = this.detach(agentId, roomId, L('成员已移出群聊', 'The member was removed from the chat'));
@@ -1252,7 +1285,7 @@ export class Core {
     const next = pathKey(ws) === pathKey(agent.workspace) ? null : ws;
     const cur = this.store.memberWorkspace(roomId, agentId);
     if ((next === null ? null : pathKey(next)) === (cur === null ? null : pathKey(cur))) return this.store.getRoom(roomId)!;
-    if (this.agents.get(agentId)?.activeRoom === roomId) {
+    if (this.lanes.get(`${agentId}:${roomId}`)?.active) {
       throw new CoreError(
         409,
         L('@{handle} 正在这个群聊中运行或等待工作目录，请等其停止后再改工作目录。', '@{handle} is running or waiting for a working folder in this chat; change its folder once it has stopped.', { handle: agent.handle }),
@@ -1262,6 +1295,7 @@ export class Core {
     const key = `${agentId}:${roomId}`;
     const session = this.sessions.get(key);
     this.sessions.delete(key);
+    this.dropContext(agentId, roomId);
     const binding = this.store.getBinding(agentId, roomId);
     if (binding && binding.status !== 'closed') {
       this.store.setBindingStatus(agentId, roomId, 'closed');
@@ -1307,15 +1341,14 @@ export class Core {
   async deleteAgent(agentId: string): Promise<void> {
     const agent = this.store.getAgent(agentId);
     if (!agent || agent.deletedAt) throw new CoreError(404, 'agent not found');
-    const st = this.agents.get(agentId);
-    if (st && (st.activeRoom || st.current || st.draining || st.unsettled)) {
+    if (this.lanesOf(agentId).some((st) => st.active || st.current || st.draining || st.unsettled)) {
       throw new CoreError(409, L('@{handle} 正在运行或等待工作目录，请先中断，等其停止后再删除。', '@{handle} is running or waiting for a working folder; interrupt it first and delete it once it has stopped.', { handle: agent.handle }));
     }
     const rooms = this.store.roomsOf(agentId);
     const defaultIn = new Set(rooms.filter((roomId) => this.store.defaultResponders(roomId).includes(agentId)));
     const sessions = rooms.map((roomId) => this.detach(agentId, roomId, L('成员已删除', 'The member was deleted')));
     this.store.deleteAgent(agentId);
-    this.agents.delete(agentId);
+    for (const st of this.lanesOf(agentId)) this.lanes.delete(`${agentId}:${st.roomId}`);
     for (const key of [...this.lastReply.keys()]) if (key.startsWith(`${agentId}:`)) this.lastReply.delete(key);
     this.effective.delete(agentId);
     this.permission.delete(agentId);
@@ -1333,8 +1366,9 @@ export class Core {
 
   /** Drops an agent's pending work in one room and forgets its live handles there; returns the session to close. */
   private detach(agentId: string, roomId: string, reason: Localized): AgentSession | undefined {
-    const st = this.agents.get(agentId);
-    if (st) st.queue = st.queue.filter((d) => d.roomId !== roomId);
+    const st = this.lanes.get(`${agentId}:${roomId}`);
+    if (st) st.queue = [];
+    if (st && !st.active && !st.draining && !st.kick) this.lanes.delete(`${agentId}:${roomId}`);
     this.parked.delete(`${agentId}:${roomId}`);
     this.sessionChoices.delete(`${agentId}:${roomId}`);
     for (const d of this.store.pendingDeliveries(agentId, roomId)) {
@@ -1347,6 +1381,7 @@ export class Core {
     this.teamTokenByKey.delete(key);
     const session = this.sessions.get(key);
     this.sessions.delete(key);
+    this.dropContext(agentId, roomId);
     this.release(agentId, roomId);
     return session;
   }
@@ -1596,14 +1631,14 @@ export class Core {
     if (!waiting.length) throw new CoreError(409, L('这条消息已经发出，不能撤回', 'This message was already sent; it cannot be withdrawn'));
     const parkedKey = (d: DeliveryInfo) => `${d.agentId}:${d.roomId}`;
     const inQueue = (d: DeliveryInfo) =>
-      d.state === 'held' || this.state(d.agentId).queue.some((x) => x.id === d.id) || (this.parked.get(parkedKey(d)) ?? []).some((x) => x.id === d.id);
+      d.state === 'held' || !!this.lanes.get(parkedKey(d))?.queue.some((x) => x.id === d.id) || (this.parked.get(parkedKey(d)) ?? []).some((x) => x.id === d.id);
     const busy = waiting.filter((d) => !inQueue(d));
     if (busy.length) {
       throw new CoreError(409, L('{who} 已经开始接收这条消息，不能撤回', '{who} already started taking this message; it cannot be withdrawn', { who: busy.map((d) => '@' + this.handleOf(d.agentId)) }));
     }
     const ids = new Set(waiting.map((d) => d.id));
     for (const d of waiting) {
-      const st = this.state(d.agentId);
+      const st = this.lane(d.agentId, d.roomId);
       st.queue = st.queue.filter((x) => !ids.has(x.id));
       const parked = this.parked.get(parkedKey(d));
       if (parked) this.parked.set(parkedKey(d), parked.filter((x) => !ids.has(x.id)));
@@ -1639,7 +1674,7 @@ export class Core {
     const queued: SteerSkip[] = [];
     for (const d of waiting) {
       const agent = this.store.getAgent(d.agentId);
-      const st = this.state(d.agentId);
+      const st = this.lane(d.agentId, d.roomId);
       const at = st.queue.findIndex((x) => x.id === d.id);
       // Parked (waiting for a decision) or already being prepared for a turn: it goes as it is.
       if (!agent || at < 0 || this.restrictedDelivery(d)) continue;
@@ -1652,26 +1687,28 @@ export class Core {
   /**
    * Requests interruption of the agent's current turn. The turn is only reported interrupted once it actually ends.
    * While the agent is still waiting for a shared workspace nothing has been sent to the runtime yet: the wait is
-   * cancelled and its queued messages are marked interrupted (not dispatched).
+   * cancelled and its queued messages are marked interrupted (not dispatched). With a chat: only the turn there;
+   * without: its turns in every chat.
    */
-  interruptAgent(agentId: string): { requested: boolean } {
+  interruptAgent(agentId: string, roomId: string | null = null): { requested: boolean } {
     if (!this.store.getAgent(agentId)) throw new CoreError(404, 'agent not found');
-    const st = this.agents.get(agentId);
-    if (st?.waiting) {
-      st.waiting.abort();
-      return { requested: true };
+    let requested = false;
+    for (const st of this.lanesOf(agentId)) {
+      if (roomId !== null && st.roomId !== roomId) continue;
+      if (st.waiting) st.waiting.abort();
+      else if (st.current) st.current.abort();
+      else continue;
+      requested = true;
     }
-    if (!st?.current) return { requested: false };
-    st.current.abort();
-    return { requested: true };
+    return { requested };
   }
 
   /** Interrupts every member busy in this room (running, or waiting for its working folder), e.g. before deleting it. */
   interruptRoom(roomId: string): { requested: number } {
     if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
     let requested = 0;
-    for (const [agentId, st] of this.agents) {
-      if (st.activeRoom === roomId && this.interruptAgent(agentId).requested) requested++;
+    for (const st of [...this.lanes.values()]) {
+      if (st.roomId === roomId && st.active && this.interruptAgent(st.agentId, roomId).requested) requested++;
     }
     return { requested };
   }
@@ -1802,6 +1839,96 @@ export class Core {
     this.parked.delete(key);
     for (const d of waiting) this.enqueue(d);
     return this.store.getMessage(messageId)!;
+  }
+
+  // ---- plan limit reached ----
+
+  private readonly planUsage: (kind: PlanUsage['runtime']) => PlanUsage | null;
+
+  /** When the member's plan can be used again: the latest reset of the windows that are full (null = unknown). */
+  private planResetsAt(agent: Agent): string | null {
+    if (!isPlanRuntime(agent.runtimeKind)) return null;
+    const full = (this.planUsage(agent.runtimeKind)?.windows ?? []).filter((w) => w.kind !== 'extra' && w.usedPercent >= 100 && w.resetsAt);
+    const times = full.map((w) => Date.parse(w.resetsAt!)).filter((t) => t > Date.now());
+    return times.length ? new Date(Math.max(...times)).toISOString() : null;
+  }
+
+  /** The member stopped at its plan's limit: a notice with "send again after the reset" and "hand off". */
+  private quotaNotice(roomId: string, agent: Agent, notice: NoticeText, resetsAt: string | null, sourceIds: string[], replyTo: string) {
+    const quota: QuotaChoice = { agentId: agent.id, resetsAt: resetsAt ?? this.planResetsAt(agent), sourceIds, state: 'pending' };
+    const n = redactLocalized(notice).value as NoticeText;
+    const m = this.store.insertMessage({
+      roomId,
+      kind: 'system',
+      senderKind: 'system',
+      senderId: 'system',
+      body: zhText(n),
+      meta: { type: 'notice', notice: n, quota },
+      status: 'complete',
+      replyTo,
+    });
+    this.bus.publish({ type: 'message.created', message: m });
+  }
+
+  private pendingQuota(messageId: string): { msg: Message; quota: QuotaChoice; agent: Agent } {
+    const msg = this.store.getMessage(messageId);
+    const quota = msg?.meta?.type === 'notice' ? msg.meta.quota : undefined;
+    if (!msg || !quota) throw new CoreError(404, N('err.quotaNotFound'));
+    if (quota.state !== 'pending') throw new CoreError(409, N('err.sessionChoiceDone'));
+    const agent = this.store.getAgent(quota.agentId);
+    if (!agent || agent.deletedAt) throw new CoreError(409, N('err.quotaMemberGone'));
+    return { msg, quota, agent };
+  }
+
+  private settleQuota(msg: Message, patch: Partial<QuotaChoice>): Message {
+    if (msg.meta?.type !== 'notice' || !msg.meta.quota) return msg;
+    const updated = this.store.updateMessage(msg.id, { meta: { ...msg.meta, quota: { ...msg.meta.quota, ...patch } } });
+    this.bus.publish({ type: 'message.updated', message: updated });
+    return updated;
+  }
+
+  /**
+   * "Send again after the reset": a one-time scheduled task for the member, a minute after its plan resets, asking it to
+   * go on with the work (its own session still has it). Shown and editable in the chat's scheduled tasks.
+   */
+  quotaResend(messageId: string): Message {
+    const { msg, quota, agent } = this.pendingQuota(messageId);
+    const reset = Date.parse(quota.resetsAt ?? this.planResetsAt(agent) ?? '');
+    if (Number.isNaN(reset)) throw new CoreError(409, N('err.quotaNoReset'));
+    const at = new Date(Math.max(reset, Date.now()) + 60_000).toISOString();
+    const prompt = renderNotice(N('quota.resendPrompt'), this.languageOf(agent.id, msg.roomId));
+    const schedule = this.createSchedule(msg.roomId, { agentIds: [agent.id], prompt, repeat: { kind: 'once', at } });
+    return this.settleQuota(msg, { state: 'scheduled', scheduleId: schedule.id, resetsAt: quota.resetsAt ?? new Date(reset).toISOString() });
+  }
+
+  /**
+   * "Hand off to @member": a chat message from the user to that member with the task the stopped member had, the files
+   * it changed and its unfinished items, as far as the chat recorded them. Mentions in the quoted task are written with
+   * a full-width "＠" so nobody else is woken.
+   */
+  quotaHandoff(messageId: string, toAgentId: string): Message {
+    const { msg, agent } = this.pendingQuota(messageId);
+    const quota = (msg.meta as { quota: QuotaChoice }).quota;
+    const to = this.store.getAgent(toAgentId);
+    if (!to || to.deletedAt || to.id === agent.id || !this.store.listMembers(msg.roomId).some((m) => m.id === to.id)) {
+      throw new CoreError(400, N('err.quotaHandoffTarget'));
+    }
+    const lang = this.languageOf(to.id, msg.roomId);
+    const quiet = (s: string) => s.replace(/@/g, '＠');
+    const sources = quota.sourceIds.map((id) => this.store.getMessage(id)).filter((m): m is Message => !!m);
+    const firstSeq = Math.min(...sources.map((m) => m.seq), msg.seq);
+    const later = this.store.listMessages(msg.roomId, { afterSeq: firstSeq - 1, limit: 1000 }).filter((m) => m.senderId === agent.id && m.seq <= msg.seq);
+    const files = [...new Set(later.flatMap((m) => (m.meta?.type === 'activity' && m.meta.activity === 'fileChange' ? (m.meta.files ?? []).map((f) => f.path) : [])))];
+    const plan = [...later].reverse().find((m) => m.meta?.type === 'activity' && m.meta.activity === 'plan');
+    const open = plan?.meta?.type === 'activity' ? (plan.meta.detail ?? '').split('\n').filter((l) => l.trim() && !/^\s*\[x\]/i.test(l)) : [];
+    const t = (key: NoticeCode, vars: Record<string, string> = {}) => renderNotice(N(key, vars), lang);
+    const parts = [t('quota.handoffHead', { to: `@${to.handle}`, from: `＠${agent.handle}` })];
+    const task = sources.map((m) => quiet(m.body).trim()).filter(Boolean);
+    if (task.length) parts.push(`${t('quota.handoffTask')}\n${task.map((b) => b.split('\n').map((l) => `> ${l}`).join('\n')).join('\n>\n')}`);
+    if (files.length) parts.push(`${t('quota.handoffFiles', { from: `＠${agent.handle}` })}\n${files.map((f) => `- \`${f}\``).join('\n')}`);
+    if (open.length) parts.push(`${t('quota.handoffOpen')}\n${open.map((l) => `- ${quiet(l.trim())}`).join('\n')}`);
+    this.sendUserMessage(msg.roomId, parts.join('\n\n'), randomUUID());
+    return this.settleQuota(msg, { state: 'handedOff', toAgentId: to.id });
   }
 
   // ---- scheduled tasks ----
@@ -2016,62 +2143,6 @@ export class Core {
     return next.toISOString();
   }
 
-  // ---- tasks (user side) ----
-  createTask(roomId: string, input: { title: string; assigneeId?: string | null }, createdBy: string = 'user'): Task {
-    if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
-    const title = input.title.trim();
-    if (!title || title.length > 200) throw new CoreError(400, 'task title must be 1-200 characters');
-    const assigneeId = input.assigneeId ?? null;
-    if (assigneeId && !this.store.isMember(roomId, assigneeId)) throw new CoreError(400, 'assignee is not a member of this room');
-    const safeTitle = redactText(title);
-    const task = this.store.createTask({ roomId, title: safeTitle, titleRedacted: safeTitle !== title, assigneeId, createdBy });
-    this.bus.publish({ type: 'task.updated', task });
-    this.systemNotice(
-      roomId,
-      N('task.created', {
-        actor: this.actorLabel(createdBy),
-        id: task.id,
-        title: task.title,
-        assignee: task.assigneeId ? N('task.assignee', { handle: this.handleOf(task.assigneeId) }) : null,
-      }),
-      undefined,
-      task.titleRedacted ?? (task.titleRedactionUncertain ? null : false),
-    );
-    return task;
-  }
-
-  updateTask(
-    taskId: number,
-    patch: { title?: string; status?: TaskStatus; assigneeId?: string | null },
-    actor: string = 'user',
-    roomScope?: string,
-  ): Task {
-    const cur = this.store.getTask(taskId);
-    if (!cur || (roomScope && cur.roomId !== roomScope)) throw new CoreError(404, 'task not found');
-    if (patch.title !== undefined && (!patch.title.trim() || patch.title.trim().length > 200)) {
-      throw new CoreError(400, 'task title must be 1-200 characters');
-    }
-    if (patch.assigneeId && !this.store.isMember(cur.roomId, patch.assigneeId)) {
-      throw new CoreError(400, 'assignee is not a member of this room');
-    }
-    const title = patch.title?.trim();
-    const safeTitle = title === undefined ? undefined : redactText(title);
-    const task = this.store.updateTask(taskId, { ...patch, title: safeTitle, titleRedacted: title === undefined ? undefined : safeTitle !== title });
-    this.bus.publish({ type: 'task.updated', task });
-    const changes: NoticeText[] = [];
-    if (task.status !== cur.status) changes.push(N('task.changeStatus', { from: cur.status, to: task.status }));
-    if (task.assigneeId !== cur.assigneeId) {
-      const who = (id: string | null) => (id ? this.handleOf(id) : N('word.none'));
-      changes.push(N('task.changeAssignee', { from: who(cur.assigneeId), to: who(task.assigneeId) }));
-    }
-    if (task.title !== cur.title) changes.push(N('task.changeTitle', { title: task.title }));
-    if (changes.length) {
-      this.systemNotice(cur.roomId, N('task.updated', { actor: this.actorLabel(actor), id: task.id, title: task.title, changes }), undefined,
-        task.titleRedacted ?? (task.titleRedactionUncertain ? null : false));
-    }
-    return task;
-  }
-
   // ---- Team MCP (agent side). Identity comes only from the token the Core issued for that session. ----
   teamIdentity(token: string): TeamIdentity | undefined {
     return this.teamTokens.get(token);
@@ -2132,8 +2203,8 @@ export class Core {
     const dup = this.store.findRecentDuplicate(id.roomId, id.agentId, body, since);
     if (dup) return { seq: dup.seq, duplicate: true, delivered_to: [], held_for: [], skipped_for: [] };
 
-    const st = this.state(id.agentId);
-    const inTurn = st.turnRoom === id.roomId && !!st.current;
+    const st = this.lane(id.agentId, id.roomId);
+    const inTurn = !!st.current;
     // Outside a turn there is no chain to attribute the hop to: record it, but do not wake anyone automatically.
     const hop = st.turnHop + 1;
     const targets = this.targetsOf(id.roomId, body, id.agentId);
@@ -2167,56 +2238,24 @@ export class Core {
     this.assertTeamMember(id);
     const room = this.store.getRoom(id.roomId)!;
     const self = this.store.getAgent(id.agentId)!;
-    const st = this.state(id.agentId);
-    const tasks = this.store.listTasks(id.roomId);
+    const st = this.lane(id.agentId, id.roomId);
     return {
       room: room.name,
       you: '@' + self.handle,
       auto_collaboration: {
         paused: room.autoPaused,
         hop_limit: room.autoHopLimit, // null = no limit
-        current_hop: st.turnRoom === id.roomId ? st.turnHop : null,
+        current_hop: st.current ? st.turnHop : null,
       },
       members: this.store.listMembers(id.roomId).map((a) => ({
         handle: '@' + a.handle,
         name: a.displayName,
         runtime: a.runtimeKind,
-        status: this.statusOf(a),
-        waiting_messages: this.agents.get(a.id)?.queue.filter((d) => d.roomId === id.roomId).length ?? 0,
+        status: this.statusOf(a, id.roomId),
+        waiting_messages: this.lanes.get(`${a.id}:${id.roomId}`)?.queue.length ?? 0,
       })),
       unread_messages: this.store.countTeamVisible(id.roomId, this.store.getReadCursor(id.agentId, id.roomId)),
-      tasks: {
-        todo: tasks.filter((t) => t.status === 'todo').length,
-        doing: tasks.filter((t) => t.status === 'doing').length,
-        done: tasks.filter((t) => t.status === 'done').length,
-      },
     };
-  }
-
-  teamListTasks(id: TeamIdentity) {
-    this.assertTeamMember(id);
-    return { tasks: this.store.listTasks(id.roomId).map((t) => this.taskView(t)) };
-  }
-
-  teamCreateTask(id: TeamIdentity, args: { title: string; assignee?: string | null; status?: TaskStatus }) {
-    this.assertTeamMember(id);
-    this.assertTeamWritable(id);
-    const assigneeId = this.teamAssignee(id, args.assignee);
-    let task = this.createTask(id.roomId, { title: args.title, assigneeId }, id.agentId);
-    if (args.status && args.status !== 'todo') task = this.updateTask(task.id, { status: args.status }, id.agentId, id.roomId);
-    // Only the immediate tool reply keeps the caller's text; stored and browser copies stay redacted.
-    return { task: this.taskView({ ...task, title: args.title.trim(), titleRedacted: undefined, titleRedactionUncertain: undefined }) };
-  }
-
-  teamUpdateTask(id: TeamIdentity, args: { taskId: number; status?: TaskStatus; assignee?: string | null; title?: string }) {
-    this.assertTeamMember(id);
-    this.assertTeamWritable(id);
-    const patch: { title?: string; status?: TaskStatus; assigneeId?: string | null } = {};
-    if (args.title !== undefined) patch.title = args.title;
-    if (args.status !== undefined) patch.status = args.status;
-    if (args.assignee !== undefined) patch.assigneeId = this.teamAssignee(id, args.assignee);
-    const task = this.updateTask(args.taskId, patch, id.agentId, id.roomId);
-    return { task: this.taskView(args.title === undefined ? task : { ...task, title: args.title.trim(), titleRedacted: undefined, titleRedactionUncertain: undefined }) };
   }
 
   teamListSchedules(id: TeamIdentity) {
@@ -2342,7 +2381,7 @@ export class Core {
     this.sweepTimer = null;
     if (this.scheduleTimer) clearTimeout(this.scheduleTimer);
     this.scheduleTimer = null;
-    for (const st of this.agents.values()) {
+    for (const st of this.lanes.values()) {
       if (st.kick) clearImmediate(st.kick);
       st.kick = null;
       st.current?.abort();
@@ -2475,23 +2514,19 @@ export class Core {
 
   private enqueue(d: DeliveryInfo) {
     if (this.restrictedDelivery(d)) return this.skipRestricted([d]);
-    const st = this.state(d.agentId);
+    const st = this.lane(d.agentId, d.roomId);
     st.queue.push(d);
-    this.kick(d.agentId);
+    this.kick(st);
   }
 
   /**
    * Steer (see deliver): true when the delivery goes to the turn its target is running in this room. False when it
-   * waits in the queue instead; a target that is working is then listed in `skips`.
+   * waits in the queue instead; a target that is working here is then listed in `skips`.
    */
   private steerOrQueue(d: DeliveryInfo, agent: Agent, skips: SteerSkip[]): boolean {
-    const st = this.state(agent.id);
-    // Idle, or waiting for its folder: the message goes with the turn that starts next anyway.
+    const st = this.lane(agent.id, d.roomId);
+    // Idle here, or waiting for its folder: the message goes with the turn that starts next anyway.
     if (!st.current) return false;
-    if (st.turnRoom !== d.roomId) {
-      skips.push({ agentId: agent.id, handle: agent.handle, reason: 'elsewhere' });
-      return false;
-    }
     const session = this.sessions.get(`${agent.id}:${d.roomId}`);
     if (!session?.steer || !this.registry.get(agent.runtimeKind)?.describe().capabilities.steer) {
       skips.push({ agentId: agent.id, handle: agent.handle, reason: 'unsupported' });
@@ -2562,34 +2597,33 @@ export class Core {
   }
 
   /** Deferred drain so that deliveries created in the same tick are coalesced into one turn. */
-  private kick(agentId: string) {
-    const st = this.state(agentId);
+  private kick(st: MemberLane) {
     if (!this.started || st.draining || st.kick) return;
     st.kick = setImmediate(() => {
       st.kick = null;
-      void this.drain(agentId);
+      void this.drain(st);
     });
   }
 
-  private async drain(agentId: string): Promise<void> {
-    const st = this.state(agentId);
+  /** Runs one member's turns in one chat, one after another. Its other chats have lanes of their own. */
+  private async drain(st: MemberLane): Promise<void> {
     if (st.draining) return;
     st.draining = true;
+    const { agentId, roomId } = st;
     try {
       while (st.queue.length > 0 && this.started) {
-        const roomId = st.queue[0]!.roomId;
-        st.activeRoom = roomId;
+        st.active = true;
         // A shared working directory is used by one agent at a time (no concurrent edits of the same files), unless
         // the chat lets its members share it at once: then nobody waits and each turn is told who else works there.
         const folder = this.workspaceKey(this.store.getAgent(agentId), roomId);
         const key = folder && !this.store.getRoom(roomId)?.parallelInFolder ? folder : null;
-        if (key && !(await this.acquireWorkspace(agentId, key, roomId))) {
-          st.activeRoom = null;
+        if (key && !(await this.acquireWorkspace(st, key))) {
+          st.active = false;
           continue;
         }
         try {
-          // Messages of one room go out together as one turn; a slash command is always a turn of its own.
-          const inRoom = st.queue.filter((d) => d.roomId === roomId);
+          // Queued messages go out together as one turn; a slash command is always a turn of its own.
+          const inRoom = st.queue;
           const firstCommand = inRoom.findIndex((d) => this.isCommand(d));
           const picked = firstCommand === 0 ? inRoom.slice(0, 1) : firstCommand > 0 ? inRoom.slice(0, firstCommand) : inRoom;
           st.queue = st.queue.filter((d) => !picked.includes(d));
@@ -2600,12 +2634,11 @@ export class Core {
           if (!batch.length) continue;
           const ac = new AbortController();
           st.current = ac;
-          st.turnRoom = roomId;
           st.turnHop = Math.min(...batch.map((d) => d.hop));
           st.turnFolder = folder;
           st.turnMessages = batch.map((d) => d.messageId);
           st.pushed = new Set();
-          this.setStatus(agentId, 'working');
+          this.setStatus(st, 'working');
           try {
             await this.runBatch(agentId, roomId, batch, ac.signal);
           } catch (err) {
@@ -2618,13 +2651,12 @@ export class Core {
           } finally {
             st.current = null;
             st.live = null;
-            st.turnRoom = null;
             st.turnFolder = null;
             st.turnMessages = [];
             st.pushed = new Set();
           }
         } finally {
-          // Fail closed: while the native turn may still be running, the workspace stays taken and this agent's queue
+          // Fail closed: while the native turn may still be running, the workspace stays taken and this lane's queue
           // waits (no new turn on that thread, nobody else in that directory).
           if (st.unsettled) {
             await st.unsettled;
@@ -2634,14 +2666,14 @@ export class Core {
               this.systemNotice(roomId, N('turn.settled', { handle: a.handle, released: key ? N('turn.settledReleased') : null }));
             }
           }
-          if (key) this.releaseWorkspace(agentId, key);
-          st.activeRoom = null;
+          if (key) this.releaseWorkspace(st, key);
+          st.active = false;
         }
       }
     } finally {
       st.draining = false;
     }
-    this.setStatus(agentId, 'idle');
+    this.setStatus(st, 'idle');
     this.notifyIdle();
   }
 
@@ -2731,8 +2763,8 @@ export class Core {
     // Envelope: the triggering messages plus other unseen chat since this agent's cursor, each with its source.
     // Up to the next command queued for this agent here: it is a turn of its own, and what follows it belongs to the
     // turn after it (neither as context nor behind the cursors of this one).
-    const nextCommand = this.state(agent.id)
-      .queue.filter((d) => d.roomId === room.id && this.isCommand(d))
+    const nextCommand = this.lane(agent.id, room.id)
+      .queue.filter((d) => this.isCommand(d))
       .map((d) => this.store.getMessage(d.messageId)?.seq ?? Infinity);
     const upTo = Math.min(this.store.maxSeq(room.id), Math.min(...nextCommand) - 1);
     const cursor = this.store.getCursor(agent.id, room.id);
@@ -2974,6 +3006,9 @@ export class Core {
         case 'notice':
           notice(ev.notice ?? ev.text);
           return;
+        case 'quota.reached':
+          this.quotaNotice(room.id, agent, ev.notice, ev.resetsAt, sources.map((m) => m.id), source.id);
+          return;
         case 'config.effective': {
           const e = redactStrings(ev.effective);
           this.recordEffective(agent.id, e);
@@ -3000,7 +3035,7 @@ export class Core {
     let result: TurnResult;
     const replyRef = { replyMessageId: () => slot.id, status: 'running' };
     this.lastReply.set(`${agent.id}:${room.id}`, replyRef);
-    this.state(agent.id).live = live;
+    this.lane(agent.id, room.id).live = live;
     const sinkKey = `${agent.id}:${room.id}`;
     this.turnSinks.set(sinkKey, { emit: onEvent, signal });
     try {
@@ -3030,7 +3065,7 @@ export class Core {
     if (result.error) result = { ...result, error: redactStrings(result.error) };
     replyRef.status = result.status;
     if (result.nativeSettled) {
-      this.state(agent.id).unsettled = result.nativeSettled;
+      this.lane(agent.id, room.id).unsettled = result.nativeSettled;
       this.systemNotice(
         room.id,
         N('turn.unsettled', { handle: agent.handle, folder: agent.workspace ? N('turn.unsettledFolder', { path: agent.workspace }) : null }),
@@ -3071,17 +3106,18 @@ export class Core {
       // A command that only showed activity (e.g. Codex's compaction item) still says it ran.
       notice(done);
     }
-    this.state(agent.id).live = null;
+    this.lane(agent.id, room.id).live = null;
     live.ended = { state: result.status, error: result.error ? zhOf(result.error) : null };
     setBatch({ state: result.status, error: result.error ? zhOf(result.error) : null, stamp: 'finished' });
     this.recordUsage(room, agent, slot.id, result);
     this.saveAdapterState(agent.id, room.id, session);
+    void this.readContext(agent.id, room.id, session);
 
     // Route @mentions in the completed reply. Interrupted/failed turns never wake anyone automatically, and neither
     // does the output of a built-in slash command (a skill's reply is ordinary chat).
     if (session.effective) this.recordEffective(agent.id, session.effective);
     if (result.status === 'completed' && (!command || command.skill)) {
-      const st = this.state(agent.id);
+      const st = this.lane(agent.id, room.id);
       const hop = Math.min(...batch.map((d) => d.hop)) + 1;
       for (const id of turnMessages) {
         const m = this.store.getMessage(id);
@@ -3117,37 +3153,39 @@ export class Core {
     const folder = this.workspaceKey(agent, roomId);
     if (!folder) return [];
     const peers: FolderPeer[] = [];
-    for (const [id, st] of this.agents) {
-      if (id === agent.id || !st.current || st.turnFolder !== folder) continue;
-      const peer = this.store.getAgent(id);
+    for (const st of this.lanes.values()) {
+      if ((st.agentId === agent.id && st.roomId === roomId) || !st.current || st.turnFolder !== folder) continue;
+      const peer = this.store.getAgent(st.agentId);
       if (!peer) continue;
       const ids = [...st.turnMessages, ...(st.live?.steered.map((d) => d.messageId) ?? [])];
       const seqs = ids.map((m) => this.store.getMessage(m)?.seq).filter((n): n is number => n !== undefined);
-      peers.push({ handle: peer.handle, seqs: st.turnRoom === roomId ? [...new Set(seqs)].sort((a, b) => a - b) : null });
+      peers.push({ handle: peer.handle, seqs: st.roomId === roomId ? [...new Set(seqs)].sort((a, b) => a - b) : null });
     }
     return peers;
   }
 
   /**
-   * Waits until this agent may use the workspace. Resolves false if the user cancelled the wait (interrupt); its
-   * queued deliveries for `roomId` are then marked interrupted without being dispatched.
+   * Waits until this lane may use the workspace (one turn at a time per folder, also for one member's own chats).
+   * Resolves false if the user cancelled the wait (interrupt); the lane's queued deliveries are then marked
+   * interrupted without being dispatched.
    */
-  private async acquireWorkspace(agentId: string, key: string, roomId: string): Promise<boolean> {
+  private async acquireWorkspace(st: MemberLane, key: string): Promise<boolean> {
+    const { agentId, roomId } = st;
+    const laneKey = `${agentId}:${roomId}`;
     const lock = this.workspaceLocks.get(key);
     if (!lock) {
-      this.workspaceLocks.set(key, { holder: agentId, waiters: [] });
+      this.workspaceLocks.set(key, { holder: laneKey, holderAgent: agentId, waiters: [] });
       return true;
     }
-    if (lock.holder === agentId) return true;
-    const st = this.state(agentId);
+    if (lock.holder === laneKey) return true;
     const ac = new AbortController();
     st.waiting = ac;
-    this.setStatus(agentId, 'waiting');
+    this.setStatus(st, 'waiting');
     const me = this.inRoom(this.store.getAgent(agentId), roomId);
-    const holder = this.store.getAgent(lock.holder);
-    this.systemNotice(roomId, N('workspace.wait', { me: me?.handle ?? agentId, holder: holder?.handle ?? lock.holder, path: me?.workspace ?? key }));
+    const holder = this.store.getAgent(lock.holderAgent);
+    this.systemNotice(roomId, N('workspace.wait', { me: me?.handle ?? agentId, holder: holder?.handle ?? lock.holderAgent, path: me?.workspace ?? key }));
     const ok = await new Promise<boolean>((resolveWait) => {
-      const waiter = { agentId, grant: resolveWait };
+      const waiter = { lane: laneKey, agentId, grant: resolveWait };
       lock.waiters.push(waiter);
       ac.signal.addEventListener(
         'abort',
@@ -3161,13 +3199,13 @@ export class Core {
     });
     st.waiting = null;
     if (!this.started) {
-      if (ok) this.releaseWorkspace(agentId, key);
+      if (ok) this.releaseWorkspace(st, key);
       return false; // shutting down: deliveries stay queued in the store
     }
     if (ok) return true;
     // Cancelled while waiting: nothing was sent to the runtime.
-    const cancelled = st.queue.filter((d) => d.roomId === roomId);
-    st.queue = st.queue.filter((d) => d.roomId !== roomId);
+    const cancelled = st.queue;
+    st.queue = [];
     for (const d of cancelled) {
       const cur = this.store.getDelivery(d.id);
       if (cur?.state !== 'queued') continue;
@@ -3176,19 +3214,20 @@ export class Core {
       );
     }
     this.systemNotice(roomId, N('workspace.waitCancelled', { handle: me?.handle ?? agentId, n: cancelled.length }));
-    this.setStatus(agentId, 'idle');
+    this.setStatus(st, 'idle');
     return false;
   }
 
-  private releaseWorkspace(agentId: string, key: string) {
+  private releaseWorkspace(st: MemberLane, key: string) {
     const lock = this.workspaceLocks.get(key);
-    if (!lock || lock.holder !== agentId) return;
+    if (!lock || lock.holder !== `${st.agentId}:${st.roomId}`) return;
     const next = lock.waiters.shift();
     if (!next) {
       this.workspaceLocks.delete(key);
       return;
     }
-    lock.holder = next.agentId;
+    lock.holder = next.lane;
+    lock.holderAgent = next.agentId;
     next.grant(true);
   }
 
@@ -3409,18 +3448,6 @@ export class Core {
     };
   }
 
-  private taskView(t: Task) {
-    return {
-      id: t.id,
-      title: t.title,
-      ...(t.titleRedacted ? { redacted_fields: ['title'] } : t.titleRedactionUncertain ? { redaction_unknown_fields: ['title'] } : {}),
-      status: t.status,
-      assignee: t.assigneeId ? '@' + this.handleOf(t.assigneeId) : null,
-      created_by: t.createdBy === 'user' ? 'user' : '@' + this.handleOf(t.createdBy),
-      updated_at: t.updatedAt,
-    };
-  }
-
   private handleOf(agentId: string | null): string {
     if (!agentId) return '无';
     return this.store.getAgent(agentId)?.handle ?? agentId;
@@ -3435,6 +3462,7 @@ export class Core {
     return {
       ...a,
       status: this.statusOf(a),
+      busyIn: this.busyIn(a.id),
       effective: this.effective.get(a.id) ?? null,
       permission: this.permission.get(a.id) ?? null,
       configPending: this.configPending.has(a.id),
@@ -3479,27 +3507,44 @@ export class Core {
     return true;
   }
 
-  private statusOf(a: Agent): AgentStatus {
+  /** In one chat (roomId) or overall: working in any chat wins over waiting for a folder in any chat. */
+  private statusOf(a: Agent, roomId: string | null = null): AgentStatus {
     const adapter = this.registry.get(a.runtimeKind);
     if (!adapter) return 'offline';
     if ((a.providerId && a.runtimeKind !== 'chat') || !adapter.describe().available) return 'offline';
-    return this.agents.get(a.id)?.status ?? 'idle';
+    if (roomId !== null) return this.lanes.get(`${a.id}:${roomId}`)?.status ?? 'idle';
+    const busy = Object.values(this.busyIn(a.id));
+    return busy.includes('working') ? 'working' : busy.includes('waiting') ? 'waiting' : 'idle';
   }
 
-  private state(agentId: string): AgentRuntimeState {
-    let st = this.agents.get(agentId);
+  /** The chats a member is working or waiting in now. */
+  private busyIn(agentId: string): Record<string, 'working' | 'waiting'> {
+    const out: Record<string, 'working' | 'waiting'> = {};
+    for (const st of this.lanesOf(agentId)) if (st.status !== 'idle') out[st.roomId] = st.status;
+    return out;
+  }
+
+  private lane(agentId: string, roomId: string): MemberLane {
+    const key = `${agentId}:${roomId}`;
+    let st = this.lanes.get(key);
     if (!st) {
-      st = { status: 'idle', queue: [], current: null, draining: false, kick: null, turnRoom: null, turnHop: 0, turnFolder: null, turnMessages: [], pushed: new Set(), waiting: null, unsettled: null, activeRoom: null, live: null };
-      this.agents.set(agentId, st);
+      st = { agentId, roomId, status: 'idle', queue: [], current: null, draining: false, kick: null, turnHop: 0, turnFolder: null, turnMessages: [], pushed: new Set(), waiting: null, unsettled: null, active: false, live: null };
+      this.lanes.set(key, st);
     }
     return st;
   }
 
-  private setStatus(agentId: string, status: AgentStatus) {
-    const st = this.state(agentId);
+  private lanesOf(agentId: string): MemberLane[] {
+    return [...this.lanes.values()].filter((st) => st.agentId === agentId);
+  }
+
+  private setStatus(st: MemberLane, status: MemberLane['status']) {
     if (st.status === status) return;
     st.status = status;
-    this.bus.publish({ type: 'agent.status', agentId, status });
+    const agent = this.store.getAgent(st.agentId);
+    const busyIn = this.busyIn(st.agentId);
+    const overall: AgentStatus = agent ? this.statusOf(agent) : status;
+    this.bus.publish({ type: 'agent.status', agentId: st.agentId, status: overall, roomId: st.roomId, roomStatus: status, busyIn });
   }
 
   private publishDelivery(delivery: DeliveryInfo) {
@@ -3530,12 +3575,12 @@ export class Core {
   }
 
   private isIdle(): boolean {
-    for (const st of this.agents.values()) if (st.current || st.draining || st.kick || st.queue.length) return false;
+    for (const st of this.lanes.values()) if (st.current || st.draining || st.kick || st.queue.length) return false;
     return true;
   }
 
   private whenRunningDone(): Promise<void> {
-    const running = () => [...this.agents.values()].some((s) => s.current || s.draining);
+    const running = () => [...this.lanes.values()].some((s) => s.current || s.draining);
     if (!running()) return Promise.resolve();
     return new Promise((resolve) => {
       const t = setInterval(() => {

@@ -59,12 +59,11 @@ interface Texts {
 const MCP_TOOLS = (lang: AgentLanguage) =>
   lang === 'zh'
     ? `你可以使用 ${TEAM_MCP_SERVER} MCP 工具：get_messages（查看群消息）、send_message（回合中途给成员发消息，可用 intent 标注 progress / blocked / help / review）、` +
-      'get_status（成员与队列状态）、list_tasks / create_task / update_task（todo / doing / done 任务板，用于认领和分工）、' +
+      'get_status（成员与队列状态）、' +
       'list_schedules / create_schedule / update_schedule / delete_schedule（定时任务，新建或修改后需用户开启才运行）。' +
       '回合结束时的回复会自动发到群里，不要再用 send_message 重复同一内容。'
     : `You can use the ${TEAM_MCP_SERVER} MCP tools: get_messages (see chat messages), send_message (message members in the middle ` +
       'of a turn; intent can mark it progress / blocked / help / review), get_status (members and queues), ' +
-      'list_tasks / create_task / update_task (todo / doing / done task board, for claiming and splitting work), ' +
       'list_schedules / create_schedule / update_schedule / delete_schedule (scheduled tasks; a new or edited one runs only after the user switches it on). ' +
       'Your reply at the end of the turn is posted to the chat automatically; do not repeat it with send_message.';
 
@@ -89,7 +88,7 @@ const TEXTS: Record<AgentLanguage, Texts> = {
     mcpHint: MCP_TOOLS('zh'),
     restrictedHint: (teamMcp) =>
       '你处于受限模式：你的回复会发到群里，但不会唤醒其他成员，@ 其他成员不会让对方回应。' +
-      (teamMcp ? `${TEAM_MCP_SERVER} MCP 只能使用 get_messages、get_status、list_tasks。` : ''),
+      (teamMcp ? `${TEAM_MCP_SERVER} MCP 只能使用 get_messages、get_status、list_schedules。` : ''),
     hintJoin: '',
     intro:
       '你是 Harness Team 本地群聊中的一名成员。每回合你会收到一条以「[Harness Team 群聊「群名」· 你是 @你的名字]」开头的消息，' +
@@ -137,7 +136,7 @@ const TEXTS: Record<AgentLanguage, Texts> = {
     mcpHint: MCP_TOOLS('en'),
     restrictedHint: (teamMcp) =>
       'You are in restricted mode: your reply is posted to the chat but wakes no other member, so @-mentioning a member ' +
-      `gets no response from them.${teamMcp ? ` Of the ${TEAM_MCP_SERVER} MCP tools only get_messages, get_status and list_tasks are available.` : ''}`,
+      `gets no response from them.${teamMcp ? ` Of the ${TEAM_MCP_SERVER} MCP tools only get_messages, get_status and list_schedules are available.` : ''}`,
     hintJoin: ' ',
     intro:
       'You are a member of a local Harness Team group chat. Each turn you get a message that starts with ' +

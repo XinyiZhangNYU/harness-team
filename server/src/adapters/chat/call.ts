@@ -1,7 +1,7 @@
 import { L } from '../../../../shared/notices.ts';
 import type { ChatConnectionCheck, ChatModel, ChatModelTest, ChatProvider } from '../../../../shared/protocol.ts';
 import { WIRE_FORMATS } from './formats/index.ts';
-import { isVertexUrl } from './catalog.ts';
+import { isVertexUrl, presetById } from './catalog.ts';
 import {
   type AssistantAnswer,
   type CallSpec,
@@ -208,7 +208,8 @@ export async function checkConnection(provider: ChatProvider, key: string | null
       listed = false;
     }
     const models = listed ? format.models(json) : null;
-    return { ok: true, models: models ?? [], listed: models !== null, error: null };
+    // Without a model list (Vertex AI), the preset's models stand in, so models added to it later can still be added.
+    return { ok: true, models: models ?? presetById(provider.presetId)?.models ?? [], listed: models !== null, error: null };
   } catch (e) {
     return { ok: false, models: [], listed: false, error: httpNotice(e, provider) };
   }

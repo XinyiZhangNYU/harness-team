@@ -36,7 +36,10 @@ export function DeliveryChips(props: {
   const untouched = props.deliveries.every((d) => WAITING.has(d.state) || d.state === 'skipped');
   const withdraw = props.onWithdraw;
   const steer = props.onSteer;
-  const steerable = props.deliveries.some((d) => d.state === 'queued' && props.agents[d.agentId]?.status === 'working');
+  const steerable = props.deliveries.some((d) => {
+    const a = props.agents[d.agentId];
+    return d.state === 'queued' && a?.busyIn?.[d.roomId] === 'working';
+  });
   return (
     <div className="delivery-chips">
       {props.deliveries.map((d) => (

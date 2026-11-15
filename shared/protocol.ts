@@ -335,6 +335,45 @@ export function avatarDefaultKey(agent: { runtimeKind: string; providerId?: stri
 
 /** How a harness's own login is billed: its plan (subscription) or per token (API key, cloud provider). */
 export type RuntimeBilling = 'subscription' | 'metered_api';
+
+/**
+ * One usage window of a harness plan. session = the rolling 5-hour window (only on plans that have one), weekly = all
+ * models, model = a weekly window of some models (`label`), other = any other length (`minutes`), extra = Claude Code's
+ * extra usage (billed beyond the plan) against its monthly limit.
+ */
+export interface PlanUsageWindow {
+  kind: 'session' | 'weekly' | 'model' | 'other' | 'extra';
+  /** `model`: the model's name. `other`: what the window counts (`premium`, `chat`, `month`, `monthCode`) or the harness's own name. */
+  label: string | null;
+  minutes: number | null;
+  /** 0–100. */
+  usedPercent: number;
+  /** ISO time the window resets, if the harness said. */
+  resetsAt: string | null;
+}
+
+/** Harnesses whose plan usage Harness Team reads from the harness itself. */
+export const PLAN_RUNTIMES = ['claude', 'codex', 'copilot', 'grok', 'kimi'] as const;
+
+/**
+ * What a harness's own plan has used, as the harness reports it (Codex `account/rateLimits/read`, Claude Code
+ * `get_usage`, Copilot `account.getQuota`, Grok `_x.ai/billing`, Kimi Code `GET /api/v1/oauth/usage`).
+ */
+export interface PlanUsage {
+  runtime: (typeof PLAN_RUNTIMES)[number];
+  /** metered_api = the login bills per token: there is no plan to show. */
+  billing: RuntimeBilling | null;
+  /** The plan's name as the harness reports it (e.g. pro, max, plus). */
+  plan: string | null;
+  windows: PlanUsageWindow[];
+  /** Codex credits. */
+  credits: { balance: number | null; unlimited: boolean } | null;
+  /** No ordinary use left until a window resets. */
+  limitReached: boolean;
+  checkedAt: string;
+  /** Why the last read failed (the windows are then from before, if any). */
+  error: string | null;
+}
 /**
  * Permission modes a member can be given: every mode the runtime itself offers.
  * - Claude Code: `--permission-mode` (manual is the CLI's name for "default").
@@ -444,7 +483,10 @@ export interface AgentEffectiveConfig {
 }
 
 export interface AgentWithStatus extends Agent {
+  /** Overall: working when it runs a turn in any chat, waiting when it only waits for a folder. */
   status: AgentStatus;
+  /** The chats it is working or waiting in now (a member runs one turn at a time per chat). */
+  busyIn?: Record<string, 'working' | 'waiting'>;
   /** Latest config reported by the native runtime in this server run; null until a session reported it. */
   effective?: AgentEffectiveConfig | null;
   /** Permission mode the native runtime last reported in this server run; null until a session reported it. */
@@ -641,6 +683,20 @@ export interface SessionChoice {
   state: 'pending' | SessionChoiceOption;
 }
 
+/**
+ * A member stopped because its harness's plan limit was reached. The user can have the work sent to it again when the
+ * limit resets (a one-time scheduled task), or hand it to another member (a chat message to that member).
+ */
+export interface QuotaChoice {
+  agentId: string;
+  resetsAt: string | null;
+  /** The messages the member was answering. */
+  sourceIds: string[];
+  state: 'pending' | 'scheduled' | 'handedOff';
+  scheduleId?: string;
+  toAgentId?: string;
+}
+
 /** Where native items/requests came from. `nativeItemId`/`nativeRequestId` are the runtime's own ids. */
 export type MessageMeta =
   /**
@@ -660,6 +716,8 @@ export type MessageMeta =
       notice: NoticeText;
       /** A member's stored session could not be resumed: the user decides what happens (see `Core.chooseSession`). */
       sessionChoice?: SessionChoice;
+      /** A member's plan limit was reached: send again after the reset, or hand off (see `Core.quotaResend`). */
+      quota?: QuotaChoice;
       /** A member's reply that ended as a notice (failed, no text): how the member was billed then. */
       billing?: RuntimeBilling | null;
     }
@@ -909,7 +967,18 @@ export type ServerEvent =
   | { type: 'member.removed'; eventSeq: number; roomId: string; agentId: string }
   /** The room's member list was put in a new order (dragged in the members panel). */
   | { type: 'members.reordered'; eventSeq: number; roomId: string; agentIds: string[] }
-  | { type: 'agent.status'; eventSeq: number; agentId: string; status: AgentStatus }
+  | {
+      type: 'agent.status';
+      eventSeq: number;
+      agentId: string;
+      /** Overall status (see AgentWithStatus). */
+      status: AgentStatus;
+      /** The chat that changed, and the member's status there. */
+      roomId?: string;
+      roomStatus?: 'idle' | 'working' | 'waiting';
+      busyIn?: Record<string, 'working' | 'waiting'>;
+    }
+  | { type: 'context.updated'; eventSeq: number; roomId: string; agentId: string; usage: ContextUsage | null }
   | { type: 'message.created'; eventSeq: number; message: Message }
   /** `offset` = body length before this delta, so clients can reconcile deltas with a (partially flushed) snapshot. */
   | { type: 'message.delta'; eventSeq: number; roomId: string; messageId: string; offset: number; delta: string }
@@ -918,14 +987,15 @@ export type ServerEvent =
   /** The room and everything in it were deleted by the local user. */
   | { type: 'room.deleted'; eventSeq: number; roomId: string }
   | { type: 'delivery.updated'; eventSeq: number; delivery: DeliveryInfo }
-  | { type: 'task.updated'; eventSeq: number; task: Task }
   /** A scheduled task was created, changed or ran. */
   | { type: 'schedule.updated'; eventSeq: number; schedule: ScheduledTask }
   | { type: 'schedule.deleted'; eventSeq: number; roomId: string; scheduleId: string }
   /** The default member avatars changed (set or removed in the settings or the member dialog). */
   | { type: 'avatar-defaults.updated'; eventSeq: number; defaults: AvatarDefaults }
   /** The installed runtimes were detected again (Check again in the add-member form). */
-  | { type: 'runtimes.updated'; eventSeq: number; runtimes: RuntimeDescriptor[] };
+  | { type: 'runtimes.updated'; eventSeq: number; runtimes: RuntimeDescriptor[] }
+  /** A harness reported how much of its plan is used. */
+  | { type: 'plan-usage.updated'; eventSeq: number; usage: PlanUsage };
 
 /** Distributes Omit over a union so each event variant keeps its own fields. */
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -1070,7 +1140,7 @@ export interface PostMessageRequest {
 export interface SteerSkip {
   agentId: string;
   handle: string;
-  reason: 'unsupported' | 'elsewhere';
+  reason: 'unsupported';
 }
 
 /** A queued message the user added to the running turn: the members it could not go to now (it stays queued for them). */
@@ -1090,8 +1160,20 @@ export interface RoomSnapshot {
   messages: Message[];
   /** Deliveries whose source message is in `messages`. */
   deliveries: DeliveryInfo[];
-  tasks: Task[];
   schedules: ScheduledTask[];
+  /** How full each member's context window is in this chat, by agent id (only members whose harness reported it). */
+  context?: Record<string, ContextUsage>;
+}
+
+/** How full a member's context window is in one chat (its session there), as its harness last reported it. */
+export interface ContextUsage {
+  usedTokens: number;
+  maxTokens: number;
+  /** 0–100. */
+  percent: number;
+  /** Tokens at which the harness compacts the conversation on its own (null = not reported). */
+  compactAt: number | null;
+  checkedAt: string;
 }
 
 /** GET /api/rooms/:id/messages?beforeSeq=…: the page before the oldest loaded message, with its deliveries. */
@@ -1387,7 +1469,7 @@ export interface SaveChatModelRequest {
 
 export interface ChatConnectionCheck {
   ok: boolean;
-  /** Model ids the provider's model list returned (empty when it has none). */
+  /** Model ids the provider's model list returned; without a list, the provider's preset models (or none). */
   models: string[];
   /** Whether the provider answered with a model list (DeepSeek's Anthropic endpoint and Vertex AI have none). */
   listed: boolean;

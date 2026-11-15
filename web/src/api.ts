@@ -5,6 +5,7 @@ import type {
   ScheduledTask,
   UpdateScheduleRequest,
   SessionChoiceOption,
+  PlanUsage,
   UsageSummary,
   AgentCommands,
   AgentDetailResponse,
@@ -35,8 +36,6 @@ import type {
   ServerEvent,
   SteerSkip,
   SteerQueuedResponse,
-  Task,
-  TaskStatus,
   UpdateAgentRequest,
   UpdateAgentResponse,
   WithdrawMessageResponse,
@@ -79,6 +78,8 @@ export const api = {
   setBrowserExtensionToken: (browser: 'chrome' | 'msedge', dir: string, token: string | null) =>
     request<BrowserSettingsResponse>('PUT', '/api/browser-extension/token', { browser, dir, token }),
   session: () => request<{ ok: boolean; serverVersion: string }>('GET', '/api/session'),
+  planUsage: () => request<{ usage: PlanUsage[] }>('GET', '/api/plan-usage').then((r) => r.usage),
+  refreshPlanUsage: () => request<{ usage: PlanUsage[] }>('POST', '/api/plan-usage/refresh', {}).then((r) => r.usage),
   usage: (from: string | null) =>
     request<UsageSummary>('GET', `/api/usage${from ? `?from=${encodeURIComponent(from)}` : ''}`),
   runtimes: () => request<{ runtimes: RuntimeDescriptor[] }>('GET', '/api/runtimes').then((r) => r.runtimes),
@@ -170,10 +171,6 @@ export const api = {
   deleteAttachment: (id: string) => request<{ ok: boolean }>('DELETE', `/api/attachments/${id}`, {}),
   updateRoom: (roomId: string, patch: RoomPatch) =>
     request<{ room: Room }>('POST', `/api/rooms/${roomId}/settings`, patch).then((r) => r.room),
-  createTask: (roomId: string, title: string, assigneeId: string | null) =>
-    request<{ task: Task }>('POST', `/api/rooms/${roomId}/tasks`, { title, assigneeId }).then((r) => r.task),
-  updateTask: (roomId: string, taskId: number, patch: { status?: TaskStatus; assigneeId?: string | null; title?: string }) =>
-    request<{ task: Task }>('POST', `/api/rooms/${roomId}/tasks/${taskId}`, patch).then((r) => r.task),
   createSchedule: (roomId: string, body: CreateScheduleRequest) =>
     request<{ schedule: ScheduledTask }>('POST', `/api/rooms/${roomId}/schedules`, body).then((r) => r.schedule),
   updateSchedule: (roomId: string, id: string, patch: UpdateScheduleRequest) =>
@@ -181,13 +178,17 @@ export const api = {
   deleteSchedule: (roomId: string, id: string) => request<{ ok: boolean }>('DELETE', `/api/rooms/${roomId}/schedules/${id}`, {}),
   runSchedule: (roomId: string, id: string, revision: number) =>
     request<{ schedule: ScheduledTask }>('POST', `/api/rooms/${roomId}/schedules/${id}/run`, { revision }).then((r) => r.schedule),
-  interrupt: (agentId: string) => request<{ requested: boolean }>('POST', `/api/agents/${agentId}/interrupt`, {}),
+  /** With a chat: only the member's turn there; without: in every chat. */
+  interrupt: (agentId: string, roomId?: string) => request<{ requested: boolean }>('POST', `/api/agents/${agentId}/interrupt`, roomId ? { roomId } : {}),
   interruptRoom: (roomId: string) => request<{ requested: number }>('POST', `/api/rooms/${roomId}/interrupt`, {}),
   decideApproval: (messageId: string, decision: ApprovalDecision, answers?: ApprovalAnswers) =>
     request<{ message: Message }>('POST', `/api/approvals/${messageId}`, { decision, ...(answers ? { answers } : {}) }).then((r) => r.message),
   withdrawMessage: (messageId: string) => request<WithdrawMessageResponse>('POST', `/api/messages/${messageId}/withdraw`, {}),
   /** A queued message of the user's into the running turn (as Ctrl+Enter); `queued` lists the members it still waits for. */
   steerQueuedMessage: (messageId: string) => request<SteerQueuedResponse>('POST', `/api/messages/${messageId}/steer`, {}),
+  quotaResend: (messageId: string) => request<{ message: Message }>('POST', `/api/quota/${messageId}/resend`, {}).then((r) => r.message),
+  quotaHandoff: (messageId: string, agentId: string) =>
+    request<{ message: Message }>('POST', `/api/quota/${messageId}/handoff`, { agentId }).then((r) => r.message),
   chooseSession: (messageId: string, choice: SessionChoiceOption) =>
     request<{ message: Message }>('POST', `/api/session-choices/${messageId}`, { choice }).then((r) => r.message),
 };

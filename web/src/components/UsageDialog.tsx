@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
-import { cacheHitRate, usageTotal, type UsageGroup, type UsageSummary, type UsageTotals } from '../../../shared/protocol.ts';
+import { useContext, useEffect, useState } from 'react';
+import { cacheHitRate, usageTotal, type RuntimeDescriptor, type UsageGroup, type UsageSummary, type UsageTotals } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
 import { compactNumber, formatPercent, formatUsd, localDay } from '../format.ts';
 import { usePrefs, type TFunc } from '../i18n.tsx';
 import { Dialog, errorText } from './Dialog.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
+import { PlanUsageContext, PlanUsagePanel } from './PlanUsage.tsx';
 import { Segmented } from './SettingsDialog.tsx';
 
 type Range = 'today' | '7d' | '30d' | 'all';
@@ -26,13 +27,28 @@ function rangeStart(range: Range): Date | null {
  * Token usage of members' turns run in Harness Team, as the runtimes reported it. Nothing from the CLIs' own history
  * outside the app is counted.
  */
-export function UsageDialog(props: { onClose: () => void }) {
+export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: () => void }) {
   const { t, locale } = usePrefs();
   const [range, setRange] = useState<Range>('7d');
   const [data, setData] = useState<UsageSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [groupBy, setGroupBy] = useState<GroupBy>('project');
+  const [tab, setTab] = useState<'tokens' | 'plan'>('tokens');
+  const planUsage = useContext(PlanUsageContext);
+  const [planLoading, setPlanLoading] = useState(false);
+  const [planError, setPlanError] = useState<string | null>(null);
+  const refreshPlan = () => {
+    setPlanLoading(true);
+    setPlanError(null);
+    api
+      .refreshPlanUsage()
+      .catch((e) => setPlanError(errorText(e)))
+      .finally(() => setPlanLoading(false));
+  };
+  useEffect(() => {
+    if (tab === 'plan') refreshPlan();
+  }, [tab]);
 
   useEffect(() => {
     let live = true;
@@ -68,17 +84,45 @@ export function UsageDialog(props: { onClose: () => void }) {
     <Dialog
       title={
         <>
-          {t('usage.title')} <HelpTip text={t('usage.note')} />
+          {t('sidebar.usage')} {tab === 'tokens' && <HelpTip text={t('usage.note')} />}
         </>
       }
-      label={t('usage.title')}
+      label={t('sidebar.usage')}
       className="usage-dialog" onClose={props.onClose}>
       <div className="usage-toolbar">
-        <Segmented value={range} options={ranges} onChange={setRange} label={t('usage.range')} />
-        <button type="button" className="icon-btn" aria-label={t('usage.refresh')} title={t('usage.refresh')} onClick={() => setReload((n) => n + 1)}>
+        <Segmented
+          value={tab}
+          options={[
+            { value: 'tokens', label: t('usage.title') },
+            { value: 'plan', label: t('plan.tab') },
+          ]}
+          onChange={setTab}
+          label={t('sidebar.usage')}
+        />
+        {tab === 'tokens' && <Segmented value={range} options={ranges} onChange={setRange} label={t('usage.range')} />}
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={t('usage.refresh')}
+          title={t('usage.refresh')}
+          disabled={tab === 'plan' && planLoading}
+          onClick={() => (tab === 'plan' ? refreshPlan() : setReload((n) => n + 1))}
+        >
           <Icon name="refresh" />
         </button>
       </div>
+      {tab === 'plan' && (
+        <>
+          {planError && (
+            <div className="error-text" role="alert">
+              {planError}
+            </div>
+          )}
+          <PlanUsagePanel runtimes={props.runtimes ?? []} usage={planUsage} loading={planLoading} />
+        </>
+      )}
+      {tab === 'tokens' && (
+      <>
       {error && (
         <div className="error-text" role="alert">
           {error}
@@ -137,6 +181,8 @@ export function UsageDialog(props: { onClose: () => void }) {
             </>
           )}
         </>
+      )}
+      </>
       )}
     </Dialog>
   );

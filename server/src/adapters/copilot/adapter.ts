@@ -2,7 +2,9 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { L, type Localized, type NoticeText } from '../../../../shared/notices.ts';
-import type { PermissionMode, RuntimeBilling } from '../../../../shared/protocol.ts';
+import type { PermissionMode, PlanUsage, RuntimeBilling } from '../../../../shared/protocol.ts';
+import { copilotPlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
+import { contentLengthRequest } from '../plan-probes.ts';
 import { PERMISSION_MODES } from '../../../../shared/protocol.ts';
 import { AcpAdapter, type AcpAdapterOptions, type ConfigOption, type UnstableModels } from '../acp/adapter.ts';
 import { type CliLaunch, cliFromPath, cliVersion, findCli, pathDirs } from '../cli-path.ts';
@@ -158,6 +160,18 @@ export class CopilotAdapter extends AcpAdapter<CopilotAdapterOptions> {
    * Harness Team's browser server would be approved twice. `--allow-tool=<server>` lets Copilot run that server's tools
    * without asking; the server itself asks in the chat (Core.askInTurn). It exists only in sessions given it.
    */
+  /**
+   * The plan's quota from `account.getQuota`, the Copilot SDK's documented request: ACP has none, so it is asked of
+   * a Copilot process in the SDK's server mode (`--headless --stdio`, the SDK's own launch flags), started for this
+   * read and stopped after it. No session is created and no model request is made.
+   */
+  override async readPlanUsage(): Promise<PlanUsage | null> {
+    if (this.opts.problem || !this.opts.command) return null;
+    if (this.billing() === 'metered_api') return meteredPlanUsage('copilot');
+    const args = [...(this.opts.argsPrefix ?? []), '--headless', '--no-auto-update', '--stdio'];
+    return copilotPlanUsage(await contentLengthRequest(this.opts.command, args, this.childEnv(), 'account.getQuota', {}, 60_000), 'subscription');
+  }
+
   protected defaultArgs(): string[] {
     return ['--acp', '--stdio', `--allow-tool=${BROWSER_MCP_SERVER}`];
   }

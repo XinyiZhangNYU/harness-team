@@ -66,7 +66,7 @@ export function AgentAvatar(props: {
 }
 
 /** Always shows the real runtime identity; per-token billing and mock agents are marked. */
-export function RuntimeBadge({ agent, billing }: { agent: AgentWithStatus; billing?: RuntimeBilling | null }) {
+export function RuntimeBadge({ agent, billing, children }: { agent: AgentWithStatus; billing?: RuntimeBilling | null; children?: ReactNode }) {
   const t = useT();
   if (agent.isMock) return <span className="badge badge-mock">Mock</span>;
   // A member of the removed model-provider route no longer runs.
@@ -80,6 +80,7 @@ export function RuntimeBadge({ agent, billing }: { agent: AgentWithStatus; billi
     <span className={`badge badge-${agent.runtimeKind}${legacy ? ' badge-off' : ''}`} title={agent.workspace ?? undefined}>
       {name}
       {legacy ? ` · ${t('agent.unavailable')}` : meteredTag ? ` · ${meteredTag}` : ''}
+      {children}
     </span>
   );
 }

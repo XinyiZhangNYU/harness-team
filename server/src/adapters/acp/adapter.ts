@@ -12,6 +12,7 @@ import type {
   FileChange,
   PermissionMode,
   PermissionModeAvailability,
+  PlanUsage,
   RuntimeBackend,
   RuntimeBilling,
   RuntimeDescriptor,
@@ -453,6 +454,42 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
     return { ...(this.opts.baseEnv ?? process.env) };
   }
 
+  /** The plan's usage as the runtime reports it, without a model request (only runtimes that have a source). */
+  readPlanUsage?(): Promise<PlanUsage | null>;
+  onPlanUsage?: (usage: PlanUsage) => void;
+  private planReadAt = 0;
+
+  /** After a member's turn on the plan: its usage is read again (at most every 2 minutes). */
+  turnEnded(model: string | null): void {
+    if (!this.readPlanUsage || !this.onPlanUsage || (this.modelBilling(model) ?? this.billing()) === 'metered_api') return;
+    if (Date.now() - this.planReadAt < 120_000) return;
+    this.planReadAt = Date.now();
+    this.readPlanUsage().then((u) => u && this.onPlanUsage?.(u), () => {});
+  }
+
+  /**
+   * One ACP request that needs no session (an extension method such as Grok's `_x.ai/billing`): sent on a running
+   * member's process when there is one, otherwise on a process started for it after `initialize`.
+   */
+  protected async sessionlessRequest(method: string, params: unknown, timeoutMs: number): Promise<any> {
+    const live = [...this.sessions].map((s) => s.liveRpc()).find((r) => r);
+    if (live) return live.request(method, params, timeoutMs);
+    const { command, args, env } = this.launch(false);
+    const rpc: JsonRpcProcess = new JsonRpcProcess(
+      command,
+      args,
+      { onNotification() {}, onServerRequest: (id) => rpc.respondError(id, -32601, 'not supported'), onExit() {} },
+      { cwd: tmpdir(), env: { ...this.childEnv(), ...env }, name: this.processName },
+    );
+    try {
+      rpc.start();
+      await rpc.request('initialize', { protocolVersion: 1, clientCapabilities: this.clientCapabilities(), clientInfo: { name: 'harness-team', title: 'Harness Team', version: '0' } }, 60_000);
+      return await rpc.request(method, params, timeoutMs);
+    } finally {
+      await rpc.close(1000).catch(() => {});
+    }
+  }
+
   get interruptTimeoutMs(): number {
     return this.opts.interruptTimeoutMs ?? 20_000;
   }
@@ -638,6 +675,11 @@ export class AcpSession implements AgentSession {
   private connecting = false;
   private closed = false;
   private turnSeq = 0;
+
+  /** The session's process when it is up and its session open (for requests that need no session). */
+  liveRpc(): JsonRpcProcess | null {
+    return this.rpc?.running && !this.connecting && !this.closed ? this.rpc : null;
+  }
   private readonly adapter: AcpAdapter;
   private readonly cwd: string;
   private readonly teamMcp: TeamMcpConfig | undefined;
@@ -1420,6 +1462,7 @@ export class AcpSession implements AgentSession {
       this.turn = turn;
       const model = this.effective?.model ?? null;
       const result = await turn.run(this.promptBlocks(input.text, input.attachments ?? []));
+      this.adapter.turnEnded(model);
       // A turn with no usage at all: a cost of 0 reported after it still records it (tokens unknown).
       this.lateZero = this.costCounted && !result.usage?.length;
       if (result.usage) result.usage = result.usage.map((u) => ({ ...u, model: u.model ?? model }));

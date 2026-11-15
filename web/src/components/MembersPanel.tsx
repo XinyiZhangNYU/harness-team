@@ -5,6 +5,7 @@ import type {
   AgentLanguage,
   AgentWithStatus,
   BrowserSettingsResponse,
+  ContextUsage,
   KimiWebbridgeState,
   PermissionMode,
   PermissionModeAvailability,
@@ -44,6 +45,7 @@ import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
 import { groupModels } from '../model-groups.ts';
 import { AgentAvatar, AvatarDefaultsContext, MeteredBadge, RUNTIME_NAME, RuntimeBadge } from './RuntimeBadge.tsx';
+import { ContextLabel, MemberPlanRing } from './PlanUsage.tsx';
 import { ChatModelPicker, ChatSettingsFields, cachedChatModel, speedTagName, chatDefaults, forModel, newChatDefaults, usableProviders, useChatModel, useChatProviders } from './ChatProviders.tsx';
 import { WorkspacePicker } from './WorkspacePicker.tsx';
 
@@ -523,6 +525,10 @@ export function MembersPanel(props: {
   /** Opens the "Add member" dialog when it changes (application menu). */
   addMember?: number;
   onError: (err: unknown) => void;
+  /** How full each member's context window is in this chat, by agent id. */
+  context?: Record<string, ContextUsage>;
+  /** All chats, for naming the one a member is busy in. */
+  rooms?: Room[];
   /** Shown as a drawer: a close button goes in the header. */
   onClose?: () => void;
   /** Hides the docked panel (wide layout); the chat header then shows a members button to bring it back. */
@@ -750,8 +756,23 @@ export function MembersPanel(props: {
     return () => window.clearTimeout(timer);
   }, [flash]);
 
+  /** The member's status in this chat (its turns in other chats run on their own). */
+  const statusHere = (a: AgentWithStatus) => a.busyIn?.[roomId] ?? (a.status === 'working' || a.status === 'waiting' ? 'idle' : a.status);
+  /** Idle here but busy in other chats: shown with those chats, and stopped from there. */
+  const elsewhere = (a: AgentWithStatus) => !a.busyIn?.[roomId] && Object.keys(a.busyIn ?? {}).length > 0;
+  const statusText = (a: AgentWithStatus) => {
+    if (!elsewhere(a)) return t(`status.${statusHere(a)}`);
+    const busy = Object.entries(a.busyIn ?? {});
+    const working = busy.filter(([, s]) => s === 'working');
+    const shown = working.length ? working : busy;
+    if (shown.length > 1) return t(working.length ? 'status.workingInMany' : 'status.waitingInMany', { n: shown.length });
+    const name = props.rooms?.find((r) => r.id === shown[0]![0])?.name;
+    return t(working.length ? 'status.workingIn' : 'status.waitingIn', { room: name ?? '?' });
+  };
+
   const memberActions = (a: AgentWithStatus): MenuItem[] => {
-    const busy = a.status === 'working' || a.status === 'waiting';
+    const here = statusHere(a);
+    const busy = here === 'working' || here === 'waiting';
     return [
       { label: t('members.details'), onSelect: () => setOpenId(a.id) },
       ...(PERMISSION_MODES[a.runtimeKind]?.length
@@ -766,7 +787,7 @@ export function MembersPanel(props: {
           ]
         : []),
       ...(busy
-        ? [{ label: a.status === 'waiting' ? t('members.cancelWait') : t('members.stop'), onSelect: () => void api.interrupt(a.id).catch(props.onError) }]
+        ? [{ label: here === 'waiting' ? t('members.cancelWait') : t('members.stop'), onSelect: () => void api.interrupt(a.id, roomId).catch(props.onError) }]
         : []),
       { label: t('members.remove'), separator: true, onSelect: () => setRemoving(a) },
       { label: t('members.deleteMember'), danger: true, onSelect: () => setDeleting(a) },
@@ -856,7 +877,9 @@ export function MembersPanel(props: {
       {flash &&<div className="flash">{flash}</div>}
       <ul className={`member-list${dragging ? ' reordering' : ''}`} ref={listRef}>
         {shown.map((a, i) => {
-          const busy = a.status === 'working' || a.status === 'waiting';
+          const away = elsewhere(a);
+          const here = statusHere(a);
+          const busy = here === 'working' || here === 'waiting';
           return (
             <li
               key={a.id}
@@ -880,7 +903,7 @@ export function MembersPanel(props: {
                 }}
               >
                 <AgentAvatar agent={a}>
-                  <span className={`dot dot-${a.status}`} />
+                  <span className={`dot dot-${here}`} />
                 </AgentAvatar>
                 <span className="member-main">
                   <span className="member-title">
@@ -893,7 +916,9 @@ export function MembersPanel(props: {
                     )}
                   </span>
                   <span className="member-sub">
-                    <RuntimeBadge agent={a} />
+                    <RuntimeBadge agent={a}>
+                      <MemberPlanRing agent={a} />
+                    </RuntimeBadge>
                     <span className="member-config">
                       {configSummary(a, t)}
                       {a.permissionMode && ` · ${a.permissionMode}`}
@@ -910,16 +935,19 @@ export function MembersPanel(props: {
                       </span>
                     )}
                   </span>
-                  <span className={`member-status st-${a.status}`}>{t(`status.${a.status}`)}</span>
+                  <span className="member-status-line">
+                    <span className={`member-status st-${away ? 'elsewhere' : here}`}>{statusText(a)}</span>
+                    {props.context?.[a.id] && <ContextLabel usage={props.context[a.id]!} />}
+                  </span>
                 </span>
               </button>
               {busy && (
                 <button
                   type="button"
                   className="icon-btn member-stop"
-                  title={a.status === 'waiting' ? t('members.cancelWait') : t('members.stop')}
-                  aria-label={a.status === 'waiting' ? t('members.cancelWait') : t('members.stop')}
-                  onClick={() => api.interrupt(a.id).catch(props.onError)}
+                  title={here === 'waiting' ? t('members.cancelWait') : t('members.stop')}
+                  aria-label={here === 'waiting' ? t('members.cancelWait') : t('members.stop')}
+                  onClick={() => api.interrupt(a.id, roomId).catch(props.onError)}
                 >
                   <Icon name="stop" size={14} />
                 </button>
@@ -998,9 +1026,9 @@ export function MembersPanel(props: {
           existingNames={props.allAgents.filter((a) => !a.deletedAt).map((a) => ({ name: a.displayName, handle: a.handle }))}
           runtimes={props.runtimes}
           onClose={() => setAdding(false)}
-          onAdded={(a) => {
+          onAdded={(added) => {
             setAdding(false);
-            setFlash(t('members.added', { handle: a.handle }));
+            setFlash(t('members.added', { handle: added.map((a) => a.handle).join(' @') }));
           }}
           onEdit={(a) => setOpenId(a.id)}
           onDelete={setDeleting}
@@ -1013,7 +1041,7 @@ export function MembersPanel(props: {
           confirmLabel={t('remove.confirm')}
           busyLabel={t('remove.busy')}
           onConfirm={() => api.removeMember(roomId, removing.id).then(() => undefined)}
-          onInterrupt={() => api.interrupt(removing.id)}
+          onInterrupt={() => api.interrupt(removing.id, roomId)}
           onClose={() => setRemoving(null)}
         />
       )}
@@ -1105,16 +1133,17 @@ function AddMemberDialog(props: {
   existingNames: { name: string; handle: string }[];
   runtimes: RuntimeDescriptor[];
   onClose: () => void;
-  onAdded: (a: AgentWithStatus) => void;
+  onAdded: (added: AgentWithStatus[]) => void;
   /** Settings and deletion of an existing member; both apply to every chat it is in. */
   onEdit: (a: AgentWithStatus) => void;
   onDelete: (a: AgentWithStatus) => void;
 }) {
   const t = useT();
   const [tab, setTab] = useState<'new' | 'existing'>('new');
-  const [chosen, setPick] = useState('');
-  // A member deleted meanwhile is no longer picked.
-  const pick = props.others.some((x) => x.id === chosen) ? chosen : '';
+  const [chosen, setChosen] = useState<string[]>([]);
+  // Members deleted meanwhile are no longer picked; the list order is kept.
+  const picked = props.others.filter((x) => chosen.includes(x.id));
+  const toggle = (id: string) => setChosen((c) => (c.includes(id) ? c.filter((x) => x !== id) : [...c, id]));
   const [menu, setMenu] = useState<MemberMenu | null>(null);
   const openMenu = (a: AgentWithStatus, e: React.MouseEvent, anchor?: HTMLElement) => {
     e.preventDefault();
@@ -1145,7 +1174,7 @@ function AddMemberDialog(props: {
               {busy ? t('add.busy') : t('add.submit')}
             </button>
           ) : (
-            <button type="submit" form="join-agent-form" className="primary" disabled={!pick || busy}>
+            <button type="submit" form="join-agent-form" className="primary" disabled={!picked.length || busy}>
               {busy ? t('add.busy') : t('add.join')}
             </button>
           )}
@@ -1168,7 +1197,7 @@ function AddMemberDialog(props: {
           runtimes={props.runtimes}
           existingNames={props.existingNames}
           defaultReply={defaultReply}
-          onAdded={props.onAdded}
+          onAdded={(a) => props.onAdded([a])}
           onBusy={setBusy}
           onCanSubmit={setCanCreate}
         />
@@ -1178,14 +1207,19 @@ function AddMemberDialog(props: {
           className="form"
           onSubmit={async (e) => {
             e.preventDefault();
-            const a = props.others.find((x) => x.id === pick);
-            if (!a) return;
+            if (!picked.length) return;
             setBusy(true);
             setError(null);
+            const added: AgentWithStatus[] = [];
             try {
-              await api.addMember(props.room.id, a.id, defaultReply, true);
-              props.onAdded(a);
+              for (const a of picked) {
+                await api.addMember(props.room.id, a.id, defaultReply, true);
+                added.push(a);
+              }
+              props.onAdded(added);
             } catch (err) {
+              // The ones before the failure are in the chat: they leave the list, the rest stay picked.
+              setChosen((c) => c.filter((id) => !added.some((a) => a.id === id)));
               setError(errorText(err));
               setBusy(false);
             }
@@ -1194,8 +1228,8 @@ function AddMemberDialog(props: {
           <ul className="pick-list">
             {props.others.map((a) => (
               <li key={a.id} className={`pick-row${menu?.agent.id === a.id ? ' menu-open' : ''}`} onContextMenu={(e) => openMenu(a, e)}>
-                <label className={`choice${pick === a.id ? ' on' : ''}`}>
-                  <input type="radio" name="pick" checked={pick === a.id} onChange={() => setPick(a.id)} />
+                <label className={`choice${chosen.includes(a.id) ? ' on' : ''}`}>
+                  <input type="checkbox" name="pick" checked={chosen.includes(a.id)} onChange={() => toggle(a.id)} />
                   <AgentAvatar agent={a} />
                   <span className="choice-main">
                     <span className="choice-title">

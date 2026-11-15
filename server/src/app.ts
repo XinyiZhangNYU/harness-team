@@ -43,8 +43,9 @@ import { BrowserSettingsFile, browserProfiles, browserUnavailable, ExtensionToke
 import { checkConnection, testModel } from './adapters/chat/call.ts';
 import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
 import { KeyFiles, type SecretBox } from './adapters/chat/secrets.ts';
+import { PlanUsageService } from './plan-usage.ts';
 
-export const SERVER_VERSION = '0.16.2';
+export const SERVER_VERSION = '0.16.3';
 
 export interface AppOptions {
   /** 0 = pick a free port (tests). */
@@ -251,6 +252,8 @@ const UpdateMember = z
 const ReorderMembers = z.object({ agentIds: z.array(z.string()).max(1000) }).strict();
 const DecideApproval = z.object({ decision: z.enum(['allow', 'allow_session', 'allow_prefix', 'allow_all_edits', 'allow_always', 'deny']), answers: z.record(z.string(), z.unknown()).optional() });
 const ChooseSession = z.object({ choice: z.enum(['restore', 'retry', 'new']) });
+const InterruptAgent = z.object({ roomId: z.string().min(1).optional() });
+const QuotaHandoff = z.object({ agentId: z.string().max(100) });
 const PostMessage = z.object({
   body: z.string(),
   clientMessageId: z.string(),
@@ -267,12 +270,6 @@ const UpdateRoom = z.object({
   archived: z.boolean().optional(),
   agentLanguage: AgentLanguageSchema.optional(),
   parallelInFolder: z.boolean().optional(),
-});
-const CreateTask = z.object({ title: z.string(), assigneeId: z.string().nullable().optional() });
-const UpdateTask = z.object({
-  title: z.string().optional(),
-  status: z.enum(['todo', 'doing', 'done']).optional(),
-  assigneeId: z.string().nullable().optional(),
 });
 
 const ScheduleRepeatSchema = z.discriminatedUnion('kind', [
@@ -369,12 +366,14 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     const why = opts.missingRuntimes?.[kind];
     if (why && !registry.get(kind)) registry.setMissing(kind, why);
   }
+  const planUsage = new PlanUsageService(registry, bus);
   let core: Core;
   try {
     core = new Core(store, bus, registry, {
       protectedDirs: [opts.dataDir],
       attachmentsDir: join(opts.dataDir, 'attachments'),
       chatModels: chatProviders,
+      planUsage: (k) => planUsage.get(k),
     });
     const c = core;
     chatHost = {
@@ -568,6 +567,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     if (method === 'GET' && a === 'session' && !b) {
       return sendJson(res, 200, { ok: true, serverVersion: SERVER_VERSION });
     }
+    if (a === 'plan-usage' && !b && method === 'GET') return sendJson(res, 200, { usage: planUsage.list() });
+    if (a === 'plan-usage' && b === 'refresh' && !c && method === 'POST') return sendJson(res, 200, { usage: await planUsage.refresh(true) });
     if (a === 'usage' && !b && method === 'GET') {
       return sendJson(res, 200, core.usageSummary(isoParam(url, 'from'), isoParam(url, 'to')));
     }
@@ -595,16 +596,6 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     if (a === 'rooms' && b && c === 'settings' && !d && method === 'POST') {
       const body = UpdateRoom.parse(await readJson(req));
       return sendJson(res, 200, { room: core.updateRoom(b, body) });
-    }
-    if (a === 'rooms' && b && c === 'tasks' && method === 'POST') {
-      if (!d) {
-        const body = CreateTask.parse(await readJson(req));
-        return sendJson(res, 201, { task: core.createTask(b, body) });
-      }
-      const taskId = Number(d);
-      if (!Number.isInteger(taskId) || taskId < 1 || parts.length > 4) throw new HttpError(404, 'not found');
-      const body = UpdateTask.parse(await readJson(req));
-      return sendJson(res, 200, { task: core.updateTask(taskId, body, 'user', b) });
     }
     if (a === 'rooms' && b && c === 'schedules') {
       if (!d && method === 'POST') return sendJson(res, 201, { schedule: core.createSchedule(b, CreateSchedule.parse(await readJson(req))) });
@@ -867,6 +858,15 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       const body = DecideApproval.parse(await readJson(req));
       return sendJson(res, 200, { message: core.decideApproval(b, body.decision, body.answers) });
     }
+    if (a === 'quota' && b && c === 'resend' && !d && method === 'POST') {
+      // "Send again after the reset" on a plan-limit notice: a one-time scheduled task for the member.
+      await readJson(req);
+      return sendJson(res, 200, { message: core.quotaResend(b) });
+    }
+    if (a === 'quota' && b && c === 'handoff' && !d && method === 'POST') {
+      const body = QuotaHandoff.parse(await readJson(req));
+      return sendJson(res, 200, { message: core.quotaHandoff(b, body.agentId) });
+    }
     if (a === 'session-choices' && b && !c && method === 'POST') {
       // The user's answer to "a member's session could not be resumed" (restore / retry / new session).
       const body = ChooseSession.parse(await readJson(req));
@@ -877,8 +877,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       return sendJson(res, 202, core.interruptRoom(b));
     }
     if (a === 'agents' && b && c === 'interrupt' && !d && method === 'POST') {
-      await readJson(req);
-      return sendJson(res, 202, core.interruptAgent(b));
+      const body = InterruptAgent.parse(await readJson(req));
+      return sendJson(res, 202, core.interruptAgent(b, body.roomId ?? null));
     }
     return sendJson(res, 404, { error: 'not found' });
   }

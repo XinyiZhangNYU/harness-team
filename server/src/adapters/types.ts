@@ -8,6 +8,8 @@ import type {
   ApprovalDecision,
   ApprovalForm,
   PermissionMode,
+  ContextUsage,
+  PlanUsage,
   RuntimeBilling,
   RuntimeDescriptor,
   RuntimeKind,
@@ -57,6 +59,10 @@ export interface RuntimeAdapter {
   restoreSession?(nativeSessionId: string): Promise<void>;
   /** Stop any background processes. */
   dispose?(): Promise<void>;
+  /** Reads how much of the harness's own plan is used, without a model request. null = nothing to read. */
+  readPlanUsage?(): Promise<PlanUsage | null>;
+  /** Set by the registry: plan usage the adapter learned on its own (after a turn, pushed by the harness). */
+  onPlanUsage?: (usage: PlanUsage) => void;
 }
 
 /**
@@ -209,6 +215,8 @@ export interface AgentSession {
    * the binding after opening and after each turn, passed back as OpenSessionArgs.adapterState). Null = nothing.
    */
   adapterState?(): string | null;
+  /** How full the session's context window is now, as the runtime reports it (no model request). Null = not known. */
+  contextUsage?(): Promise<ContextUsage | null>;
   /**
    * Drops the runtime's loaded copy of the native session (it stays resumable), so the next open reads the session
    * configuration again, such as its MCP servers. Absent: the runtime reads it again on every open.
@@ -340,6 +348,8 @@ export type TurnEvent =
   /** Non-fatal runtime notice (e.g. a retryable error). */
   /** `notice` is the translatable form; `text` its Chinese rendering (what agents and older clients see). */
   | { type: 'notice'; text: string; notice?: NoticeText }
+  /** The harness's plan limit was reached: no more turns until `resetsAt` (ISO, if known). Shown as a notice with actions. */
+  | { type: 'quota.reached'; notice: NoticeText; resetsAt: string | null }
   /** The runtime reported which model/effort is in effect (e.g. Codex thread/settings/updated, model/rerouted). */
   | { type: 'config.effective'; effective: EffectiveModel }
   /** The runtime reported which permission mode is in effect (Claude Code system/init, Codex thread/settings/updated). */

@@ -23,6 +23,8 @@ import {
   type RuntimeSpeedOption,
   STANDARD_SPEED,
   type FileChange,
+  type ContextUsage,
+  type PlanUsage,
 } from '../../../../shared/protocol.ts';
 import { L, type Localized, N, NoticeError, type NoticeText, zhText } from '../../../../shared/notices.ts';
 import {
@@ -55,6 +57,7 @@ import {
   unsupportedDecision,
 } from '../types.ts';
 import { JsonRpcProcess, type RpcId, RpcError } from './rpc.ts';
+import { codexContextUsage, codexPlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
 import { choiceTexts, elicitationContent, fieldsFromSchema } from '../forms.ts';
 
 /**
@@ -580,8 +583,10 @@ export class CodexAdapter implements RuntimeAdapter {
           }
         }
         // Codex watches the skill folders and says when they changed: list again on the next request.
+        // Codex also says when the plan usage changed (after a turn): read it again, once for a burst.
         c.onGlobal = (method) => {
           if (method === 'skills/changed') this.skillLists.clear();
+          else if (method === 'account/rateLimits/updated') this.planUsageChanged();
         };
         this.conn = c;
         return c;
@@ -616,6 +621,31 @@ export class CodexAdapter implements RuntimeAdapter {
         { type: String(res.account.type) },
       ),
     );
+  }
+
+  onPlanUsage?: (usage: PlanUsage) => void;
+  private planTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private planUsageChanged(): void {
+    if (!this.onPlanUsage || this.planTimer) return;
+    this.planTimer = setTimeout(() => {
+      this.planTimer = null;
+      this.readPlanUsage().then((u) => u && this.onPlanUsage?.(u), () => {});
+    }, 2000);
+    this.planTimer.unref?.();
+  }
+
+  /**
+   * The ChatGPT plan's usage (`account/rateLimits/read`, no model request). An account billed per token has no plan
+   * to read. `supportsLunaReserve` is never sent: it would let Codex fall back to another model on its own.
+   */
+  async readPlanUsage(): Promise<PlanUsage | null> {
+    if (this.opts.problem) return null;
+    const c = await this.connection();
+    const account = await c.rpc.request('account/read', { refreshToken: false }, 15_000).catch(() => null);
+    const billing = codexAccountBilling(account) ?? this.opts.billing ?? null;
+    if (billing === 'metered_api') return meteredPlanUsage('codex');
+    return codexPlanUsage(await c.rpc.request('account/rateLimits/read', { excludeResetCreditDetails: true }, 15_000), billing);
   }
 
   /** Re-locates the Codex binary after it disappeared; throws (with what happened) if none is found. */
@@ -907,6 +937,7 @@ export class CodexAdapter implements RuntimeAdapter {
   }
 
   async dispose(): Promise<void> {
+    if (this.planTimer) clearTimeout(this.planTimer);
     const c = this.conn;
     this.conn = null;
     if (c) await c.close();
@@ -1276,6 +1307,8 @@ class CodexSession implements AgentSession {
   private turn: TurnRun | null = null;
   /** Thread-cumulative token counts Codex last reported (the baseline for the next turn's usage). */
   private usageTotal: TokenBreakdown | null = null;
+  /** How full the thread's context window was at Codex's last token report. */
+  private context: ContextUsage | null = null;
   /** MCP approvals the user allowed "for this session" on this thread (PersistableApproval.key). */
   private readonly sessionApprovals = new Set<string>();
   private readonly adapter: CodexAdapter;
@@ -1386,6 +1419,7 @@ class CodexSession implements AgentSession {
         base: this.usageTotal,
         model: () => this.current?.model ?? null,
         onTotal: (t) => (this.usageTotal = t),
+        onContext: (c) => (this.context = c),
       });
       turn.language = this.language;
       turn.remembered = { session: this.sessionApprovals, always: this.adapter.alwaysApps };
@@ -1475,6 +1509,10 @@ class CodexSession implements AgentSession {
     await this.conn.rpc.request('thread/unsubscribe', { threadId: this.nativeSessionId }).catch(() => {});
   }
 
+  async contextUsage(): Promise<ContextUsage | null> {
+    return this.context;
+  }
+
   async close(): Promise<void> {
     // The shared process is owned by the adapter; the thread stays resumable on disk.
   }
@@ -1561,6 +1599,7 @@ interface TurnUsageHooks {
   base: TokenBreakdown | null;
   model(): string | null;
   onTotal(total: TokenBreakdown): void;
+  onContext(context: ContextUsage): void;
 }
 
 /** State for one turn on one thread. */
@@ -1572,6 +1611,14 @@ class TurnRun {
   private readonly output = new Map<string, { text: string; lastEmit: number }>();
   private readonly items = new Map<string, any>();
   private lastError: string | null = null;
+  private quotaShown = false;
+
+  /** Codex said the plan's usage limit is reached: shown once per turn, with the actions for it. */
+  private quotaReached(error: any) {
+    if (this.quotaShown || error?.codexErrorInfo !== 'usageLimitExceeded') return;
+    this.quotaShown = true;
+    this.emit({ type: 'quota.reached', notice: N('codex.quotaReached'), resetsAt: null });
+  }
   /** `/review`: the finished review, shown only when Codex sends no agentMessage with it. */
   private reviewText: string | null = null;
   /** The review was already shown as a reply: a non-commentary agentMessage after it, or one with the same text. */
@@ -1702,6 +1749,8 @@ class TurnRun {
   /** Tracks the thread total even after an unconfirmed end, so the next turn's baseline stays right. */
   private onTokenUsage(p: any) {
     if (p?.turnId && this.turnId && p.turnId !== this.turnId) return;
+    const context = codexContextUsage(p?.tokenUsage);
+    if (context) this.usageHooks?.onContext(context);
     const total = breakdown(p?.tokenUsage?.total);
     if (!total) return;
     if (!this.usageBase) {
@@ -1872,6 +1921,7 @@ class TurnRun {
         if (status === 'completed' && this.reviewText && !this.reviewShown && !this.replyTexts.has(this.reviewText.trim())) {
           this.emit({ type: 'text.done', itemId: 'review', text: this.reviewText, phase: 'final_answer' });
         }
+        if (status === 'failed') this.quotaReached(t.error);
         const error = status === 'failed' ? (t.error?.message ?? this.lastError ?? `turn ended with status ${t.status}`) : undefined;
         this.end({ status, error });
         return;
@@ -1884,7 +1934,10 @@ class TurnRun {
       case 'error': {
         const msg = p.error?.message ?? 'unknown error';
         if (p.willRetry) this.emit(noticeEvent(N('codex.retrying', { error: msg })));
-        else this.lastError = msg;
+        else {
+          this.lastError = msg;
+          this.quotaReached(p.error);
+        }
         return;
       }
       case 'warning':

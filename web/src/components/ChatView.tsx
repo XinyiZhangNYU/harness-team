@@ -264,8 +264,9 @@ export function ChatView(props: {
   const room = props.room;
   const setAuto = (patch: { autoPaused?: boolean; autoHopLimit?: number | null; archived?: boolean }) => api.updateRoom(room.id, patch).catch(props.onError);
   const n = props.members.length;
-  const busyMembers = props.members.filter((m) => m.status === 'working').length;
-  const waitingMembers = props.members.filter((m) => m.status === 'waiting').length;
+  // Only what members do in this chat: one working in another chat is not busy here.
+  const busyMembers = props.members.filter((m) => m.busyIn?.[room.id] === 'working').length;
+  const waitingMembers = props.members.filter((m) => m.busyIn?.[room.id] === 'waiting').length;
 
   // Text selected in the messages can be quoted into the composer.
   const quoteRef = useRef<((text: string, from: string[]) => void) | null>(null);
@@ -469,6 +470,7 @@ export function ChatView(props: {
               senderWorkspace={m.senderKind === 'agent' ? props.room.memberWorkspaces[m.senderId] : undefined}
               deliveries={byMessage.get(m.id)}
               agents={props.agents}
+              members={props.members}
               showAvatar={showAvatar}
               onWithdraw={withdraw}
               onSteer={steerQueued}

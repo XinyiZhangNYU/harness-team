@@ -1,5 +1,5 @@
 import { L, type Localized } from '../../../shared/notices.ts';
-import type { RuntimeDescriptor, RuntimeKind } from '../../../shared/protocol.ts';
+import type { PlanUsage, RuntimeDescriptor, RuntimeKind } from '../../../shared/protocol.ts';
 import type { RuntimeAdapter } from './types.ts';
 
 const NO_CAPABILITIES = {
@@ -128,7 +128,11 @@ export class AdapterRegistry {
     else this.missing.delete(kind);
   }
 
+  /** Plan usage an adapter reported on its own (PlanUsageService). */
+  onPlanUsage: ((usage: PlanUsage) => void) | null = null;
+
   register(adapter: RuntimeAdapter): void {
+    if (adapter.readPlanUsage) adapter.onPlanUsage = (u) => this.onPlanUsage?.(u);
     this.adapters.set(adapter.kind, adapter);
   }
 

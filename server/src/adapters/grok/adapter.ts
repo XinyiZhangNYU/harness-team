@@ -1,7 +1,8 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { L, type Localized, type NoticeText } from '../../../../shared/notices.ts';
-import type { PermissionMode, RuntimeBilling } from '../../../../shared/protocol.ts';
+import type { PermissionMode, PlanUsage, RuntimeBilling } from '../../../../shared/protocol.ts';
+import { grokPlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
 import type { EffectivePermission } from '../types.ts';
 import { PERMISSION_MODES } from '../../../../shared/protocol.ts';
 import { AcpAdapter, type AcpAdapterOptions, type ExtensionReply } from '../acp/adapter.ts';
@@ -93,6 +94,13 @@ export class GrokAdapter extends AcpAdapter<GrokAdapterOptions> {
   /** Grok falls back to XAI_API_KEY (billed as xAI API usage) when its login is missing or expired. */
   protected billing(): RuntimeBilling {
     return (this.opts.baseEnv ?? process.env).XAI_API_KEY?.trim() ? 'metered_api' : 'subscription';
+  }
+
+  /** The plan's usage from `_x.ai/billing`, the extension the Grok CLI's own usage screen uses (no session needed). */
+  override async readPlanUsage(): Promise<PlanUsage | null> {
+    if (this.opts.problem) return null;
+    if (this.billing() === 'metered_api') return meteredPlanUsage('grok');
+    return grokPlanUsage(await this.sessionlessRequest('_x.ai/billing', {}, 20_000), 'subscription');
   }
 
   protected availableNote(version: string | null): Localized {

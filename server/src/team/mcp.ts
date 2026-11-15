@@ -35,7 +35,6 @@ const INSTRUCTIONS: Record<AgentLanguage, string> = {
 };
 
 const intent = z.enum(['chat', 'progress', 'blocked', 'help', 'review']);
-const taskStatus = z.enum(['todo', 'doing', 'done']);
 const repeat = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('once'), at: z.string().min(1).max(40) }).strict(),
   z.object({ kind: z.literal('daily'), time: z.string().max(5) }).strict(),
@@ -55,18 +54,6 @@ const ARGS = {
     reply_to_seq: z.number().int().min(1).optional(),
   }),
   get_status: z.object({}),
-  list_tasks: z.object({}),
-  create_task: z.object({
-    title: z.string().min(1).max(200),
-    assignee: z.string().max(40).nullable().optional(),
-    status: taskStatus.optional(),
-  }),
-  update_task: z.object({
-    task_id: z.number().int().min(1),
-    status: taskStatus.optional(),
-    assignee: z.string().max(40).nullable().optional(),
-    title: z.string().min(1).max(200).optional(),
-  }),
   list_schedules: z.object({}),
   create_schedule: z.object({
     prompt: z.string().min(1).max(10_000),
@@ -143,56 +130,12 @@ export function teamTools(lang: AgentLanguage = 'zh'): ToolInfo[] {
     {
       name: 'get_status',
       description: t(
-        '查看群成员（含运行时、忙闲状态、排队消息数）、自动协作状态（是否暂停、跳数上限，null 表示不限）、未读数和任务统计。',
+        '查看群成员（含运行时、忙闲状态、排队消息数）、自动协作状态（是否暂停、跳数上限，null 表示不限）和未读数。',
         'See the members (runtime, busy or idle, queued messages), automatic collaboration (paused or not, hop limit; null ' +
-          'means no limit), unseen messages and task counts.',
+          'means no limit) and unseen messages.',
       ),
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       annotations: { title: t('查看协作状态', 'Get status'), ...READ_ONLY },
-    },
-    {
-      name: 'list_tasks',
-      description: t('列出本群的任务板（todo / doing / done）。', 'List this chat’s task board (todo / doing / done).'),
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      annotations: { title: t('列出任务', 'List tasks'), ...READ_ONLY },
-    },
-    {
-      name: 'create_task',
-      description: t(
-        '在任务板上新建任务，可指定负责人（成员 @handle）。只用于需要跟踪的工作，普通聊天不必建任务。',
-        'Add a task to the task board, optionally with an assignee (a member’s @handle). Only for work worth tracking; ' +
-          'ordinary chat needs no task.',
-      ),
-      inputSchema: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', minLength: 1, maxLength: 200 },
-          assignee: { type: ['string', 'null'], description: t('负责人 handle，例如 codex；省略 = 未分配', 'Assignee handle, e.g. codex; omitted = unassigned') },
-          status: { type: 'string', enum: ['todo', 'doing', 'done'] },
-        },
-        required: ['title'],
-        additionalProperties: false,
-      },
-      annotations: { title: t('新建任务', 'Create a task'), ...WRITE },
-    },
-    {
-      name: 'update_task',
-      description: t(
-        '更新任务的状态、负责人或标题（例如认领任务：assignee=你自己、status=doing；完成：status=done）。',
-        'Update a task’s status, assignee or title (e.g. to claim it: assignee=yourself, status=doing; when finished: status=done).',
-      ),
-      inputSchema: {
-        type: 'object',
-        properties: {
-          task_id: { type: 'integer', minimum: 1 },
-          status: { type: 'string', enum: ['todo', 'doing', 'done'] },
-          assignee: { type: ['string', 'null'], description: t('负责人 handle；null = 取消分配', 'Assignee handle; null = unassign') },
-          title: { type: 'string', minLength: 1, maxLength: 200 },
-        },
-        required: ['task_id'],
-        additionalProperties: false,
-      },
-      annotations: { title: t('更新任务', 'Update a task'), ...WRITE },
     },
     {
       name: 'list_schedules',
@@ -293,17 +236,6 @@ function callTool(core: Core, id: TeamIdentity, name: ToolName, raw: unknown): u
     case 'get_status':
       ARGS.get_status.parse(raw ?? {});
       return core.teamStatus(id);
-    case 'list_tasks':
-      ARGS.list_tasks.parse(raw ?? {});
-      return core.teamListTasks(id);
-    case 'create_task': {
-      const a = ARGS.create_task.parse(raw ?? {});
-      return core.teamCreateTask(id, { title: a.title, assignee: a.assignee, status: a.status });
-    }
-    case 'update_task': {
-      const a = ARGS.update_task.parse(raw ?? {});
-      return core.teamUpdateTask(id, { taskId: a.task_id, status: a.status, assignee: a.assignee, title: a.title });
-    }
     case 'list_schedules':
       ARGS.list_schedules.parse(raw ?? {});
       return core.teamListSchedules(id);

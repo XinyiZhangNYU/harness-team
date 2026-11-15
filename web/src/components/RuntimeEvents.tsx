@@ -10,6 +10,7 @@ import { errorText } from './Dialog.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon, type IconName } from './Icon.tsx';
 import { AgentAvatar, RUNTIME_NAME } from './RuntimeBadge.tsx';
+import { resetTime } from './PlanUsage.tsx';
 
 /** The member's avatar in the left gutter, on the first runtime row after someone else's message. */
 const lead = (show: boolean | undefined, sender: AgentWithStatus | undefined) => (show && sender ? <AgentAvatar agent={sender} className="avatar-gutter" /> : null);
@@ -457,6 +458,71 @@ export function SessionChoiceCard({ message, sender }: { message: Message; sende
               {busy === c ? t('approval.sending') : t(`choice.${c}`)}
             </button>
           ))}
+        </div>
+      )}
+      {error && <div className="error-text">{error}</div>}
+    </div>
+  );
+}
+
+/**
+ * A member stopped at its harness's plan limit: send the work to it again once the limit resets (a one-time scheduled
+ * task), or hand it to another member of the chat.
+ */
+export function QuotaCard({ message, sender, members }: { message: Message; sender?: AgentWithStatus; members: AgentWithStatus[] }) {
+  const { t, locale } = usePrefs();
+  const noticeText = useNoticeText();
+  const meta = message.meta?.type === 'notice' ? message.meta : null;
+  const q = meta?.quota;
+  const others = members.filter((m) => m.id !== q?.agentId && !m.deletedAt);
+  const [to, setTo] = useState<string>('');
+  const [busy, setBusy] = useState<'resend' | 'handoff' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  if (!meta || !q) return null;
+  const target = others.find((m) => m.id === to) ?? others[0];
+  const run = (kind: 'resend' | 'handoff') => {
+    setBusy(kind);
+    setError(null);
+    (kind === 'resend' ? api.quotaResend(message.id) : api.quotaHandoff(message.id, target!.id)).then(
+      () => setBusy(null),
+      (e: unknown) => {
+        setBusy(null);
+        setError(errorText(e));
+      },
+    );
+  };
+  const done = q.state !== 'pending';
+  const handedTo = q.toAgentId ? (members.find((m) => m.id === q.toAgentId)?.handle ?? '?') : null;
+  return (
+    <div className={`approval quota-card${done ? ' approval-resolved' : ' approval-pending'}`} data-seq={message.seq} role="group" aria-label={t('quota.title')}>
+      <div className="approval-title">
+        <Icon name="info" size={14} />
+        <span>{t('quota.title')}</span>
+        {sender && <span className="approval-who">@{sender.handle}</span>}
+        {done && <span className="approval-state state-resolved">{t('choice.decided')}</span>}
+      </div>
+      <div className="approval-body">{noticeText(meta.notice, message.body)}</div>
+      {q.state === 'scheduled' && <div className="approval-outcome">{t('quota.didResend', { time: q.resetsAt ? resetTime(new Date(Date.parse(q.resetsAt) + 60_000).toISOString(), locale) : '?' })}</div>}
+      {q.state === 'handedOff' && <div className="approval-outcome">{t('quota.didHandoff', { handle: handedTo ?? '?' })}</div>}
+      {!done && (
+        <div className="approval-actions">
+          <button type="button" className="primary" disabled={busy !== null} onClick={() => run('resend')}>
+            {busy === 'resend' ? t('approval.sending') : q.resetsAt ? t('quota.resendAt', { time: resetTime(q.resetsAt, locale) }) : t('quota.resend')}
+          </button>
+          {others.length > 0 && (
+            <span className="quota-handoff">
+              <select aria-label={t('quota.handoffTo')} value={target?.id ?? ''} disabled={busy !== null} onChange={(e) => setTo(e.target.value)}>
+                {others.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    @{m.handle}
+                  </option>
+                ))}
+              </select>
+              <button type="button" disabled={busy !== null || !target} onClick={() => run('handoff')}>
+                {busy === 'handoff' ? t('approval.sending') : t('quota.handoff', { handle: target?.handle ?? '' })}
+              </button>
+            </span>
+          )}
         </div>
       )}
       {error && <div className="error-text">{error}</div>}

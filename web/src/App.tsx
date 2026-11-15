@@ -2,11 +2,10 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { pendingApprovals, useAttention, useDesktopNotifications } from './attention.ts';
 import { api, ApiError, connectEvents, ROOM_PAGE } from './api.ts';
 import { initialState, reducer } from './state.ts';
-import type { DeliveryInfo, ScheduledTask, Task } from '../../shared/protocol.ts';
+import type { DeliveryInfo, ScheduledTask } from '../../shared/protocol.ts';
 import { groupRooms, Sidebar } from './components/Sidebar.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import { MembersPanel } from './components/MembersPanel.tsx';
-import { TasksPanel } from './components/TasksPanel.tsx';
 import { SchedulesPanel } from './components/SchedulesPanel.tsx';
 import { SettingsDialog } from './components/SettingsDialog.tsx';
 import { UsageDialog } from './components/UsageDialog.tsx';
@@ -15,6 +14,7 @@ import { saveDraft } from './composer-logic.ts';
 import { attachImage } from './attachments.ts';
 import { Icon } from './components/Icon.tsx';
 import { AvatarDefaultsContext } from './components/RuntimeBadge.tsx';
+import { PlanUsageContext } from './components/PlanUsage.tsx';
 
 type AuthState = 'checking' | 'ok' | 'denied';
 
@@ -81,10 +81,7 @@ function useCollapsedPanels(): [Collapsed, (which: keyof Collapsed, collapsed: b
 }
 
 const NO_DELIVERIES: DeliveryInfo[] = [];
-const NO_TASKS: Task[] = [];
 const NO_SCHEDULES: ScheduledTask[] = [];
-/** The task board is on hold until it becomes a model-maintained board (docs/DETAILED_DESIGN.md §12). */
-const SHOW_TASK_BOARD = false;
 
 export function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
@@ -116,6 +113,7 @@ export function App() {
       const [rooms, agents, runtimes] = await Promise.all([api.rooms(), api.agents(), api.runtimes()]);
       dispatch({ type: 'bootstrap', rooms, agents, runtimes });
       dispatch({ type: 'avatarDefaults', defaults: await api.avatarDefaults() });
+      dispatch({ type: 'planUsage', usage: await api.planUsage() });
       const roomId = currentRoomRef.current ?? rooms[0]?.id;
       if (roomId && rooms.some((r) => r.id === roomId)) {
         dispatch({ type: 'snapshot', snapshot: await api.room(roomId) });
@@ -271,6 +269,7 @@ export function App() {
 
   return (
     <AvatarDefaultsContext.Provider value={state.avatarDefaults}>
+    <PlanUsageContext.Provider value={state.planUsage}>
     <div className={`layout mode-${mode}${offline ? ' is-offline' : ''}${room ? '' : ' no-room'}`} style={{ gridTemplateColumns: columns }}>
       {drawer && <div className="drawer-backdrop" onMouseDown={() => setDrawer(null)} aria-hidden="true" />}
       <Sidebar
@@ -375,6 +374,8 @@ export function App() {
             runtimes={state.runtimes}
             openMember={openMember}
             addMember={addMember}
+            context={state.context[room.id]}
+            rooms={state.rooms}
             onError={report}
           />
           <SchedulesPanel
@@ -384,15 +385,6 @@ export function App() {
             agents={state.agents}
             onError={report}
           />
-          {SHOW_TASK_BOARD && (
-            <TasksPanel
-              roomId={room.id}
-              tasks={state.tasks[room.id] ?? NO_TASKS}
-              members={members}
-              agents={state.agents}
-              onError={report}
-            />
-          )}
         </div>
       )}
       {showSettings && (
@@ -402,8 +394,9 @@ export function App() {
           onClose={() => setShowSettings(false)}
         />
       )}
-      {showUsage && <UsageDialog onClose={() => setShowUsage(false)} />}
+      {showUsage && <UsageDialog runtimes={state.runtimes} onClose={() => setShowUsage(false)} />}
     </div>
+    </PlanUsageContext.Provider>
     </AvatarDefaultsContext.Provider>
   );
 }

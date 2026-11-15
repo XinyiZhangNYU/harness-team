@@ -78,8 +78,8 @@ const T = {
     en: '@{handle} is in Antigravity restricted mode: only the user can give it work. The task was not changed.',
   },
   'team.readOnly': {
-    zh: '受限模式下 Team MCP 仅可读取：不能发消息或修改任务。需要时请让用户在成员设置中启用完整协作模式。',
-    en: 'In restricted mode Team MCP is read-only: you cannot send messages or change tasks. Ask the user to enable full collaboration mode in member settings if needed.',
+    zh: '受限模式下 Team MCP 仅可读取：不能发消息或修改定时任务。需要时请让用户在成员设置中启用完整协作模式。',
+    en: 'In restricted mode Team MCP is read-only: you cannot send messages or change scheduled tasks. Ask the user to enable full collaboration mode in member settings if needed.',
   },
   'agent.configSaved': {
     zh: '@{handle} 的配置已保存（模型：{model} · Effort：{effort} · 权限模式：{perm}）。{when}，继续使用同一原生会话。',
@@ -273,6 +273,25 @@ const T = {
   'claude.quotaReached': {
     zh: 'Claude 订阅额度已达上限（{type}{reset}）。Harness Team 不会切换到 API Key 或其他付费方式。',
     en: 'Claude subscription limit reached ({type}{reset}). Harness Team will not switch to an API key or any other paid method.',
+  },
+  'quota.resendPrompt': {
+    zh: '订阅额度已经重置，请继续之前因额度上限中断的任务。',
+    en: 'The plan limit has reset. Please continue the task that stopped when the limit was reached.',
+  },
+  'quota.handoffHead': {
+    zh: '{to} 请接手 {from} 的任务：{from} 的订阅额度已达上限，暂时不能继续。',
+    en: '{to}, please take over {from}’s task: {from} reached its plan limit and cannot go on for now.',
+  },
+  'quota.handoffTask': { zh: '任务：', en: 'Task:' },
+  'quota.handoffFiles': { zh: '{from} 改动过的文件：', en: 'Files {from} changed:' },
+  'quota.handoffOpen': { zh: '未完成事项：', en: 'Unfinished items:' },
+  'err.quotaNotFound': { zh: '找不到这条额度提示', en: 'This limit notice was not found' },
+  'err.quotaMemberGone': { zh: '这个成员已不存在', en: 'This member no longer exists' },
+  'err.quotaNoReset': { zh: '不知道额度何时重置，无法定时再发', en: 'The reset time is unknown, so it cannot be sent again then' },
+  'err.quotaHandoffTarget': { zh: '只能交给本聊天里的其他成员', en: 'Only another member of this chat can take it over' },
+  'codex.quotaReached': {
+    zh: 'Codex 订阅额度已达上限。Harness Team 不会切换到 API Key 或其他付费方式。',
+    en: 'Codex plan usage limit reached. Harness Team will not switch to an API key or any other paid method.',
   },
   'claude.quotaReset': { zh: '，约 {time} 重置', en: ', resets around {time}' },
   'claude.quotaWarning': { zh: 'Claude 订阅额度即将用尽（{type}{used}）', en: 'Claude subscription limit almost reached ({type}{used})' },

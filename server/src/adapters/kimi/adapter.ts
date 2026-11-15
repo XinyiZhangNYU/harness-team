@@ -2,7 +2,9 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { L, type Localized, type NoticeText } from '../../../../shared/notices.ts';
-import type { KimiWebbridgeState, PermissionMode, RuntimeBilling } from '../../../../shared/protocol.ts';
+import type { KimiWebbridgeState, PermissionMode, PlanUsage, RuntimeBilling } from '../../../../shared/protocol.ts';
+import { kimiPlanUsage } from '../../plan-usage.ts';
+import { kimiWebUsage } from '../plan-probes.ts';
 import { PERMISSION_MODES } from '../../../../shared/protocol.ts';
 import { AcpAdapter, type AcpAdapterOptions, type ExtensionReply } from '../acp/adapter.ts';
 import { type CliLaunch, cliFromPath, cliVersion, findCli } from '../cli-path.ts';
@@ -149,6 +151,16 @@ export class KimiAdapter extends AcpAdapter<KimiAdapterOptions> {
 
   protected defaultArgs(): string[] {
     return ['acp'];
+  }
+
+  /**
+   * The membership's usage from `GET /api/v1/oauth/usage` of Kimi's own local server (`kimi web`, documented as
+   * experimental): ACP has no such request. The server is started for this read and stopped after it; its access
+   * token is taken from what it prints, never from Kimi's files. No model request is made.
+   */
+  override async readPlanUsage(): Promise<PlanUsage | null> {
+    if (this.opts.problem || !this.opts.command) return null;
+    return kimiPlanUsage(await kimiWebUsage(this.opts.command, this.opts.argsPrefix ?? [], this.childEnv(), 30_000), 'subscription');
   }
 
   override isNotLoggedIn(e: unknown): boolean {

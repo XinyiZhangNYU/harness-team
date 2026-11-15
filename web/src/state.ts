@@ -3,6 +3,8 @@ import type {
   AvatarDefaults,
   DeliveryInfo,
   Message,
+  ContextUsage,
+  PlanUsage,
   Room,
   RoomSnapshot,
   RuntimeDescriptor,
@@ -23,12 +25,15 @@ export interface State {
   members: Record<string, string[]>;
   /** Delivery records per loaded room (push queue stages). */
   deliveries: Record<string, DeliveryInfo[]>;
-  tasks: Record<string, Task[]>;
   /** Scheduled tasks per loaded room. */
   schedules: Record<string, ScheduledTask[]>;
   connection: ConnectionState;
   /** Default member avatar per runtime (for members without their own picture). */
   avatarDefaults: AvatarDefaults;
+  /** The plan usage each harness last reported (Claude Code, Codex). */
+  planUsage: Partial<Record<PlanUsage['runtime'], PlanUsage>>;
+  /** How full each member's context window is, per loaded room and agent id. */
+  context: Record<string, Record<string, ContextUsage>>;
 }
 
 export const initialState: State = {
@@ -39,10 +44,11 @@ export const initialState: State = {
   messages: {},
   members: {},
   deliveries: {},
-  tasks: {},
   schedules: {},
   connection: 'connecting',
   avatarDefaults: {},
+  planUsage: {},
+  context: {},
 };
 
 export type Action =
@@ -52,6 +58,7 @@ export type Action =
   | { type: 'older'; roomId: string; messages: Message[]; deliveries: DeliveryInfo[] }
   | { type: 'connection'; state: ConnectionState }
   | { type: 'avatarDefaults'; defaults: AvatarDefaults }
+  | { type: 'planUsage'; usage: PlanUsage[] }
   | { type: 'event'; event: ServerEvent };
 
 function upsertById<T extends { id: string | number }>(list: T[], item: T): T[] {
@@ -102,7 +109,7 @@ export function reducer(state: State, action: Action): State {
       };
     }
     case 'snapshot': {
-      const { room, members, messages, deliveries, tasks, schedules } = action.snapshot;
+      const { room, members, messages, deliveries, schedules, context } = action.snapshot;
       const agents = { ...state.agents };
       for (const m of members) agents[m.id] = m;
       // A fresh snapshot (reconnect, reopening the chat) has the latest page only: older pages scrolled back to stay.
@@ -116,8 +123,8 @@ export function reducer(state: State, action: Action): State {
         messages: { ...state.messages, [room.id]: [...kept, ...messages] },
         members: { ...state.members, [room.id]: members.map((m) => m.id) },
         deliveries: { ...state.deliveries, [room.id]: [...keptDeliveries, ...deliveries] },
-        tasks: { ...state.tasks, [room.id]: tasks },
         schedules: { ...state.schedules, [room.id]: schedules ?? [] },
+        context: { ...state.context, [room.id]: context ?? {} },
         rooms: state.rooms.map((r) => (r.id === room.id ? room : r)),
       };
     }
@@ -125,6 +132,8 @@ export function reducer(state: State, action: Action): State {
       return { ...state, connection: action.state };
     case 'avatarDefaults':
       return { ...state, avatarDefaults: action.defaults };
+    case 'planUsage':
+      return { ...state, planUsage: Object.fromEntries(action.usage.map((u) => [u.runtime, u])) };
     case 'event':
       return applyEvent(state, action.event);
   }
@@ -138,6 +147,14 @@ function applyEvent(state: State, e: ServerEvent): State {
       return { ...state, runtimes: e.runtimes };
     case 'avatar-defaults.updated':
       return { ...state, avatarDefaults: e.defaults };
+    case 'plan-usage.updated':
+      return { ...state, planUsage: { ...state.planUsage, [e.usage.runtime]: e.usage } };
+    case 'context.updated': {
+      const cur = { ...state.context[e.roomId] };
+      if (e.usage) cur[e.agentId] = e.usage;
+      else delete cur[e.agentId];
+      return { ...state, context: { ...state.context, [e.roomId]: cur } };
+    }
     case 'room.created':
       if (state.rooms.some((r) => r.id === e.room.id)) return state;
       return { ...state, rooms: [...state.rooms, e.room] };
@@ -157,7 +174,6 @@ function applyEvent(state: State, e: ServerEvent): State {
         messages: without(state.messages, e.roomId),
         members: without(state.members, e.roomId),
         deliveries: without(state.deliveries, e.roomId),
-        tasks: without(state.tasks, e.roomId),
         schedules: without(state.schedules, e.roomId),
       };
     }
@@ -165,11 +181,6 @@ function applyEvent(state: State, e: ServerEvent): State {
       const list = state.deliveries[e.delivery.roomId];
       if (!list) return state;
       return { ...state, deliveries: { ...state.deliveries, [e.delivery.roomId]: upsertById(list, e.delivery) } };
-    }
-    case 'task.updated': {
-      const list = state.tasks[e.task.roomId];
-      if (!list) return state;
-      return { ...state, tasks: { ...state.tasks, [e.task.roomId]: upsertById(list, e.task) } };
     }
     case 'schedule.updated': {
       const list = state.schedules[e.schedule.roomId];
@@ -187,7 +198,7 @@ function applyEvent(state: State, e: ServerEvent): State {
     case 'agent.status': {
       const a = state.agents[e.agentId];
       if (!a) return state;
-      return { ...state, agents: { ...state.agents, [a.id]: { ...a, status: e.status } } };
+      return { ...state, agents: { ...state.agents, [a.id]: { ...a, status: e.status, busyIn: e.busyIn ?? {} } } };
     }
     case 'member.added': {
       const cur = state.members[e.roomId];
