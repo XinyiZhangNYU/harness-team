@@ -11,7 +11,7 @@ import { AttachmentGrid, FileCitationChip } from './Attachments.tsx';
 import { DeliveryChips } from './DeliveryChips.tsx';
 import { Icon } from './Icon.tsx';
 import { AgentAvatar, RuntimeBadge } from './RuntimeBadge.tsx';
-import { ActivityItem, ApprovalCard, QuotaCard, SessionChoiceCard } from './RuntimeEvents.tsx';
+import { ActivityItem, ApprovalCard, QuotaCard, ResumeCard, SessionChoiceCard } from './RuntimeEvents.tsx';
 
 function statusLabel(t: TFunc, s: Message['status']): string | null {
   return s === 'streaming' ? t('msg.streaming') : s === 'interrupted' ? t('msg.interrupted') : s === 'failed' ? t('msg.failed') : null;
@@ -136,6 +136,8 @@ export const MessageItem = memo(function MessageItem(props: {
   onSteer?: (message: Message) => void;
   /** The sender's working folder in this chat, when it is not its own (Room.memberWorkspaces). */
   senderWorkspace?: string;
+  /** The reply of a running `/compact`. */
+  compacting?: boolean;
 }) {
   const { t, locale, userAvatar, userLabel } = usePrefs();
   const noticeText = useNoticeText();
@@ -168,6 +170,9 @@ export const MessageItem = memo(function MessageItem(props: {
   const body = noticeText(noticeMeta, m.body);
   if (m.kind === 'system' && m.meta?.type === 'notice' && m.meta.quota) {
     return <QuotaCard message={m} sender={props.agents?.[m.meta.quota.agentId]} members={props.members ?? []} />;
+  }
+  if (m.kind === 'system' && m.meta?.type === 'notice' && m.meta.resume) {
+    return <ResumeCard message={m} agents={props.agents ?? {}} />;
   }
   if (m.kind === 'system' && m.meta?.type === 'notice' && m.meta.sessionChoice) {
     return <SessionChoiceCard message={m} sender={props.agents?.[m.meta.sessionChoice.agentId]} />;
@@ -203,7 +208,7 @@ export const MessageItem = memo(function MessageItem(props: {
 
   const isUser = m.senderKind === 'user';
   const name = isUser ? userLabel : sender ? `${sender.displayName}${sender.deletedAt ? ` ${t('msg.deleted')}` : ''}` : t('msg.unknown');
-  const status = statusLabel(t, m.status);
+  const status = props.compacting && m.status === 'streaming' ? t('msg.compacting') : statusLabel(t, m.status);
   return (
     <article className={`msg ${isUser ? 'msg-user' : 'msg-agent'} msg-${m.status}`} data-seq={m.seq}>
       {sender && !isUser ? (

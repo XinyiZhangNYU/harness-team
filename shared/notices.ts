@@ -183,6 +183,10 @@ const T = {
     zh: '@{handle} 的 {runtime} 会话暂时无法续接。发给 @{handle} 的消息会先等待，请选择：重试，或新开会话（之前的上下文不会带入）。\n会话 ID：{id}\n原因：{error}',
     en: '@{handle}’s {runtime} session cannot be continued right now. Messages to @{handle} wait until you choose: retry, or start a new session (the earlier context is not carried over).\nSession ID: {id}\nReason: {error}',
   },
+  'session.choiceBusy': {
+    zh: '@{handle} 的 {runtime} 会话正被另一个 {runtime} 程序打开（例如 {runtime} 应用，或另一个 Harness Team），暂时无法续接。发给 @{handle} 的消息会先等待，那边关闭后自动续接并发出；也可以新开会话（之前的上下文不会带入）。\n会话 ID：{id}\n原因：{error}',
+    en: '@{handle}’s {runtime} session is open in another {runtime} program (such as the {runtime} app or another Harness Team), so it cannot be continued right now. Messages to @{handle} wait and are sent once that program lets go of it; or start a new session (the earlier context is not carried over).\nSession ID: {id}\nReason: {error}',
+  },
   'session.choiceUnknown': { zh: '上次续接失败（程序重启前）', en: 'resuming failed before the app restarted' },
   'err.sessionChoiceNotFound': { zh: '找不到这条会话选择', en: 'This session choice was not found' },
   'err.sessionChoiceDone': { zh: '已经选择过了', en: 'Already decided' },
@@ -289,6 +293,16 @@ const T = {
   'err.quotaMemberGone': { zh: '这个成员已不存在', en: 'This member no longer exists' },
   'err.quotaNoReset': { zh: '不知道额度何时重置，无法定时再发', en: 'The reset time is unknown, so it cannot be sent again then' },
   'err.quotaHandoffTarget': { zh: '只能交给本聊天里的其他成员', en: 'Only another member of this chat can take it over' },
+  'resume.quit': {
+    zh: 'Harness Team 退出时，{handle} 的回合被中断。',
+    en: 'Harness Team quit while {handle} was working; the turn was interrupted.',
+  },
+  'resume.prompt': {
+    zh: 'Harness Team 刚才在你工作时退出，上一回合被中断了。请先检查工作目录的当前状态，再继续完成之前的任务。',
+    en: 'Harness Team quit while you were working, and your last turn was interrupted. Check the current state of the working folder first, then continue the task you were doing.',
+  },
+  'err.resumeNotFound': { zh: '找不到这条中断提示', en: 'This interruption notice was not found' },
+  'err.resumeMembersGone': { zh: '这些成员已不在这个群聊中', en: 'These members are no longer in this chat' },
   'codex.quotaReached': {
     zh: 'Codex 订阅额度已达上限。Harness Team 不会切换到 API Key 或其他付费方式。',
     en: 'Codex plan usage limit reached. Harness Team will not switch to an API key or any other paid method.',

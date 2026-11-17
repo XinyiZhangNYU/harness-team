@@ -171,30 +171,32 @@ console.log('Mock agents are simulated.');
 if (values.open) openBrowser(app.launchUrl);
 
 let closing = false;
-async function shutdown() {
+async function shutdown(resume = false) {
   if (closing) return;
   closing = true;
   console.log('Shutting down...');
-  await app.close();
+  await app.close({ resume });
   process.exit(0);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
 // Windows: closing the console window.
-process.on('SIGHUP', shutdown);
+process.on('SIGHUP', () => void shutdown());
 // Started by a desktop shell over IPC (Electron): it asks for a clean shutdown, and if the shell itself goes away
 // the Core shuts down too instead of leaving runtimes running in the background.
 const ready = { type: 'ready', url: app.url, launchUrl: app.launchUrl, dataDir };
 const isShutdown = (m: unknown) => !!m && typeof m === 'object' && (m as { type?: string }).type === 'shutdown';
+// `resume`: the user chose to continue the running turns at the next start.
+const resumeOf = (m: unknown) => (m as { resume?: unknown }).resume === true;
 if (process.send) {
   // child_process.fork
-  process.on('message', (m) => isShutdown(m) && void shutdown());
+  process.on('message', (m) => isShutdown(m) && void shutdown(resumeOf(m)));
   process.on('disconnect', () => void shutdown());
   process.send(ready);
 }
 // Electron utilityProcess.fork exposes process.parentPort instead.
 if (parentPort) {
-  parentPort.on('message', (ev) => isShutdown(ev.data) && void shutdown());
+  parentPort.on('message', (ev) => isShutdown(ev.data) && void shutdown(resumeOf(ev.data)));
   parentPort.postMessage(ready);
 }
 

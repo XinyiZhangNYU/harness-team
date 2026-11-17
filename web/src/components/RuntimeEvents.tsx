@@ -465,6 +465,50 @@ export function SessionChoiceCard({ message, sender }: { message: Message; sende
   );
 }
 
+/** Turns cut off when the app quit or stopped: "continue" asks the members to go on. */
+export function ResumeCard({ message, agents }: { message: Message; agents: Record<string, AgentWithStatus> }) {
+  const { t } = usePrefs();
+  const noticeText = useNoticeText();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const meta = message.meta?.type === 'notice' ? message.meta : null;
+  const r = meta?.resume;
+  if (!meta || !r) return null;
+  const handles = r.agentIds.map((id) => `@${agents[id]?.handle ?? '?'}`).join(' ');
+  const done = r.state === 'sent';
+  const run = () => {
+    setBusy(true);
+    setError(null);
+    api.resumeTurn(message.id).then(
+      () => setBusy(false),
+      (e: unknown) => {
+        setBusy(false);
+        setError(errorText(e));
+      },
+    );
+  };
+  return (
+    <div className={`approval quota-card${done ? ' approval-resolved' : ' approval-pending'}`} data-seq={message.seq} role="group" aria-label={t('resume.title')}>
+      <div className="approval-title">
+        <Icon name="info" size={14} />
+        <span>{t('resume.title')}</span>
+        <span className="approval-who">{handles}</span>
+        {done && <span className="approval-state state-resolved">{t('choice.decided')}</span>}
+      </div>
+      <div className="approval-body">{noticeText(meta.notice, message.body)}</div>
+      {done && <div className="approval-outcome">{t('resume.didContinue', { handles })}</div>}
+      {!done && (
+        <div className="approval-actions">
+          <button type="button" className="primary" disabled={busy} onClick={run}>
+            {busy ? t('approval.sending') : t('resume.continue')}
+          </button>
+        </div>
+      )}
+      {error && <div className="error-text">{error}</div>}
+    </div>
+  );
+}
+
 /**
  * A member stopped at its harness's plan limit: send the work to it again once the limit resets (a one-time scheduled
  * task), or hand it to another member of the chat.

@@ -59,6 +59,7 @@ import {
 import { JsonRpcProcess, type RpcId, RpcError } from './rpc.ts';
 import { codexContextUsage, codexPlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
 import { choiceTexts, elicitationContent, fieldsFromSchema } from '../forms.ts';
+import type { ChildProcessTracker } from '../../child-processes.ts';
 
 /**
  * Codex runtime through the official `codex app-server` (stdio JSON-RPC, protocol v2).
@@ -102,6 +103,8 @@ export interface CodexAdapterOptions {
   redetect?: () => Promise<CodexDetection>;
   /** Codex app approvals the user answered with "always allow" (kept by Harness Team, removable in its settings). */
   alwaysApps?: AlwaysApprovals;
+  /** Records each app-server while it runs, so the next start ends one a crashed run left holding threads. */
+  processes?: ChildProcessTracker;
 }
 
 export interface AlwaysApprovals {
@@ -287,6 +290,7 @@ class CodexConnection {
         onExit: (reason) => {
           this.alive = false;
           this.exitReason = reason;
+          if (pid) opts.processes?.remove(pid);
           for (const l of [...this.listeners.values()]) l.onExit(reason);
         },
       },
@@ -294,6 +298,8 @@ class CodexConnection {
     );
     this.rpc = rpc;
     this.rpc.start();
+    const pid = rpc.pid;
+    if (pid && this.alive) opts.processes?.add(pid, opts.command);
     this.ready = (async () => {
       await rpc.request(
         'initialize',
@@ -1183,8 +1189,15 @@ async function openThread(
     } catch (e) {
       if (!conn.alive) throw e;
       const msg = (e as Error).message;
-      // Codex's own wording: "session <id> is archived. Run `codex unarchive <id>` …" / "no rollout found for thread id".
-      const reason = /\bis archived\b/i.test(msg) ? 'archived' : /no rollout found|not found|does not exist/i.test(msg) ? 'missing' : 'other';
+      // Codex's own wording: "session <id> is archived. Run `codex unarchive <id>` …" / "no rollout found for thread id" /
+      // "thread <id> already has an active writer" (another Codex process has the thread open: one writer per thread).
+      const reason = /\bis archived\b/i.test(msg)
+        ? 'archived'
+        : /no rollout found|not found|does not exist/i.test(msg)
+          ? 'missing'
+          : /already has an? (active|live local) writer/i.test(msg)
+            ? 'busy'
+            : 'other';
       throw new ResumeFailedError(`无法恢复 Codex 线程 ${resumeId}：${msg}`, reason, msg);
     }
     if (res?.thread?.id !== resumeId) throw new ResumeFailedError(`Codex 返回了不同的线程 ${res?.thread?.id}，拒绝使用`, 'other', `thread/resume returned another thread (${res?.thread?.id})`);

@@ -45,8 +45,9 @@ import { checkConnection, testModel } from './adapters/chat/call.ts';
 import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
 import { KeyFiles, type SecretBox } from './adapters/chat/secrets.ts';
 import { PlanUsageService } from './plan-usage.ts';
+import { ChildProcessFile } from './child-processes.ts';
 
-export const SERVER_VERSION = '0.16.5';
+export const SERVER_VERSION = '0.16.6';
 
 export interface AppOptions {
   /** 0 = pick a free port (tests). */
@@ -57,6 +58,8 @@ export interface AppOptions {
   /** Use Vite dev middleware instead of the built UI. */
   dev?: boolean;
   mockChunkDelayMs?: number;
+  /** How often a session another program has open is tried again (tests use a short one). */
+  busyRetryMs?: number;
   /** Chat members' stream idle limit (tests use a short one). */
   chatIdleMs?: number;
   /** Tests only: chat members' fetch_url may reach loopback addresses. */
@@ -117,7 +120,8 @@ export interface RunningApp {
   store: Store;
   /** What happened to the database at start (backup taken before use / migration). */
   startup: { backupFile: string | null; fromVersion: number; migrated: number[] };
-  close(): Promise<void>;
+  /** `resume`: continue the running turns at the next start (the user chose that when quitting). */
+  close(opts?: { resume?: boolean }): Promise<void>;
 }
 
 const MIME: Record<string, string> = {
@@ -324,7 +328,10 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   const browserSettings = new BrowserSettingsFile(opts.dataDir);
   const extensionTokens = new ExtensionTokens(opts.dataDir, opts.secrets ?? null);
   const codexAlways = { allows: (key: string) => browserSettings.allowsApp(key), allow: (key: string, label: string) => browserSettings.allowApp(key, label) };
-  if (opts.codex) registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, ...opts.codex }));
+  // App-servers a previous run left running (it crashed or was ended) still hold the members' threads open: ended first.
+  const children = new ChildProcessFile(opts.dataDir);
+  await children.cleanup().catch(() => 0);
+  if (opts.codex) registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, processes: children, ...opts.codex }));
   if (opts.claude) registry.register(new ClaudeAdapter(opts.claude));
   if (opts.antigravity) registry.register(new AntigravityAdapter(opts.antigravity));
   if (opts.dsh) registry.register(new DshAdapter(opts.dsh));
@@ -376,6 +383,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       browserDir: join(opts.dataDir, 'browser'),
       chatModels: chatProviders,
       planUsage: (k) => planUsage.get(k),
+      ...(opts.busyRetryMs ? { busyRetryMs: opts.busyRetryMs } : {}),
     });
     const c = core;
     chatHost = {
@@ -398,7 +406,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     const codex = registry.get('codex');
     if (found.codex.options) {
       if (codex instanceof CodexAdapter) codex.update(found.codex.options);
-      else registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, ...found.codex.options }));
+      else registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, processes: children, ...found.codex.options }));
       registry.setMissing('codex', null);
     } else if (codex instanceof CodexAdapter) codex.update({ problem: found.codex.missing });
     else registry.setMissing('codex', found.codex.missing);
@@ -887,6 +895,11 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       const body = QuotaHandoff.parse(await readJson(req));
       return sendJson(res, 200, { message: core.quotaHandoff(b, body.agentId) });
     }
+    if (a === 'resume' && b && !c && method === 'POST') {
+      // "Continue" on a turn cut off when the app quit or stopped.
+      await readJson(req);
+      return sendJson(res, 200, { message: core.resumeTurn(b) });
+    }
     if (a === 'session-choices' && b && !c && method === 'POST') {
       // The user's answer to "a member's session could not be resumed" (restore / retry / new session).
       const body = ChooseSession.parse(await readJson(req));
@@ -997,8 +1010,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     core,
     store,
     startup: { backupFile: prepared.backupFile, fromVersion: prepared.fromVersion, migrated: prepared.migrated },
-    async close() {
-      await core.shutdown();
+    async close(opts: { resume?: boolean } = {}) {
+      await core.shutdown(opts);
       await browserMcp.close();
       for (const a of registry.all()) await a.dispose?.().catch(() => {});
       for (const client of wss.clients) client.terminate();

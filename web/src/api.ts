@@ -196,6 +196,7 @@ export const api = {
   withdrawMessage: (messageId: string) => request<WithdrawMessageResponse>('POST', `/api/messages/${messageId}/withdraw`, {}),
   /** A queued message of the user's into the running turn (as Ctrl+Enter); `queued` lists the members it still waits for. */
   steerQueuedMessage: (messageId: string) => request<SteerQueuedResponse>('POST', `/api/messages/${messageId}/steer`, {}),
+  resumeTurn: (messageId: string) => request<{ message: Message }>('POST', `/api/resume/${messageId}`, {}).then((r) => r.message),
   quotaResend: (messageId: string) => request<{ message: Message }>('POST', `/api/quota/${messageId}/resend`, {}).then((r) => r.message),
   quotaHandoff: (messageId: string, agentId: string) =>
     request<{ message: Message }>('POST', `/api/quota/${messageId}/handoff`, { agentId }).then((r) => r.message),

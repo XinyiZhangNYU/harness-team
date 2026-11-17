@@ -600,6 +600,17 @@ export class Store {
     return Number(this.db.prepare('UPDATE room_members SET default_reply = ? WHERE room_id = ? AND agent_id = ?').run(on ? 1 : 0, roomId, agentId).changes) > 0;
   }
 
+  /** seq of the user's latest message that went to anyone; 0 when none did. */
+  lastDeliveredUserSeq(roomId: string): number {
+    const r = this.db
+      .prepare(
+        `SELECT m.seq FROM messages m WHERE m.room_id = ? AND m.sender_kind = 'user'
+         AND EXISTS (SELECT 1 FROM deliveries x WHERE x.message_id = m.id) ORDER BY m.seq DESC LIMIT 1`,
+      )
+      .get(roomId) as Row | undefined;
+    return r ? Number(r.seq) : 0;
+  }
+
   /** The members the user's latest message that went to anyone was delivered to (whether or not they answered). */
   lastUserRecipients(roomId: string): string[] {
     return (
@@ -614,14 +625,14 @@ export class Store {
     ).map((r) => String(r.agent_id));
   }
 
-  /** The agent member that last posted a chat message in the room (system notices and commands aside). */
-  lastReplier(roomId: string): string | null {
+  /** The agent member that last posted a chat message in the room (system notices and commands aside), after `afterSeq`. */
+  lastReplier(roomId: string, afterSeq = 0): string | null {
     const r = this.db
       .prepare(
         `SELECT m.sender_id FROM messages m JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = m.sender_id
-         WHERE m.room_id = ? AND m.sender_kind = 'agent' AND m.kind = 'chat' ORDER BY m.seq DESC LIMIT 1`,
+         WHERE m.room_id = ? AND m.sender_kind = 'agent' AND m.kind = 'chat' AND m.seq > ? ORDER BY m.seq DESC LIMIT 1`,
       )
-      .get(roomId) as Row | undefined;
+      .get(roomId, afterSeq) as Row | undefined;
     return r ? String(r.sender_id) : null;
   }
 
@@ -1221,6 +1232,22 @@ export class Store {
         : this.db.prepare('SELECT * FROM deliveries ORDER BY created_at, rowid').all()
     ) as Row[];
     return rows.map(toDelivery);
+  }
+
+  /** What is still open of this member's turn in this chat: its dispatched deliveries and its streaming messages. */
+  openTurn(agentId: string, roomId: string): { deliveries: DeliveryInfo[]; messages: Message[] } {
+    const deliveries = this.db
+      .prepare(`SELECT * FROM deliveries WHERE agent_id = ? AND room_id = ? AND state IN ('dispatched','accepted') ORDER BY created_at, rowid`)
+      .all(agentId, roomId) as Row[];
+    const messages = this.db.prepare(`SELECT * FROM messages WHERE room_id = ? AND sender_id = ? AND status = 'streaming'`).all(roomId, agentId) as Row[];
+    return { deliveries: deliveries.map(toDelivery), messages: messages.map(toMessage) };
+  }
+
+  /** Notices of interrupted turns the user chose to continue at the next start (see `Core.resumeTurn`). */
+  autoResumeNotices(): Message[] {
+    return (
+      this.db.prepare(`SELECT * FROM messages WHERE kind = 'system' AND json_extract(meta_json, '$.resume.state') = 'auto' ORDER BY created_at, seq`).all() as Row[]
+    ).map(toMessage);
   }
 
   /** Deliveries to this agent in this room that were never dispatched (queued or held). */

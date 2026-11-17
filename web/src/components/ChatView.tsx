@@ -287,6 +287,11 @@ export function ChatView(props: {
     return null;
   }, [props.room.defaultResponders, props.members, props.messages]);
   const turnChanges = useMemo(() => collectTurnChanges(props.messages ?? []), [props.messages]);
+  /** `/compact` command messages: a member's reply to one is the compaction running. */
+  const compactCommands = useMemo(
+    () => new Set((props.messages ?? []).filter((m) => m.meta?.type === 'command' && m.meta.name === 'compact').map((m) => m.id)),
+    [props.messages],
+  );
   // The "changed files" summary goes right after the row holding the last message of that member's turn.
   const changesAfter = (ids: Message[]) =>
     ids.map((m) => {
@@ -502,6 +507,7 @@ export function ChatView(props: {
               message={m}
               sender={m.senderKind === 'agent' ? props.agents[m.senderId] : undefined}
               senderWorkspace={m.senderKind === 'agent' ? props.room.memberWorkspaces[m.senderId] : undefined}
+              compacting={m.senderKind === 'agent' && m.replyTo !== null && compactCommands.has(m.replyTo)}
               deliveries={byMessage.get(m.id)}
               agents={props.agents}
               members={props.members}

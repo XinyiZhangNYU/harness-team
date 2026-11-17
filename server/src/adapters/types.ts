@@ -67,9 +67,10 @@ export interface RuntimeAdapter {
 
 /**
  * Why a stored session could not be resumed: `archived` = the user archived it in the runtime's own app (it can be
- * restored), `missing` = the runtime no longer has it (deleted), `other` = anything else (may be temporary).
+ * restored), `missing` = the runtime no longer has it (deleted), `busy` = another program has it open right now (Codex
+ * lets one process write a thread at a time), `other` = anything else (may be temporary).
  */
-export type ResumeFailure = 'archived' | 'missing' | 'other';
+export type ResumeFailure = 'archived' | 'missing' | 'busy' | 'other';
 
 export class ResumeFailedError extends Error {
   readonly reason: ResumeFailure;

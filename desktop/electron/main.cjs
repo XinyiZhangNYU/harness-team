@@ -1029,25 +1029,27 @@ function main() {
         signal: questionAbort.signal,
         noLink: true,
         type: 'warning',
-        buttons: [tr('仍然退出', 'Quit anyway'), tr('取消', 'Cancel')],
-        defaultId: 1,
-        cancelId: 1,
+        buttons: [tr('退出，下次启动后继续', 'Quit and continue next time'), tr('仍然退出', 'Quit anyway'), tr('取消', 'Cancel')],
+        defaultId: 2,
+        cancelId: 2,
         title: tr('有成员正在工作', 'Members are working'),
         message: tr(`${names.join('、')} 仍在工作或等待中。`, `${names.join(', ')} ${names.length > 1 ? 'are' : 'is'} still working or waiting.`),
         detail: tr(
-          '退出会停止 Harness Team 和它为成员启动的 Harness 进程；未完成的回合在下次启动时标为「已中断」，不会自动重跑。',
-          'Quitting stops Harness Team and the harness processes it started for members; unfinished turns are marked “Interrupted” at the next start and are not rerun automatically.',
+          '退出会停止 Harness Team 和它为成员启动的 Harness 进程，正在进行的回合会中断。',
+          'Quitting stops Harness Team and the harness processes it started for members; the running turns are interrupted.',
         ),
       }).finally(() => {
         questionAbort = null;
       });
       if (systemEnding) return quit();
-      if (r.response !== 0) return;
+      if (r.response === 2) return;
+      return quit({ resume: r.response === 0 });
     }
     await quit();
   }
 
-  async function quit() {
+  /** `resume`: the running turns are continued at the next start. */
+  async function quit({ resume = false } = {}) {
     if (quitting) return;
     quitting = true;
     syncTray();
@@ -1056,7 +1058,7 @@ function main() {
     if (win) win.hide();
     clearInterval(updateTimer);
     clearTimeout(firstUpdateTimer);
-    await stopCore();
+    await stopCore(resume);
     if (installOnQuit) {
       try {
         launchInstaller(installOnQuit);
@@ -1069,7 +1071,7 @@ function main() {
     app.exit(0);
   }
 
-  function stopCore() {
+  function stopCore(resume = false) {
     return new Promise((resolve) => {
       if (!core || coreExited) return resolve();
       const timer = setTimeout(() => {
@@ -1081,7 +1083,7 @@ function main() {
         clearTimeout(timer);
         resolve();
       });
-      core.postMessage({ type: 'shutdown' });
+      core.postMessage({ type: 'shutdown', resume });
     });
   }
 

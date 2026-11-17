@@ -7,6 +7,7 @@ import type {
   ContextUsage,
   PlanUsage,
   QuotaChoice,
+  ResumeChoice,
   Agent,
   AgentCommands,
   CollabMode,
@@ -181,6 +182,8 @@ const CONTEXT_COUNT = 12;
  * their process, Codex unloads the thread); the next turn reopens the same native session.
  */
 const IDLE_SESSION_MS = 30 * 60_000;
+/** How often a session another program has open is tried again while its messages wait. */
+const BUSY_RETRY_MS = 10_000;
 const IDLE_SWEEP_MS = 60_000;
 /** After a browser closed, its profile folder is checked once more this much later (see forgetBrowser). */
 const BROWSER_RECHECK_MS = 2_000;
@@ -268,6 +271,9 @@ export class Core {
   private sweepTimer: NodeJS.Timeout | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private readonly idleSessionMs: number;
+  private readonly busyRetryMs: number;
+  /** "agent:room" -> the next background try of a session another program has open (scheduleBusyRetry). */
+  private readonly busyRetries = new Map<string, NodeJS.Timeout>();
   /** "agent:room" -> when its live session last started or ended a turn (closeIdleSessions). */
   private readonly sessionUsed = new Map<string, { at: number; agentId: string; roomId: string }>();
   /** "agent:room" -> an idle session still closing; its next open waits for it. */
@@ -298,8 +304,10 @@ export class Core {
       chatModels?: ChatModelResolver;
       planUsage?: (kind: PlanUsage['runtime']) => PlanUsage | null;
       idleSessionMs?: number;
+      busyRetryMs?: number;
     } = {},
   ) {
+    this.busyRetryMs = opts.busyRetryMs ?? BUSY_RETRY_MS;
     this.browserDir = opts.browserDir ?? null;
     this.chatModels = opts.chatModels ?? null;
     this.planUsage = opts.planUsage ?? (() => null);
@@ -438,7 +446,7 @@ export class Core {
         senderKind: 'system',
         senderId: 'system',
         body: zhText(unknown),
-        meta: { type: 'notice', notice: unknown },
+        meta: { type: 'notice', notice: unknown, resume: { agentIds: [...new Set(list.map((d) => d.agentId))], state: 'pending' } },
         status: 'complete',
         replyTo: messageId,
       });
@@ -458,7 +466,11 @@ export class Core {
         senderKind: 'system',
         senderId: 'system',
         body: zhText(CUT_OFF_NOTICE),
-        meta: { type: 'notice', notice: CUT_OFF_NOTICE },
+        meta: {
+          type: 'notice',
+          notice: CUT_OFF_NOTICE,
+          ...(m.senderKind === 'agent' && this.store.getAgent(m.senderId) ? { resume: { agentIds: [m.senderId], state: 'pending' as const } } : {}),
+        },
         status: 'complete',
         replyTo: m.id,
       });
@@ -493,6 +505,15 @@ export class Core {
     }
     for (const ln of this.lanes.values()) if (ln.queue.length) this.kick(ln);
     this.runDueSchedules();
+    // Turns the user chose to continue when quitting.
+    for (const m of this.store.autoResumeNotices()) {
+      try {
+        this.resumeTurn(m.id);
+      } catch (err) {
+        console.warn(`could not continue an interrupted turn: ${errorText(err)}`);
+        this.settleResume(m, { state: 'pending' });
+      }
+    }
   }
 
   // ---- queries ----
@@ -1913,7 +1934,8 @@ export class Core {
     const options: SessionChoiceOption[] = restorable ? ['restore', 'new'] : reason === 'missing' ? ['new'] : ['retry', 'new'];
     const runtime = this.registry.get(agent.runtimeKind)?.describe().label ?? agent.runtimeKind;
     // The runtime's error text (and an id it returned) are shown and stored: redacted like every other copy.
-    const notice = N(restorable ? 'session.choiceArchived' : reason === 'missing' ? 'session.choiceMissing' : 'session.choiceOther', {
+    const key = restorable ? 'session.choiceArchived' : reason === 'missing' ? 'session.choiceMissing' : reason === 'busy' ? 'session.choiceBusy' : 'session.choiceOther';
+    const notice = N(key, {
       handle: agent.handle,
       runtime,
       id: nativeSessionId,
@@ -1931,6 +1953,45 @@ export class Core {
     });
     this.bus.publish({ type: 'message.created', message: m });
     this.sessionChoices.set(`${agent.id}:${roomId}`, m.id);
+    if (reason === 'busy') this.scheduleBusyRetry(`${agent.id}:${roomId}`);
+  }
+
+  /** The card still waiting for the user's choice about this native session, if any. */
+  private pendingChoice(key: string, nativeSessionId: string): Message | null {
+    const id = this.sessionChoices.get(key);
+    const m = id ? this.store.getMessage(id) : null;
+    const sc = m?.meta?.type === 'notice' ? m.meta.sessionChoice : undefined;
+    return m && sc && sc.state === 'pending' && sc.nativeSessionId === nativeSessionId ? m : null;
+  }
+
+  /**
+   * Another program has the session open (`busy`): while the card waits, the waiting messages are tried again every
+   * busyRetryMs (only the runtime's resume, no model call); they go out once that program lets go of it.
+   */
+  private scheduleBusyRetry(key: string) {
+    if (this.busyRetries.has(key)) return;
+    const timer = setTimeout(() => {
+      this.busyRetries.delete(key);
+      this.retryBusySession(key);
+    }, this.busyRetryMs);
+    timer.unref?.();
+    this.busyRetries.set(key, timer);
+  }
+
+  private retryBusySession(key: string) {
+    const id = this.sessionChoices.get(key);
+    const m = id ? this.store.getMessage(id) : null;
+    const sc = m?.meta?.type === 'notice' ? m.meta.sessionChoice : undefined;
+    if (!m || !sc || sc.state !== 'pending' || sc.reason !== 'busy') return;
+    const agent = this.store.getAgent(sc.agentId);
+    const binding = agent && !agent.deletedAt ? this.store.getBinding(agent.id, m.roomId) : null;
+    if (!agent || binding?.status !== 'lost' || binding.nativeSessionId !== sc.nativeSessionId) return;
+    const waiting = (this.parked.get(key) ?? []).map((d) => this.store.getDelivery(d.id)).filter((d): d is DeliveryInfo => d?.state === 'queued');
+    // Nothing to send: the card waits for the user.
+    if (!waiting.length) return;
+    this.store.setBindingStatus(agent.id, m.roomId, 'active');
+    this.parked.delete(key);
+    for (const d of waiting) this.enqueue(d);
   }
 
   /**
@@ -1956,6 +2017,9 @@ export class Core {
         this.bus.publish({ type: 'message.updated', message: updated });
       }
       this.sessionChoices.delete(key);
+      const retry = this.busyRetries.get(key);
+      if (retry) clearTimeout(retry);
+      this.busyRetries.delete(key);
     };
     if (!agent || agent.deletedAt || !binding || binding.status !== 'lost' || binding.nativeSessionId !== sc.nativeSessionId) {
       settle('new');
@@ -2070,6 +2134,57 @@ export class Core {
     if (open.length) parts.push(`${t('quota.handoffOpen')}\n${open.map((l) => `- ${quiet(l.trim())}`).join('\n')}`);
     this.sendUserMessage(msg.roomId, parts.join('\n\n'), randomUUID());
     return this.settleQuota(msg, { state: 'handedOff', toAgentId: to.id });
+  }
+
+  /**
+   * "Continue" on a turn cut off when the app quit or stopped: a message from the user asking the members to check
+   * the working folder and go on. Their sessions are resumed, so they still have the work they were doing.
+   */
+  resumeTurn(messageId: string): Message {
+    const msg = this.store.getMessage(messageId);
+    const resume = msg?.meta?.type === 'notice' ? msg.meta.resume : undefined;
+    if (!msg || !resume) throw new CoreError(404, N('err.resumeNotFound'));
+    if (resume.state === 'sent') throw new CoreError(409, N('err.sessionChoiceDone'));
+    const agents = resume.agentIds
+      .map((id) => this.store.getAgent(id))
+      .filter((a): a is Agent => !!a && !a.deletedAt && this.store.isMember(msg.roomId, a.id));
+    if (!agents.length) throw new CoreError(409, N('err.resumeMembersGone'));
+    const prompt = renderNotice(N('resume.prompt'), this.languageOf(agents[0]!.id, msg.roomId));
+    this.sendUserMessage(msg.roomId, `${agents.map((a) => `@${a.handle}`).join(' ')} ${prompt}`, `resume:${msg.id}`);
+    return this.settleResume(msg, { state: 'sent' });
+  }
+
+  private settleResume(msg: Message, patch: Partial<ResumeChoice>): Message {
+    if (msg.meta?.type !== 'notice' || !msg.meta.resume) return msg;
+    const updated = this.store.updateMessage(msg.id, { meta: { ...msg.meta, resume: { ...msg.meta.resume, ...patch } } });
+    this.bus.publish({ type: 'message.updated', message: updated });
+    return updated;
+  }
+
+  /**
+   * A turn that was running when the app quit: once it has stopped, the chat says so with "continue" (`auto`: the user
+   * chose to continue when quitting, sent at the next start). What is still open of a turn that did not stop in time
+   * is closed here, so the next start does not report it again as "outcome unknown".
+   */
+  private quitNotice(cut: { agentId: string; roomId: string; replyTo: string | null }, auto: boolean): void {
+    const agent = this.store.getAgent(cut.agentId);
+    if (!agent || agent.deletedAt || !this.store.getRoom(cut.roomId)) return;
+    const notice = N('resume.quit', { handle: `@${agent.handle}` });
+    const open = this.store.openTurn(agent.id, cut.roomId);
+    for (const d of open.deliveries) this.store.updateDelivery(d.id, { state: 'interrupted', error: notice, stamp: 'finished' });
+    for (const m of open.messages) {
+      this.store.updateMessage(m.id, m.meta?.type === 'approval' && m.meta.state === 'pending' ? { status: 'complete', meta: { ...m.meta, state: 'cancelled' } } : { status: 'interrupted' });
+    }
+    this.store.insertMessage({
+      roomId: cut.roomId,
+      kind: 'system',
+      senderKind: 'system',
+      senderId: 'system',
+      body: zhText(notice),
+      meta: { type: 'notice', notice, resume: { agentIds: [agent.id], state: auto ? 'auto' : 'pending' } },
+      status: 'complete',
+      replyTo: cut.replyTo,
+    });
   }
 
   // ---- scheduled tasks ----
@@ -2517,7 +2632,8 @@ export class Core {
     return new Promise((resolve) => this.idleWaiters.add(resolve));
   }
 
-  async shutdown(): Promise<void> {
+  /** `resume`: the user chose to continue the running turns at the next start (see `quitNotice`). */
+  async shutdown(opts: { resume?: boolean } = {}): Promise<void> {
     this.started = false;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
@@ -2525,6 +2641,9 @@ export class Core {
     this.idleTimer = null;
     if (this.scheduleTimer) clearTimeout(this.scheduleTimer);
     this.scheduleTimer = null;
+    for (const t of this.busyRetries.values()) clearTimeout(t);
+    this.busyRetries.clear();
+    const cut = [...this.lanes.values()].filter((st) => st.current).map((st) => ({ agentId: st.agentId, roomId: st.roomId, replyTo: st.turnMessages[0] ?? null }));
     for (const st of this.lanes.values()) {
       if (st.kick) clearImmediate(st.kick);
       st.kick = null;
@@ -2537,6 +2656,9 @@ export class Core {
     await Promise.all([...this.sessions.values()].map((s) => s.close().catch(() => {})));
     this.sessions.clear();
     await Promise.all(this.sessionClosing.values());
+    // A turn that had not stopped ends with its closed session.
+    if (cut.length) await Promise.race([this.whenRunningDone(), new Promise((r) => setTimeout(r, 1000))]);
+    for (const c of cut) this.quitNotice(c, opts.resume === true);
     this.pendingUserInputs.clear();
     this.teamTokens.clear();
     this.teamTokenByKey.clear();
@@ -2571,8 +2693,9 @@ export class Core {
 
   /**
    * Where a user message without an @mention goes: the room's default responders, else the members whose messages it
-   * quotes, else the members the user's previous message went to (even when their turn ended without a word), else the
-   * member that last posted a chat message, else nobody.
+   * quotes, else the member that last posted a chat message after the user's previous message (a member it was handed
+   * on to), else the members that previous message went to (even when their turn ended without a word), else the member
+   * that last posted a chat message, else nobody.
    */
   private implicitTargets(roomId: string, quotedFrom: string[] = []): Agent[] {
     const members = this.store.listMembers(roomId);
@@ -2580,6 +2703,8 @@ export class Core {
     if (defaults.size) return members.filter((a) => defaults.has(a.id));
     const quoted = new Set(quotedFrom);
     if (members.some((a) => quoted.has(a.id))) return members.filter((a) => quoted.has(a.id));
+    const since = this.store.lastReplier(roomId, this.store.lastDeliveredUserSeq(roomId));
+    if (since) return members.filter((a) => a.id === since);
     const previous = new Set(this.store.lastUserRecipients(roomId));
     if (previous.size) return members.filter((a) => previous.has(a.id));
     const last = this.store.lastReplier(roomId);
@@ -3490,8 +3615,22 @@ export class Core {
           onContext,
           ...(this.quietReopen.get(key)?.id === binding.nativeSessionId ? { reopened: true } : {}),
         });
+        // Resumed in the background once the program that had it open let go: the card says so.
+        const waited = this.pendingChoice(key, binding.nativeSessionId);
+        if (waited?.meta?.type === 'notice' && waited.meta.sessionChoice) {
+          const updated = this.store.updateMessage(waited.id, { meta: { ...waited.meta, sessionChoice: { ...waited.meta.sessionChoice, state: 'resumed' } } });
+          this.bus.publish({ type: 'message.updated', message: updated });
+          this.sessionChoices.delete(key);
+        }
       } catch (err) {
         if (!(err instanceof ResumeFailedError)) throw err;
+        // Tried again in the background while the card for it still waits: no second card.
+        const waiting = this.pendingChoice(key, binding.nativeSessionId)?.meta;
+        if (err.reason === 'busy' && waiting?.type === 'notice' && waiting.sessionChoice?.reason === 'busy') {
+          this.store.setBindingStatus(agent.id, roomId, 'lost');
+          this.scheduleBusyRetry(key);
+          throw new SessionChoicePending();
+        }
         // Never fall back to another session on our own: record the loss and let the user decide (restore the archived
         // session, retry, or start a new one). Messages to this member wait until then.
         this.store.setBindingStatus(agent.id, roomId, 'lost');

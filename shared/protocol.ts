@@ -678,9 +678,10 @@ export type SessionChoiceOption = 'restore' | 'retry' | 'new';
 export interface SessionChoice {
   agentId: string;
   nativeSessionId: string;
-  reason: 'archived' | 'missing' | 'other';
+  reason: 'archived' | 'missing' | 'busy' | 'other';
   options: SessionChoiceOption[];
-  state: 'pending' | SessionChoiceOption;
+  /** `resumed` = resumed by Harness Team itself once the program that had it open let go (reason `busy`). */
+  state: 'pending' | SessionChoiceOption | 'resumed';
 }
 
 /**
@@ -695,6 +696,15 @@ export interface QuotaChoice {
   state: 'pending' | 'scheduled' | 'handedOff';
   scheduleId?: string;
   toAgentId?: string;
+}
+
+/**
+ * Members whose turn stopped because Harness Team quit or stopped: "continue" sends them a message to go on in their
+ * resumed session. `auto`: the user chose to continue when quitting; it is sent at the next start.
+ */
+export interface ResumeChoice {
+  agentIds: string[];
+  state: 'pending' | 'auto' | 'sent';
 }
 
 /** Where native items/requests came from. `nativeItemId`/`nativeRequestId` are the runtime's own ids. */
@@ -718,6 +728,8 @@ export type MessageMeta =
       sessionChoice?: SessionChoice;
       /** A member's plan limit was reached: send again after the reset, or hand off (see `Core.quotaResend`). */
       quota?: QuotaChoice;
+      /** Turns cut off when the app quit or stopped: continue them (see `Core.resumeTurn`). */
+      resume?: ResumeChoice;
       /** A member's reply that ended as a notice (failed, no text): how the member was billed then. */
       billing?: RuntimeBilling | null;
     }
