@@ -14,8 +14,8 @@
  *                                                              for open.bigmodel.cn, which bills in CNY at its own rates;
  *                                                              cache storage is free for now and left out)
  * Antigravity also offers Claude models (priced at Anthropic's list price) and GPT-OSS 120B, which has no first-party
- * price and stays unpriced. Usage is summed per turn, not per request, so long-context surcharges cannot be applied: the
- * estimate is a lower bound for very long prompts.
+ * price and stays unpriced. Runtimes report usage summed per turn, not per request, so long-context surcharges apply only
+ * where one request's usage is priced (chat members); elsewhere the estimate is a lower bound for very long prompts.
  */
 
 export interface TokenRate {
@@ -34,13 +34,19 @@ export interface PricedTokens {
 
 /**
  * `until` is the first local date (YYYY-MM-DD) the rate no longer applies; the last period has none. `offPeak` is the
- * rate outside the vendor's peak hours (DeepSeek); `rate` is then the peak rate.
+ * rate outside the vendor's peak hours (DeepSeek); `rate` is then the peak rate. `long`: a request whose input (cached
+ * or not) is over `above` tokens has its input and cache rates multiplied by `input` and its output rate by `output`.
  */
-type Period = { until?: string; rate: TokenRate; offPeak?: TokenRate };
+type Period = { until?: string; rate: TokenRate; offPeak?: TokenRate; long?: { above: number; input: number; output: number } };
 
 const r = (input: number, output: number, cacheRead: number, cacheWrite = input): TokenRate => ({ input, output, cacheRead, cacheWrite });
 
+/** GPT-6.2 over 272K input tokens in a request: the whole request at 2x input and cache, 1.5x output. */
+const GPT_62_LONG = { above: 272_000, input: 2, output: 1.5 };
+
 const OPENAI: Record<string, Period[]> = {
+  'gpt-6.2-sol': [{ rate: r(2, 10, 0.1, 2.5), long: GPT_62_LONG }],
+  'gpt-6.2-astra': [{ rate: r(8, 40, 0.4, 10), long: GPT_62_LONG }],
   'gpt-6-astra': [{ rate: r(10, 50, 1, 12.5) }],
   'gpt-6.1-sol': [{ rate: r(2, 10, 0.1, 2.5) }],
   'gpt-6.1-terra': [{ rate: r(1, 5, 0.05, 1.25) }],
@@ -128,8 +134,8 @@ const TABLES: Record<string, Record<string, Period[]>[]> = {
 };
 
 /**
- * Price multiplier of a faster tier, by vendor (checked 2026-11-13): OpenAI fast (formerly priority) 2x and ultrafast
- * 6x of every token rate; Anthropic fast mode 2x (Opus 5.5 $8/$40, Fable 5.2 $16/$80); Gemini API priority 1.8x
+ * Price multiplier of a faster tier, by vendor: OpenAI fast (formerly priority) 2x and ultrafast normally 6x of
+ * every token rate; Anthropic fast mode 2x (Opus 5.5 $8/$40, Fable 5.2 $16/$80); Gemini API priority 1.8x
  * (every listed model: e.g. Gemini 4 Argon $3.60/$18.00 against $2/$10, 4 Hydrogen $2.70/$13.50 against $1.50/$7.50). Tiers not listed here have no known price.
  */
 const SPEED_FACTOR = new Map<Record<string, Period[]>, Record<string, number>>([
@@ -138,6 +144,9 @@ const SPEED_FACTOR = new Map<Record<string, Period[]>, Record<string, number>>([
   [GEMINI, { priority: 1.8 }],
 ]);
 
+// OpenAI's 3x Ultrafast launch price for GPT-6.2 ends at midnight Pacific on March 1, 2027.
+const GPT_62_ULTRAFAST_PROMO_END = Date.parse('2027-03-01T00:00:00-08:00');
+
 /** Tier names the APIs answer with for the standard speed (OpenAI "default", Anthropic and Gemini "standard"). */
 export const STANDARD_TIERS: ReadonlySet<string> = new Set(['default', 'standard', 'auto']);
 
@@ -145,11 +154,13 @@ export const STANDARD_TIERS: ReadonlySet<string> = new Set(['default', 'standard
  * What a tier multiplies a model's standard rate by: 1 for the standard speed (null tier included), null when the tier
  * of this model has no known price (a provider the tables do not have, or a tier they do not list).
  */
-export function speedFactor(runtimeKind: string, model: string, tier: string | null): number | null {
+export function speedFactor(runtimeKind: string, model: string, tier: string | null, at = new Date()): number | null {
   if (!tier || STANDARD_TIERS.has(tier)) return 1;
   const key = priceModelKey(runtimeKind, model);
   for (const table of TABLES[runtimeKind] ?? []) {
-    if (table[key]) return SPEED_FACTOR.get(table)?.[tier] ?? null;
+    if (!table[key]) continue;
+    if (table === OPENAI && tier === 'ultrafast' && (key === 'gpt-6.2-sol' || key === 'gpt-6.2-astra') && at.getTime() < GPT_62_ULTRAFAST_PROMO_END) return 3;
+    return SPEED_FACTOR.get(table)?.[tier] ?? null;
   }
   return null;
 }
@@ -169,13 +180,17 @@ export function priceModelKey(runtimeKind: string, model: string): string {
  * `at`, an off-peak rate applies outside peak hours; without it the peak rate does.
  */
 export function listRate(runtimeKind: string, model: string | null, date: string, at?: Date): TokenRate | null {
+  const p = period(runtimeKind, model, date);
+  if (!p) return null;
+  return p.offPeak && at && !deepSeekPeak(at) ? p.offPeak : p.rate;
+}
+
+function period(runtimeKind: string, model: string | null, date: string): Period | null {
   if (!model) return null;
   const key = priceModelKey(runtimeKind, model);
   for (const table of TABLES[runtimeKind] ?? []) {
     const periods = table[key];
-    if (!periods) continue;
-    const p = periods.find((x) => !x.until || date < x.until) ?? periods[periods.length - 1]!;
-    return p.offPeak && at && !deepSeekPeak(at) ? p.offPeak : p.rate;
+    if (periods) return periods.find((x) => !x.until || date < x.until) ?? periods[periods.length - 1]!;
   }
   return null;
 }
@@ -186,9 +201,16 @@ export function localDate(d = new Date()): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-/** USD at list price for tokens used on `date` (at the moment `at`, when known); null when the model has no price here. */
-export function estimateCostUsd(runtimeKind: string, model: string | null, date: string, t: PricedTokens, at?: Date): number | null {
+/**
+ * USD at list price for tokens used on `date` (at the moment `at`, when known); null when the model has no price here.
+ * `oneRequest`: the tokens are one request's, so a long-input rate applies when the request is over its threshold.
+ */
+export function estimateCostUsd(runtimeKind: string, model: string | null, date: string, t: PricedTokens, at?: Date, oneRequest = false): number | null {
   const rate = listRate(runtimeKind, model, date, at);
   if (!rate) return null;
-  return (t.input * rate.input + t.cacheRead * rate.cacheRead + t.cacheWrite * rate.cacheWrite + t.output * rate.output) / 1_000_000;
+  const long = oneRequest ? period(runtimeKind, model, date)?.long : undefined;
+  const over = !!long && t.input + t.cacheRead + t.cacheWrite > long.above;
+  const fin = over ? long.input : 1;
+  const fout = over ? long.output : 1;
+  return (fin * (t.input * rate.input + t.cacheRead * rate.cacheRead + t.cacheWrite * rate.cacheWrite) + fout * t.output * rate.output) / 1_000_000;
 }

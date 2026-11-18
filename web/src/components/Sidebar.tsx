@@ -5,6 +5,7 @@ import { usePrefs, useT, type TFunc } from '../i18n.tsx';
 import { ContextMenu, type MenuItem } from './ContextMenu.tsx';
 import { Dialog, errorText } from './Dialog.tsx';
 import { Icon } from './Icon.tsx';
+import { remoteHost } from '../remote-host.ts';
 import { WorkspacePicker } from './WorkspacePicker.tsx';
 
 export function Sidebar(props: {
@@ -15,6 +16,9 @@ export function Sidebar(props: {
   pendingByRoom: Record<string, number>;
   onOpenSettings: () => void;
   onOpenUsage: () => void;
+  onOpenRemote: () => void;
+  /** Paired devices connected now. */
+  remoteOnline: number;
   onSelect: (id: string) => void;
   /** Rejects with the server's reason. */
   onCreate: (name: string, projectDir: string | null, agentLanguage: AgentLanguage, parallelInFolder: boolean) => Promise<void>;
@@ -49,7 +53,7 @@ export function Sidebar(props: {
   const current = props.rooms.find((r) => r.id === props.currentRoomId) ?? null;
   const groups = useMemo(() => groupRooms(props.rooms, t), [props.rooms, t]);
   const archived = props.rooms.filter((r) => r.archived);
-  // A folded group (or the archived section) still shows the open room.
+  // A folded project group still shows the open room.
   const visible = (rooms: Room[], open: boolean) => (open ? rooms : rooms.filter((r) => r.id === current?.id));
 
   function toggleGroup(key: string) {
@@ -207,11 +211,23 @@ export function Sidebar(props: {
                 <span className="group-count">{archived.length}</span>
               </button>
             </div>
-            {visible(archived, archivedOpen).map(roomRow)}
+            {archivedOpen && archived.map(roomRow)}
           </section>
         )}
       </nav>
       <div className="sidebar-foot">
+        {remoteHost() ? (
+          <button type="button" className="sidebar-settings" onClick={() => remoteHost()?.leave()}>
+            <Icon name={remoteHost()?.ownWindow ? 'x' : 'chevronLeft'} />
+            {remoteHost()?.ownWindow ? t('common.close') : t('sidebar.computers')}
+          </button>
+        ) : (
+          <button type="button" className="sidebar-settings" onClick={props.onOpenRemote}>
+            <Icon name="phone" />
+            {t('sidebar.remote')}
+            {props.remoteOnline > 0 && <span className="remote-online-count">{props.remoteOnline}</span>}
+          </button>
+        )}
         <button type="button" className="sidebar-settings" onClick={props.onOpenUsage}>
           <Icon name="chart" />
           {t('sidebar.usage')}

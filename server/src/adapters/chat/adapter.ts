@@ -649,6 +649,7 @@ class Turn {
       const round = call++;
       const view = new RoundView(sink, round, this.s.language());
       let answer: AssistantAnswer;
+      const sentAt = Date.now();
       try {
         answer = await callModel(format, spec, view.hooks, {
           signal,
@@ -698,6 +699,7 @@ class Turn {
         reasoning: answer.reasoning,
         toolCalls: answer.toolCalls,
         raw: { format: provider.format, providerId: provider.id, model: model.id, data: answer.raw, binding: spec.binding },
+        ...(answer.usage ? { usage: { ...answer.usage, at: sentAt, ms: Date.now() - sentAt } } : {}),
       });
       if (answer.usage) {
         const u = answer.usage;
@@ -707,11 +709,12 @@ class Turn {
 
       if (answer.stop === 'pause') continue;
       if (answer.stop === 'tool_calls' && answer.toolCalls.length) {
-        const results = await this.runTools(answer.toolCalls, toolRounds + 1 > settings.maxToolRounds);
+        const over = settings.maxToolRounds > 0 && toolRounds + 1 > settings.maxToolRounds;
+        const results = await this.runTools(answer.toolCalls, over);
         this.s.store.append(this.s.id, { role: 'tool', results });
         if (signal.aborted) return this.result('interrupted');
         toolRounds++;
-        if (toolRounds > settings.maxToolRounds) {
+        if (over) {
           this.notice(L('工具调用已达每回合 {n} 轮的上限，回合结束', 'Tool calls reached the limit of {n} rounds per turn; the turn ended', { n: settings.maxToolRounds }));
           return this.result('completed');
         }
@@ -1215,7 +1218,7 @@ function costOf(model: ChatModel, u: Usage, tier: string | null): number | null 
   const p = model.price;
   if (p) return (factor * (u.input * p.input + u.cacheRead * p.cacheRead + u.cacheWrite * p.cacheWrite + u.output * p.output)) / 1_000_000;
   const now = new Date();
-  const cost = estimateCostUsd('chat', model.id, localDate(now), u, now);
+  const cost = estimateCostUsd('chat', model.id, localDate(now), u, now, true);
   return cost === null ? null : cost * factor;
 }
 

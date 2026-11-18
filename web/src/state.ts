@@ -5,6 +5,7 @@ import type {
   Message,
   ContextUsage,
   PlanUsage,
+  RemoteState,
   Room,
   RoomSnapshot,
   RuntimeDescriptor,
@@ -34,6 +35,8 @@ export interface State {
   planUsage: Partial<Record<PlanUsage['runtime'], PlanUsage>>;
   /** How full each member's context window is, per loaded room and agent id. */
   context: Record<string, Record<string, ContextUsage>>;
+  /** Remote access: paired devices and pairing (null until loaded). */
+  remote: RemoteState | null;
 }
 
 export const initialState: State = {
@@ -49,6 +52,7 @@ export const initialState: State = {
   avatarDefaults: {},
   planUsage: {},
   context: {},
+  remote: null,
 };
 
 export type Action =
@@ -59,6 +63,7 @@ export type Action =
   | { type: 'connection'; state: ConnectionState }
   | { type: 'avatarDefaults'; defaults: AvatarDefaults }
   | { type: 'planUsage'; usage: PlanUsage[] }
+  | { type: 'remote'; remote: RemoteState }
   | { type: 'event'; event: ServerEvent };
 
 function upsertById<T extends { id: string | number }>(list: T[], item: T): T[] {
@@ -134,6 +139,8 @@ export function reducer(state: State, action: Action): State {
       return { ...state, avatarDefaults: action.defaults };
     case 'planUsage':
       return { ...state, planUsage: Object.fromEntries(action.usage.map((u) => [u.runtime, u])) };
+    case 'remote':
+      return { ...state, remote: action.remote };
     case 'event':
       return applyEvent(state, action.event);
   }
@@ -145,6 +152,10 @@ function applyEvent(state: State, e: ServerEvent): State {
       return state;
     case 'runtimes.updated':
       return { ...state, runtimes: e.runtimes };
+    case 'remote.updated':
+      return { ...state, remote: e.remote };
+    case 'ui-prefs.updated':
+      return state; // applied by PrefsProvider
     case 'avatar-defaults.updated':
       return { ...state, avatarDefaults: e.defaults };
     case 'plan-usage.updated':

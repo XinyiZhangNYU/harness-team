@@ -41,9 +41,17 @@ export interface RawReplay {
   binding?: string;
 }
 
+/** One request's own usage, kept on its answer for diagnosis (cache hits per request); never sent to the model. */
+export interface RequestUsage extends Usage {
+  /** When the request was sent (ms since epoch). */
+  at: number;
+  /** Until the answer was complete. */
+  ms: number;
+}
+
 export type ChatItem =
   | { role: 'user'; parts: UserPart[] }
-  | { role: 'assistant'; text: string; reasoning: string; toolCalls: ToolCall[]; raw: RawReplay | null }
+  | { role: 'assistant'; text: string; reasoning: string; toolCalls: ToolCall[]; raw: RawReplay | null; usage?: RequestUsage }
   | { role: 'tool'; results: ToolResult[] }
   /** Replaces everything before it after a compaction. */
   | { role: 'summary'; text: string };

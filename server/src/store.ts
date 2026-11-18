@@ -182,7 +182,7 @@ function chatSettings(v: unknown): ChatMemberSettings {
     webFetch: typeof o.webFetch === 'boolean' ? o.webFetch : DEFAULT_CHAT_MEMBER.webFetch,
     browser: typeof o.browser === 'boolean' ? o.browser : DEFAULT_CHAT_MEMBER.browser,
     dailyTokenLimit: int(o.dailyTokenLimit, 0, 1e12, DEFAULT_CHAT_MEMBER.dailyTokenLimit),
-    maxToolRounds: int(o.maxToolRounds, 1, 200, DEFAULT_CHAT_MEMBER.maxToolRounds),
+    maxToolRounds: int(o.maxToolRounds, 0, 200, DEFAULT_CHAT_MEMBER.maxToolRounds),
   };
 }
 
@@ -310,6 +310,9 @@ export interface SessionBinding {
   /** Adapter-private state for this native session (AgentSession.adapterState), opaque to the Core. */
   adapterState: string | null;
 }
+
+/** The characters JS `trim()` takes for white space, for SQLite `trim(x, …)`: a reply of only these is blank. */
+const BLANK = `char(${[9, 10, 11, 12, 13, 32, 0xa0, 0x1680, ...Array.from({ length: 11 }, (_, i) => 0x2000 + i), 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff].join(', ')})`;
 
 /** SQL condition leaving out slash-command messages (meta type 'command'). */
 const NO_COMMANDS = " AND COALESCE(json_extract(meta_json, '$.type'), '') <> 'command'";
@@ -625,12 +628,17 @@ export class Store {
     ).map((r) => String(r.agent_id));
   }
 
-  /** The agent member that last posted a chat message in the room (system notices and commands aside), after `afterSeq`. */
+  /**
+   * The agent member that last posted a chat message in the room (system notices and commands aside), after `afterSeq`.
+   * A reply with nothing in it yet (the placeholder of a turn just started), that ended blank, or that is a notice put in
+   * its place (no reply, failed to start) does not count.
+   */
   lastReplier(roomId: string, afterSeq = 0): string | null {
     const r = this.db
       .prepare(
         `SELECT m.sender_id FROM messages m JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = m.sender_id
-         WHERE m.room_id = ? AND m.sender_kind = 'agent' AND m.kind = 'chat' AND m.seq > ? ORDER BY m.seq DESC LIMIT 1`,
+         WHERE m.room_id = ? AND m.sender_kind = 'agent' AND m.kind = 'chat' AND trim(m.body, ${BLANK}) <> ''
+           AND COALESCE(json_extract(m.meta_json, '$.type'), '') NOT IN ('notice', 'command') AND m.seq > ? ORDER BY m.seq DESC LIMIT 1`,
       )
       .get(roomId, afterSeq) as Row | undefined;
     return r ? String(r.sender_id) : null;

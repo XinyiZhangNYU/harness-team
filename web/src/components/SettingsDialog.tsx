@@ -150,6 +150,7 @@ export function SettingsDialog(props: {
         </div>
       </section>
       <DesktopCheck label={t('settings.power')} text={t('settings.keepAwake')} get={(d) => d.getKeepAwake} set={(d) => d.setKeepAwake} />
+      <DesktopCheck label={t('settings.remote')} text={t('settings.remoteKeepAwake')} get={(d) => d.getRemoteKeepAwake} set={(d) => d.setRemoteKeepAwake} />
       <DesktopCheck label={t('settings.updates')} text={t('settings.autoUpdate')} get={(d) => d.getAutoUpdate} set={(d) => d.setAutoUpdate} />
       <DesktopCheck label={t('settings.startup')} text={t('settings.openAtLogin')} get={(d) => d.getOpenAtLogin} set={(d) => d.setOpenAtLogin} />
       <DesktopCheck label={t('settings.window')} text={t('settings.closeToTray')} get={(d) => d.getCloseToTray} set={(d) => d.setCloseToTray} />

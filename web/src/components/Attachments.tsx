@@ -3,7 +3,8 @@ import type { AttachmentInfo } from '../../../shared/protocol.ts';
 import { ATTACH_FILES_EVENT, attachmentUrl, formatBytes, localFile, type DraftAttachment } from '../attachments.ts';
 import { citationLabel, citationPath, type FileCitation, looksLikeFolder } from '../file-citations.ts';
 import { useT } from '../i18n.tsx';
-import { Dialog } from './Dialog.tsx';
+import { ApiError, api } from '../api.ts';
+import { Dialog, errorText } from './Dialog.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
 
@@ -120,6 +121,7 @@ export function FileCitationChip({
   const target = citationPath(citation.path, workspace);
   const open = window.harnessDesktop?.localFile;
   const title = note ? `${note}: ${citation.path}` : citation.path;
+  if (!open && target && icon === 'file') return <FetchedFileChip path={target} title={citation.path} icon={icon} label={label} />;
   if (!open || !target) {
     return (
       <span className="file-cite" title={title}>
@@ -166,6 +168,67 @@ export function FileCitationChip({
       <Icon name={icon} size={13} />
       {label}
     </button>
+  );
+}
+
+/** Text shown in the preview at most; the rest of a longer file is left out. */
+const PREVIEW_TEXT_MAX = 400_000;
+
+/**
+ * A cited file where this UI cannot open it on the computer itself (a phone, another computer, a browser): a click reads it
+ * from the computer and shows it here: an image or text in a dialog, anything else to download.
+ */
+function FetchedFileChip({ path, title, icon, label }: { path: string; title: string; icon: 'file'; label: ReactNode }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [shown, setShown] = useState<{ name: string; url: string; kind: 'image' | 'text' | 'other'; text?: string; truncated?: boolean } | null>(null);
+  const name = path.split(/[\\/]/).pop() || path;
+  const act = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const blob = await api.workspaceFile(path);
+      const url = URL.createObjectURL(blob);
+      if (blob.type.startsWith('image/')) setShown({ name, url, kind: 'image' });
+      else if (blob.type.startsWith('text/')) {
+        const text = await blob.text();
+        setShown({ name, url, kind: 'text', text: text.slice(0, PREVIEW_TEXT_MAX), truncated: text.length > PREVIEW_TEXT_MAX });
+      } else setShown({ name, url, kind: 'other' });
+    } catch (e) {
+      setNote(e instanceof ApiError && e.status === 404 ? t('attach.missing') : errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const close = () => {
+    if (shown) URL.revokeObjectURL(shown.url);
+    setShown(null);
+  };
+  return (
+    <>
+      <button type="button" className={`file-cite${note ? ' file-cite-error' : ''}`} title={note ? `${note}: ${title}` : title} disabled={busy} onClick={() => void act()}>
+        {busy ? <span className="spinner" /> : <Icon name={icon} size={13} />}
+        {label}
+        {note && <span className="file-cite-note">{note}</span>}
+      </button>
+      {shown && (
+        <Dialog title={shown.name} className={shown.kind === 'image' ? 'lightbox' : 'file-preview'} onClose={close}>
+          {shown.kind === 'image' ? (
+            <img src={shown.url} alt={shown.name} />
+          ) : shown.kind === 'text' ? (
+            <pre className="file-preview-text">
+              {shown.text}
+              {shown.truncated ? '\n…' : ''}
+            </pre>
+          ) : null}
+          <a className="file-preview-download" href={shown.url} download={shown.name}>
+            <Icon name="download" size={16} />
+            {t('attach.download')}
+          </a>
+        </Dialog>
+      )}
+    </>
   );
 }
 

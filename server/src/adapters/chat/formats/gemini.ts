@@ -86,11 +86,18 @@ async function contents(spec: CallSpec): Promise<Content[]> {
     if (prev?.role === role) prev.parts.push(...parts);
     else list.push({ role, parts });
   };
+  // A new message must not join the function responses of a turn that ended without an answer (a failed or stopped
+  // turn): Vertex then counts the request as ending with a model turn (HTTP 400). A placeholder answer closes it.
+  const pushMessage = (parts: Part[]) => {
+    if (!parts.length) return;
+    if (list[list.length - 1]?.parts.some((p) => 'functionResponse' in p)) push('model', [{ text: '…' }]);
+    push('user', parts);
+  };
   for (const it of spec.items) {
-    if (it.role === 'summary') push('user', [{ text: SUMMARY_PREFIX + it.text }]);
+    if (it.role === 'summary') pushMessage([{ text: SUMMARY_PREFIX + it.text }]);
     else if (it.role === 'user') {
       const parts = await loadParts(it.parts, spec.model);
-      push('user', parts.map(partOf));
+      pushMessage(parts.map(partOf));
     } else if (it.role === 'assistant') {
       if (rawFits(it.raw, spec) && Array.isArray(it.raw!.data)) {
         push('model', it.raw!.data as Part[]);

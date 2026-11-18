@@ -2,7 +2,10 @@
 // In-app updates for the Windows desktop app. The latest release of the public repository is read from the GitHub
 // API; its installer (Harness-Team-Setup-<version>.exe) is downloaded when the user asks or, with automatic updates on,
 // when a scheduled check finds it; it is checked against the SHA-256 digest GitHub lists for that file, and run
-// silently (it updates the existing installation and starts the app again) only when the user chooses to restart. Nothing is published, signed in to or sent anywhere.
+// silently (it updates the existing installation and starts the app again) only when the user chooses to restart.
+// Development builds (a version such as 0.16.7-dev.2) read the releases of the private development repository instead,
+// with the GitHub sign-in already on this computer (`token`: asked for at each check and download, never stored or
+// logged, and sent to api.github.com only). Nothing is published, signed in to or sent anywhere.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -11,7 +14,13 @@ const { spawn } = require('node:child_process');
 const REPO = 'XinyiZhangNYU/harness-team';
 const LATEST_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
 const DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
+const DEV_REPO = 'XinyiZhangNYU/harness-team-dev';
+const DEV_RELEASES_URL = `https://api.github.com/repos/${DEV_REPO}/releases?per_page=30`;
+/** A development installer is read through the API (the repository is private): its asset URL starts so. */
+const DEV_ASSET_PREFIX = `https://api.github.com/repos/${DEV_REPO}/releases/assets/`;
 const MAX_INSTALLER_BYTES = 600 * 1024 * 1024;
+const USER_AGENT = 'Harness-Team-Updater';
+const API_HEADERS = { Accept: 'application/vnd.github+json', 'User-Agent': USER_AGENT };
 
 /** "v1.2.3" / "1.2.3-beta.1" → comparable parts; null when it is not a version. */
 function parseVersion(v) {
@@ -28,28 +37,63 @@ function compareVersions(a, b) {
   if (x.pre === y.pre) return 0;
   if (!x.pre) return 1;
   if (!y.pre) return -1;
-  return x.pre < y.pre ? -1 : 1;
+  // Semantic versioning: the dot-separated identifiers in turn, numbers by value (dev.10 after dev.2) and before words.
+  const p = x.pre.split('.');
+  const q = y.pre.split('.');
+  for (let i = 0; i < Math.min(p.length, q.length); i++) {
+    if (p[i] === q[i]) continue;
+    const pn = /^\d+$/.test(p[i]);
+    const qn = /^\d+$/.test(q[i]);
+    if (pn && qn) return Number(p[i]) - Number(q[i]) || (p[i] < q[i] ? -1 : 1);
+    if (pn !== qn) return pn ? -1 : 1;
+    return p[i] < q[i] ? -1 : 1;
+  }
+  return p.length - q.length;
+}
+
+/** A development build: its version's prerelease part starts with "dev" (0.16.7-dev.2). */
+function isDevVersion(v) {
+  const x = parseVersion(v);
+  return !!(x && x.pre && /^dev(?:[.-]|$)/.test(x.pre));
 }
 
 /**
- * The update a "latest release" answer offers over `current`, or null when it offers none. The installer must be the
- * release's own Setup file for that version, downloaded from this repository's releases, with a SHA-256 digest.
- * @returns {{ version: string, url: string, size: number, sha256: string, page: string } | null}
+ * What one release offers over `current` from `repo`, or null. The installer must be the release's own Setup file for
+ * that version, with a SHA-256 digest, from that repository's releases: its public download URL or, `api` (a private
+ * repository), its API asset URL.
+ * @returns {{ version: string, url: string, size: number, sha256: string, page: string, api: boolean } | null}
  */
-function pickUpdate(release, current) {
-  if (!release || release.draft || release.prerelease) return null;
+function offerOf(release, current, repo, api) {
+  if (!release || release.draft) return null;
   const version = String(release.tag_name || '').replace(/^v/, '');
   const newer = compareVersions(version, current);
   if (newer === null || newer <= 0) return null;
   const name = `Harness-Team-Setup-${version}.exe`;
   const asset = (Array.isArray(release.assets) ? release.assets : []).find((a) => a && a.name === name);
   if (!asset) return null;
-  const url = String(asset.browser_download_url || '');
+  const url = String((api ? asset.url : asset.browser_download_url) || '');
   const digest = /^sha256:([0-9a-f]{64})$/i.exec(String(asset.digest || ''));
   const size = Number(asset.size);
-  if (!url.startsWith(DOWNLOAD_PREFIX) || !digest || !(size > 0 && size <= MAX_INSTALLER_BYTES)) return null;
+  const prefix = api ? `https://api.github.com/repos/${repo}/releases/assets/` : `https://github.com/${repo}/releases/download/`;
+  if (!url.startsWith(prefix) || !digest || !(size > 0 && size <= MAX_INSTALLER_BYTES)) return null;
   const page = String(release.html_url || '');
-  return { version, url, size, sha256: digest[1].toLowerCase(), page: page.startsWith(`https://github.com/${REPO}/`) ? page : `https://github.com/${REPO}/releases` };
+  return { version, url, size, sha256: digest[1].toLowerCase(), page: page.startsWith(`https://github.com/${repo}/`) ? page : `https://github.com/${repo}/releases`, api };
+}
+
+/** The update a "latest release" answer of the public repository offers over `current` (never a prerelease), or null. */
+function pickUpdate(release, current) {
+  if (!release || release.prerelease) return null;
+  return offerOf(release, current, REPO, false);
+}
+
+/** The newest update a release list of the development repository offers over `current` (prereleases too), or null. */
+function pickDevUpdate(releases, current) {
+  let best = null;
+  for (const r of Array.isArray(releases) ? releases : []) {
+    const o = offerOf(r, current, DEV_REPO, true);
+    if (o && (!best || compareVersions(o.version, best.version) > 0)) best = o;
+  }
+  return best;
 }
 
 function sha256File(file) {
@@ -64,9 +108,38 @@ function sha256File(file) {
 
 /**
  * The update state machine of the shell. `fetch` is the shell's (Electron's net.fetch: system proxy settings apply).
+ * A development build also needs `token` (the GitHub sign-in of this computer, or null) and `redirectOf` (the location
+ * a request answers with a redirect, not followed: the private installer is served from another host, which must not
+ * get the sign-in).
  * States: idle → checking → idle | available → downloading → ready, or error (with the step that failed).
  */
-function createUpdater({ currentVersion, dir, fetch, log, onState }) {
+function createUpdater({ currentVersion, dir, fetch, log, onState, token, redirectOf }) {
+  const dev = isDevVersion(currentVersion);
+  async function signIn() {
+    const t = token ? await token() : null;
+    if (!t) throw new Error('No GitHub sign-in on this computer');
+    return `Bearer ${t}`;
+  }
+  /** The newest release's offer; `none` when the public repository has no release yet. */
+  async function latest() {
+    if (!dev) {
+      const res = await fetch(LATEST_URL, { headers: API_HEADERS });
+      if (res.status === 404) return { none: true, found: null };
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { none: false, found: pickUpdate(await res.json(), currentVersion) };
+    }
+    const res = await fetch(DEV_RELEASES_URL, { headers: { ...API_HEADERS, Authorization: await signIn() } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return { none: false, found: pickDevUpdate(await res.json(), currentVersion) };
+  }
+  /** Where the installer is downloaded from: a private one's API URL answers with a short-lived link elsewhere. */
+  async function source(o) {
+    if (!o.api) return o.url;
+    if (!redirectOf) throw new Error('no download location');
+    const to = String((await redirectOf(o.url, { Accept: 'application/octet-stream', 'User-Agent': USER_AGENT, Authorization: await signIn() })) || '');
+    if (!to.startsWith('https://')) throw new Error('unexpected download location');
+    return to;
+  }
   /** @type {{ state: string, version?: string, percent?: number, error?: string, step?: string }} */
   let st = { state: 'idle' };
   /** @type {ReturnType<typeof pickUpdate>} */
@@ -92,15 +165,14 @@ function createUpdater({ currentVersion, dir, fetch, log, onState }) {
       const ready = before.state === 'ready';
       if (!ready) set({ state: 'checking' });
       try {
-        const res = await fetch(LATEST_URL, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Harness-Team-Updater' } });
+        const { none, found } = await latest();
         // No release published yet.
-        if (res.status === 404 && !ready) {
+        if (none && !ready) {
           offer = null;
           set({ state: 'idle' });
           return { update: null };
         }
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const found = pickUpdate(await res.json(), currentVersion);
+        if (none) throw new Error('HTTP 404');
         if (ready) {
           // The downloaded installer stays unless the release is newer than it.
           if (!found || !offer || !(compareVersions(found.version, offer.version) > 0)) return { update: offer };
@@ -132,7 +204,7 @@ function createUpdater({ currentVersion, dir, fetch, log, onState }) {
       try {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.mkdirSync(dir, { recursive: true });
-        const res = await fetch(o.url, { headers: { 'User-Agent': 'Harness-Team-Updater' } });
+        const res = await fetch(await source(o), { headers: { 'User-Agent': USER_AGENT } });
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
         const h = crypto.createHash('sha256');
         const out = fs.createWriteStream(part);
@@ -217,4 +289,4 @@ function launchInstaller(file) {
   child.unref();
 }
 
-module.exports = { compareVersions, pickUpdate, createUpdater, launchInstaller, sha256File, LATEST_URL, DOWNLOAD_PREFIX };
+module.exports = { compareVersions, isDevVersion, pickUpdate, pickDevUpdate, createUpdater, launchInstaller, sha256File, LATEST_URL, DOWNLOAD_PREFIX, DEV_RELEASES_URL, DEV_ASSET_PREFIX };

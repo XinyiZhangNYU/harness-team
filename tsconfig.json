@@ -16,5 +16,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["shared", "server", "web/src", "test", "vite.config.ts", "vitest.config.ts"]
+  "include": ["shared", "server", "web/src", "web/remote", "relay", "test", "vite.config.ts", "vite.remote.config.ts", "vitest.config.ts"]
 }

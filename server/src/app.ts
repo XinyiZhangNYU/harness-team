@@ -1,8 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { errorNotice, L, NoticeError, type NoticeText, zhText } from '../../shared/notices.ts';
 import { AGENT_AVATAR_MAX, AGENT_AVATAR_RE, ATTACHMENT_LIMITS, CHAT_API_FORMATS, CHAT_MODEL_FIELD_NAMES, IMAGE_MIME_TYPES } from '../../shared/protocol.ts';
-import { extname, join, normalize, resolve, sep } from 'node:path';
+import { basename, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
@@ -36,18 +36,22 @@ import {
 import { Store } from './store.ts';
 import type { DetectedRuntimes } from './harnesses.ts';
 import { claudeProjectsDir, claudeRecentWorkspaces, DirListError, listDirectories, recentWorkspaces } from './workspaces.ts';
+import { realPath, relativeInside } from './path-key.ts';
 import { TEAM_MCP_PATH, createTeamMcpHandler, runTeamTool, teamToolsFor } from './team/mcp.ts';
 import { BROWSER_MCP_PATH, createBrowserMcpHandler } from './team/browser-mcp.ts';
 import { commandEnv } from './adapters/chat/coding-tools.ts';
+import { isSecretName } from './adapters/chat/project-tools.ts';
 import { ChatAdapter, type ChatHost } from './adapters/chat/adapter.ts';
+import { parseUiPrefs, UiPrefsFile } from './ui-prefs.ts';
 import { BrowserSettingsFile, browserProfiles, browserUnavailable, ExtensionTokens, findBrowser, installedBrowsers, openExtensionStore, type LaunchBrowser } from './adapters/chat/browser.ts';
 import { checkConnection, testModel } from './adapters/chat/call.ts';
 import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
 import { KeyFiles, type SecretBox } from './adapters/chat/secrets.ts';
 import { PlanUsageService } from './plan-usage.ts';
 import { ChildProcessFile } from './child-processes.ts';
+import { RemoteError, RemoteService } from './remote/service.ts';
 
-export const SERVER_VERSION = '0.16.6';
+export const SERVER_VERSION: string = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 export interface AppOptions {
   /** 0 = pick a free port (tests). */
@@ -109,6 +113,8 @@ export interface AppOptions {
   claudeProjectsDir?: string | null;
   /** The system key store for chat member API keys (desktop app); null = only environment variables. */
   secrets?: SecretBox | null;
+  /** Remote access: relay and phone page addresses (null or missing = not available). */
+  remote?: { relayUrl: string | null; appUrl: string | null; desktopName?: string; pairingMs?: number } | null;
 }
 
 export interface RunningApp {
@@ -220,7 +226,7 @@ const ChatMemberSchema = z
     webFetch: z.boolean().default(false),
     browser: z.boolean().default(false),
     dailyTokenLimit: z.number().int().min(0).max(1_000_000_000),
-    maxToolRounds: z.number().int().min(1).max(200),
+    maxToolRounds: z.number().int().min(0).max(200),
   })
   .strict();
 const ChatKey = z.discriminatedUnion('kind', [
@@ -326,6 +332,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   const registry = new AdapterRegistry();
   registry.register(new MockAdapter({ chunkDelayMs: opts.mockChunkDelayMs }));
   const browserSettings = new BrowserSettingsFile(opts.dataDir);
+  const uiPrefs = new UiPrefsFile(opts.dataDir);
   const extensionTokens = new ExtensionTokens(opts.dataDir, opts.secrets ?? null);
   const codexAlways = { allows: (key: string) => browserSettings.allowsApp(key), allow: (key: string, label: string) => browserSettings.allowApp(key, label) };
   // App-servers a previous run left running (it crashed or was ended) still hold the members' threads open: ended first.
@@ -480,6 +487,17 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
 
   const token = loadOrCreateToken(opts.dataDir);
   let policy: AccessPolicy = policyFor(opts.port, token);
+  let localUrl = '';
+  const remote = new RemoteService({
+    dataDir: opts.dataDir,
+    relayUrl: opts.remote?.relayUrl ?? null,
+    appUrl: opts.remote?.appUrl ?? null,
+    desktopName: opts.remote?.desktopName,
+    pairingMs: opts.remote?.pairingMs,
+    bus,
+    local: () => ({ url: localUrl, token }),
+    serverVersion: SERVER_VERSION,
+  });
 
   const server: Server = createServer();
   const teamMcp = createTeamMcpHandler({
@@ -701,7 +719,47 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       createReadStream(path).pipe(res);
       return;
     }
-    if (a === 'attention' && !b && method === 'GET') return sendJson(res, 200, core.attention());
+    if (a === 'files' && !b && method === 'GET') {
+      // A file a message links to, for a UI that cannot open it on this computer itself (a phone, another computer, a
+      // browser). Only inside a chat's or a member's folder (its own, or the one it works in in a chat); images and PDFs as
+      // they are, text as plain text.
+      const rooms = core.listRooms();
+      const f = workspaceFile(url.searchParams.get('path'), [
+        ...rooms.flatMap((r) => [r.projectDir, ...Object.values(r.memberWorkspaces ?? {})]),
+        ...core.listAgents().map((m) => m.workspace),
+      ]);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', f.type);
+      res.setHeader('Content-Length', String(f.size));
+      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(basename(f.path))}`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      createReadStream(f.path).pipe(res);
+      return;
+    }
+    if (a === 'attention' && !b && method === 'GET') return sendJson(res, 200, { ...core.attention(), remoteOnline: remote.onlineCount() });
+    if (a === 'remote') {
+      try {
+        if (!b && method === 'GET') return sendJson(res, 200, remote.state());
+        if (b === 'pairing' && !c && method === 'POST') return sendJson(res, 200, await remote.startPairing());
+        if (b === 'pairing' && !c && method === 'DELETE') return sendJson(res, 200, remote.cancelPairing());
+        if (b === 'pairing' && c === 'decision' && !d && method === 'POST') {
+          const body = RemoteDecision.parse(await readJson(req));
+          return sendJson(res, 200, await remote.decide(body.allow, body.request));
+        }
+        if (b === 'devices' && c && !d && method === 'PATCH') return sendJson(res, 200, remote.renameDevice(c, RenameDevice.parse(await readJson(req)).name));
+        if (b === 'devices' && c && !d && method === 'DELETE') return sendJson(res, 200, await remote.removeDevice(c));
+        if (b === 'computers' && !c && method === 'POST') return sendJson(res, 200, remote.joinComputer(JoinComputer.parse(await readJson(req)).code));
+        if (b === 'computers' && c === 'join' && !d && method === 'DELETE') return sendJson(res, 200, remote.cancelJoin());
+        if (b === 'computers' && c === 'watch' && !d && method === 'POST') return sendJson(res, 200, remote.watchComputers());
+        if (b === 'computers' && c && d === 'open' && method === 'POST') return sendJson(res, 200, { url: remote.computerUrl(c) });
+        if (b === 'computers' && c && !d && method === 'DELETE') return sendJson(res, 200, remote.forgetComputer(c));
+      } catch (err) {
+        if (err instanceof RemoteError) throw new HttpError(err.status, L(err.zh, err.message));
+        throw err;
+      }
+    }
     if (a === 'agents' && !b) {
       if (method === 'GET') return sendJson(res, 200, { agents: core.listAgents() });
       if (method === 'POST') {
@@ -765,6 +823,16 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
         }
       }
       return sendJson(res, 200, browserSettingsResponse());
+    }
+    if (a === 'ui-prefs' && !b) {
+      if (method === 'GET') return sendJson(res, 200, { prefs: uiPrefs.get() });
+      if (method === 'PUT') {
+        const next = parseUiPrefs(await readJson(req));
+        if (!next) throw new HttpError(400, 'invalid preferences');
+        uiPrefs.set(next);
+        bus.publish({ type: 'ui-prefs.updated', prefs: next });
+        return sendJson(res, 200, { prefs: next });
+      }
     }
     if (a === 'browser-settings' && !b) {
       if (method === 'GET') return sendJson(res, 200, browserSettingsResponse());
@@ -999,6 +1067,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   const port = typeof addr === 'object' && addr ? addr.port : opts.port;
   policy = policyFor(port, token);
   const url = `http://127.0.0.1:${port}`;
+  localUrl = url;
+  remote.start();
   updateLockUrl(lock, url);
   core.start(opts.teamMcp === false ? null : `${url}${TEAM_MCP_PATH}`, opts.teamMcp === false ? null : `${url}${BROWSER_MCP_PATH}`);
 
@@ -1011,6 +1081,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     store,
     startup: { backupFile: prepared.backupFile, fromVersion: prepared.fromVersion, migrated: prepared.migrated },
     async close(opts: { resume?: boolean } = {}) {
+      remote.close();
       await core.shutdown(opts);
       await browserMcp.close();
       for (const a of registry.all()) await a.dispose?.().catch(() => {});
@@ -1031,7 +1102,8 @@ function setSecurityHeaders(res: ServerResponse, dev: boolean, policy: AccessPol
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  // Windows it opens keep it as their opener: another computer's page gets its keys from here by message (RemoteDialog).
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   if (!dev) {
     const ws = [...policy.allowedHosts].map((h) => `ws://${h}`).join(' ');
@@ -1073,9 +1145,60 @@ function intParam(url: URL, name: string): number | undefined {
   return n;
 }
 
+const RemoteDecision = z.object({ allow: z.boolean(), request: z.string().min(1).max(64) });
+const RenameDevice = z.object({ name: z.string().min(1).max(64) });
+const JoinComputer = z.object({ code: z.string().min(1).max(32) });
+
 const UPLOAD_PATH = /^\/api\/rooms\/[^/]+\/attachments$/;
 const RAW_ATTACHMENT_PATH = /^\/api\/attachments\/[^/]+\/raw$/;
 const IMAGE_TYPES = new Set<string>(IMAGE_MIME_TYPES);
+
+const WORKSPACE_FILE_MAX = 20 * 1024 * 1024;
+const INLINE_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
+
+/**
+ * A file inside one of `roots` (followed to its real path, so a link out of the folder does not count), with the type it
+ * is served as: an image or PDF by its extension, otherwise plain text unless its first bytes look binary. Never HTML or
+ * SVG, so nothing in a workspace runs as a page.
+ */
+export function workspaceFile(path: string | null, roots: (string | null | undefined)[]): { path: string; size: number; type: string } {
+  if (!path || !isAbsolute(path)) throw new HttpError(400, 'path must be absolute');
+  let real: string;
+  let st;
+  try {
+    real = realPath(path);
+    st = statSync(real);
+  } catch {
+    throw new HttpError(404, L('文件不存在', 'File not found'));
+  }
+  const rels = roots.flatMap((r) => {
+    if (!r) return [];
+    try {
+      const rel = relativeInside(realPath(r), real);
+      return rel === null ? [] : [rel];
+    } catch {
+      return [];
+    }
+  });
+  if (!rels.length) throw new HttpError(403, L('只能打开群聊或成员文件夹里的文件', 'Only files in a chat’s or member’s folder can be opened'));
+  // What the model tools never read is not opened here either: files that usually hold secrets, and git's own folder.
+  if (rels.some((rel) => rel.split('/').some((part) => isSecretName(part) || part.toLowerCase() === '.git')))
+    throw new HttpError(403, L('这个文件可能含有密钥，不能打开', 'This file may hold secrets and cannot be opened'));
+  if (!st.isFile()) throw new HttpError(400, L('不是文件', 'Not a file'));
+  if (st.size > WORKSPACE_FILE_MAX) throw new HttpError(413, L('文件太大（上限 20 MB）', 'File too large (max 20 MB)'));
+  let type = INLINE_TYPES[extname(real).toLowerCase()];
+  if (!type) {
+    const head = Buffer.alloc(Math.min(st.size, 8192));
+    const fd = openSync(real, 'r');
+    try {
+      readSync(fd, head, 0, head.length, 0);
+    } finally {
+      closeSync(fd);
+    }
+    type = head.includes(0) ? 'application/octet-stream' : 'text/plain; charset=utf-8';
+  }
+  return { path: real, size: st.size, type };
+}
 
 async function readRaw(req: IncomingMessage, max: number): Promise<Buffer> {
   const declared = Number(req.headers['content-length']);

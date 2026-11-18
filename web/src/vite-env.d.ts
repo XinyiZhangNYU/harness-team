@@ -33,6 +33,9 @@ interface Window {
     /** Settings → keep the computer awake while members work (absent in older shells). */
     getKeepAwake?(): Promise<boolean | null>;
     setKeepAwake?(on: boolean): Promise<boolean | null>;
+    /** Settings → remote: keep the computer awake while a paired device is connected (absent in older shells). */
+    getRemoteKeepAwake?(): Promise<boolean | null>;
+    setRemoteKeepAwake?(on: boolean): Promise<boolean | null>;
     /** Settings → automatic updates (absent in older shells; null where the shell does not update itself). */
     getAutoUpdate?(): Promise<boolean | null>;
     setAutoUpdate?(on: boolean): Promise<boolean | null>;

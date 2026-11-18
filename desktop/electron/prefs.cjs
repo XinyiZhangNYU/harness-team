@@ -8,12 +8,13 @@ const fs = require('node:fs');
  * autoUpdate: check for updates on a schedule and download a found one (on by default); installing always waits for
  * the user's "Restart to update".
  * closeToTray: closing the window hides it to the notification area instead of quitting (Windows / Linux; off by default).
- * @typedef {{ keepAwake: boolean, autoUpdate: boolean, closeToTray: boolean }} Prefs
+ * remoteKeepAwake: hold off idle sleep while a paired phone or other device is connected (on by default).
+ * @typedef {{ keepAwake: boolean, autoUpdate: boolean, closeToTray: boolean, remoteKeepAwake: boolean }} Prefs
  */
 
 /** @returns {Prefs} */
 function defaultPrefs() {
-  return { keepAwake: false, autoUpdate: true, closeToTray: false };
+  return { keepAwake: false, autoUpdate: true, closeToTray: false, remoteKeepAwake: true };
 }
 
 /** Saved preferences; anything missing, unreadable or of the wrong type is the default. */
@@ -25,6 +26,7 @@ function readPrefs(file) {
       if (saved.keepAwake === true) out.keepAwake = true;
       if (saved.autoUpdate === false) out.autoUpdate = false;
       if (saved.closeToTray === true) out.closeToTray = true;
+      if (saved.remoteKeepAwake === false) out.remoteKeepAwake = false;
     }
   } catch {
     // never saved, or unreadable: the defaults
@@ -37,7 +39,12 @@ function writePrefs(file, prefs) {
   try {
     fs.writeFileSync(
       file,
-      JSON.stringify({ keepAwake: prefs.keepAwake === true, autoUpdate: prefs.autoUpdate !== false, closeToTray: prefs.closeToTray === true }),
+      JSON.stringify({
+        keepAwake: prefs.keepAwake === true,
+        autoUpdate: prefs.autoUpdate !== false,
+        closeToTray: prefs.closeToTray === true,
+        remoteKeepAwake: prefs.remoteKeepAwake !== false,
+      }),
     );
     return true;
   } catch {
@@ -46,13 +53,16 @@ function writePrefs(file, prefs) {
 }
 
 /**
- * Whether to hold off idle sleep: only when the user turned it on and some member runs a turn that does not wait for
- * the user's approval (a member waiting for an answer can wait while the computer sleeps).
+ * Whether to hold off idle sleep: when the user turned it on and some member runs a turn that does not wait for the
+ * user's approval (a member waiting for an answer can wait while the computer sleeps), or, unless turned off, while a
+ * paired device is connected (the computer must stay reachable).
  * @param {Prefs} prefs
- * @param {{ busy?: unknown }} attention Core's /api/attention counts
+ * @param {{ busy?: unknown, remoteOnline?: unknown }} attention Core's /api/attention counts
  */
 function keepAwakeWanted(prefs, attention) {
-  return prefs.keepAwake === true && typeof attention?.busy === 'number' && attention.busy > 0;
+  const working = prefs.keepAwake === true && typeof attention?.busy === 'number' && attention.busy > 0;
+  const remote = prefs.remoteKeepAwake !== false && typeof attention?.remoteOnline === 'number' && attention.remoteOnline > 0;
+  return working || remote;
 }
 
 module.exports = { defaultPrefs, readPrefs, writePrefs, keepAwakeWanted };

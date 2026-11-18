@@ -7,6 +7,8 @@
 
 | 包 | 版本 | 许可证 | 范围 |
 |---|---|---|---|
+| @noble/curves | 2.4.0 | MIT | 运行时 |
+| @noble/hashes | 2.4.0 | MIT | 运行时 |
 | @playwright/mcp | 0.0.84 | Apache-2.0 | 运行时 |
 | @types/node | 24.19.2 | MIT | 开发 |
 | @types/react | 19.3.0 | MIT | 开发 |
@@ -15,11 +17,13 @@
 | @vitejs/plugin-react | 6.2.1 | MIT | 开发 |
 | electron | 44.9.3 | MIT | 开发 |
 | electron-builder | 26.18.0 | MIT | 开发 |
+| jsqr | 1.4.0 | Apache-2.0 | 开发 |
 | react | 19.3.1 | MIT | 开发 |
 | react-dom | 19.3.1 | MIT | 开发 |
 | react-markdown | 10.1.0 | MIT | 开发 |
 | remark-gfm | 4.0.1 | MIT | 开发 |
 | typescript | 7.0.2 | Apache-2.0 | 开发 |
+| uqr | 0.1.3 | MIT | 开发 |
 | vite | 8.3.6 | MIT | 开发 |
 | vitest | 5.1.0 | MIT | 开发 |
 | ws | 8.22.1 | MIT | 运行时 |
@@ -27,8 +31,8 @@
 
 ## 已安装包汇总（含传递依赖）
 
-- 运行时：5 个 —— Apache-2.0 ×3，MIT ×2
-- 开发：419 个 —— MIT ×341，ISC ×37，Apache-2.0 ×10，BSD-3-Clause ×10，BlueOak-1.0.0 ×8，BSD-2-Clause ×5，MPL-2.0 ×2，Python-2.0 ×1，WTFPL OR ISC ×1，WTFPL ×1，0BSD ×1，(MIT OR CC0-1.0) ×1，(WTFPL OR MIT) ×1
+- 运行时：7 个 —— MIT ×4，Apache-2.0 ×3
+- 开发：422 个 —— MIT ×343，ISC ×37，Apache-2.0 ×11，BSD-3-Clause ×10，BlueOak-1.0.0 ×8，BSD-2-Clause ×5，MPL-2.0 ×2，Python-2.0 ×1，WTFPL OR ISC ×1，WTFPL ×1，0BSD ×1，(MIT OR CC0-1.0) ×1，(WTFPL OR MIT) ×1
 - 锁文件中另有 44 个未安装的可选平台包（其他操作系统/CPU 的原生二进制），未计入。
 
 ## 需要关注的许可证
@@ -72,6 +76,9 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | @jridgewell/trace-mapping | 0.3.31 | MIT | 开发 |
 | @malept/cross-spawn-promise | 2.0.0 | Apache-2.0 | 开发 |
 | @malept/flatpak-bundler | 0.4.0 | MIT | 开发 |
+| @noble/curves | 2.4.0 | MIT | 运行时 |
+| @noble/hashes | 2.4.0 | MIT | 运行时 |
+| @noble/hashes | 1.8.0 | MIT | 开发 |
 | @noble/hashes | 1.8.0 | MIT | 开发 |
 | @oxc-project/types | 0.156.0 | MIT | 开发 |
 | @peculiar/asn1-schema | 2.11.1 | MIT | 开发 |
@@ -277,6 +284,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | jsonfile | 4.0.0 | MIT | 开发 |
 | jsonfile | 4.0.0 | MIT | 开发 |
 | jsonfile | 6.2.1 | MIT | 开发 |
+| jsqr | 1.4.0 | Apache-2.0 | 开发 |
 | keyv | 4.5.4 | MIT | 开发 |
 | lazy-val | 1.0.5 | MIT | 开发 |
 | lightningcss | 1.33.0 | MPL-2.0 | 开发 |
@@ -457,6 +465,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | universalify | 0.1.2 | MIT | 开发 |
 | universalify | 2.0.1 | MIT | 开发 |
 | unzipper | 0.12.5 | MIT | 开发 |
+| uqr | 0.1.3 | MIT | 开发 |
 | utf8-byte-length | 1.0.5 | (WTFPL OR MIT) | 开发 |
 | util-deprecate | 1.0.2 | MIT | 开发 |
 | vfile | 6.0.3 | MIT | 开发 |

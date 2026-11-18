@@ -1,5 +1,6 @@
 import { isNotice, type NoticeText } from '../../shared/notices.ts';
-import type { BrowserSettings, BrowserSettingsResponse, KimiWebbridgeResponse } from '../../shared/protocol.ts';
+import { remoteHost } from './remote-host.ts';
+import type { BrowserSettings, BrowserSettingsResponse, KimiWebbridgeResponse, UiPrefs } from '../../shared/protocol.ts';
 import type {
   CreateScheduleRequest,
   ScheduledTask,
@@ -23,6 +24,8 @@ import type {
   DirListing,
   Message,
   RecentWorkspacesResponse,
+  RemotePairing,
+  RemoteState,
   AgentLanguage,
   Room,
   RoomPatch,
@@ -66,6 +69,16 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return json as T;
 }
 
+/** A file a message links to, read from the computer (GET /api/files): its bytes with the type the server chose. */
+async function workspaceFile(path: string): Promise<Blob> {
+  const res = await fetch(`/api/files?path=${encodeURIComponent(path)}`, { credentials: 'same-origin', headers: authHeaders() });
+  if (!res.ok) {
+    const json = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, json.error ?? res.statusText, json.notice);
+  }
+  return res.blob();
+}
+
 /** Messages per page: the latest when a chat opens, and each page loaded when scrolling back. */
 export const ROOM_PAGE = 500;
 
@@ -79,6 +92,22 @@ export const api = {
   setBrowserExtensionToken: (browser: 'chrome' | 'msedge', dir: string, token: string | null) =>
     request<BrowserSettingsResponse>('PUT', '/api/browser-extension/token', { browser, dir, token }),
   session: () => request<{ ok: boolean; serverVersion: string }>('GET', '/api/session'),
+  workspaceFile,
+  remote: () => request<RemoteState>('GET', '/api/remote'),
+  /** Opens pairing (a new code and QR link; a code already open is replaced). */
+  startPairing: () => request<RemotePairing>('POST', '/api/remote/pairing', {}),
+  cancelPairing: () => request<RemoteState>('DELETE', '/api/remote/pairing', {}),
+  decidePairing: (allow: boolean, requestId: string) => request<RemoteState>('POST', '/api/remote/pairing/decision', { allow, request: requestId }),
+  renameDevice: (id: string, name: string) => request<RemoteState>('PATCH', `/api/remote/devices/${encodeURIComponent(id)}`, { name }),
+  removeDevice: (id: string) => request<RemoteState>('DELETE', `/api/remote/devices/${encodeURIComponent(id)}`, {}),
+  /** Connects this computer to another by the code it shows; `joining` / `joinError` in the state follow it. */
+  joinComputer: (code: string) => request<RemoteState>('POST', '/api/remote/computers', { code }),
+  cancelJoin: () => request<RemoteState>('DELETE', '/api/remote/computers/join', {}),
+  /** Keeps the other computers connected for a while so their online state shows (call again while shown). */
+  watchComputers: () => request<RemoteState>('POST', '/api/remote/computers/watch', {}),
+  /** The page for a new window that shows that computer. */
+  openComputer: (id: string) => request<{ url: string }>('POST', `/api/remote/computers/${encodeURIComponent(id)}/open`, {}).then((r) => r.url),
+  forgetComputer: (id: string) => request<RemoteState>('DELETE', `/api/remote/computers/${encodeURIComponent(id)}`, {}),
   planUsage: () => request<{ usage: PlanUsage[] }>('GET', '/api/plan-usage').then((r) => r.usage),
   refreshPlanUsage: () => request<{ usage: PlanUsage[] }>('POST', '/api/plan-usage/refresh', {}).then((r) => r.usage),
   usage: (from: string | null) =>
@@ -126,6 +155,9 @@ export const api = {
   /** Billed: one short test message. Only after the user confirmed it. */
   testChatModel: (id: string, modelId: string, speed: string | null = null) =>
     request<ChatModelTest>('POST', `/api/chat-providers/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}/test`, { confirm: true, ...(speed ? { speed } : {}) }),
+  uiPrefs: () => request<{ prefs: UiPrefs | null }>('GET', '/api/ui-prefs').then((r) => r.prefs),
+  /** The result also arrives as `ui-prefs.updated` (in every window and on paired devices). */
+  setUiPrefs: (prefs: UiPrefs) => request<{ prefs: UiPrefs }>('PUT', '/api/ui-prefs', prefs).then((r) => r.prefs),
   avatarDefaults: () => request<{ defaults: AvatarDefaults }>('GET', '/api/avatar-defaults').then((r) => r.defaults),
   /** null removes the runtime's (or model provider's) default; the result also arrives as `avatar-defaults.updated`. */
   setAvatarDefault: (key: AvatarDefaultKey, avatar: string | null) =>
@@ -212,6 +244,22 @@ export function connectEvents(handlers: {
   onState: (s: ConnectionState) => void;
   onOpen: () => void;
 }): () => void {
+  const remote = remoteHost();
+  if (remote) {
+    handlers.onState('connecting');
+    return remote.subscribe(
+      (e) => {
+        if (e.type === 'hello') {
+          handlers.onState('open');
+          handlers.onOpen();
+        }
+        handlers.onEvent(e);
+      },
+      (online) => {
+        if (!online) handlers.onState('closed');
+      },
+    );
+  }
   let ws: WebSocket | null = null;
   let stopped = false;
   let attempt = 0;

@@ -61,6 +61,17 @@ const found = await detectRuntimes(detectOpts);
 const codex = found.codex.detection;
 const claude = found.claude.detection;
 
+/**
+ * Remote access: the relay (HT_REMOTE_RELAY, wss://…) and the phone page the QR code opens (HT_REMOTE_APP; by default
+ * the relay's own host). Without a relay, remote access is unavailable.
+ */
+function remoteOptions(): { relayUrl: string; appUrl: string } | null {
+  const relayUrl = process.env.HT_REMOTE_RELAY?.trim().replace(/\/+$/, '');
+  if (!relayUrl || !/^wss?:\/\/[^/]+$/.test(relayUrl)) return null;
+  const appUrl = process.env.HT_REMOTE_APP?.trim() || `${relayUrl.replace(/^ws/, 'http')}/`;
+  return { relayUrl, appUrl };
+}
+
 // Electron utilityProcess.fork: the desktop shell's channel (shutdown, readiness, and the system key store for chat member keys).
 const parentPort = (process as unknown as { parentPort?: { on(e: 'message', f: (ev: { data: unknown }) => void): void; postMessage(m: unknown): void } }).parentPort;
 
@@ -71,6 +82,7 @@ try {
   dataDir,
   dev: values.dev,
   webDistDir: resolve(REPO_ROOT, 'web/dist'),
+  remote: remoteOptions(),
   browserProtocolLog: process.env.HT_BROWSER_PROTOCOL_LOG || undefined,
   codex: found.codex.options ?? null,
   claude: found.claude.options ?? null,

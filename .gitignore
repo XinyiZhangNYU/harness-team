@@ -5,6 +5,9 @@
 *.pem
 *.key
 
+# Private ops notes (server access, relay deployment): never in the public repo
+ops/
+
 # Local runtime data
 data/
 logs/
@@ -18,6 +21,7 @@ tmp/
 # JavaScript build outputs
 node_modules/
 dist/
+web/remote-dist/
 build/
 coverage/
 .next/

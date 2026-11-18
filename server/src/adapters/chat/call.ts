@@ -41,7 +41,9 @@ export interface CallOptions {
 
 const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504, 529]);
 const MAX_RETRY_WAIT_MS = 30_000;
-export const DEFAULT_IDLE_MS = 300_000;
+/** How long a stream may send nothing before the call counts as dead. Long contexts can take several minutes before
+ *  their first byte (a 290k-token Vertex request took 296 s), and a retry resends all of it. */
+export const DEFAULT_IDLE_MS = 600_000;
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {

@@ -152,6 +152,7 @@ export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: ()
             />
             <Tile label={t('usage.turns')} value={totals.turns.toLocaleString(locale)} />
             <Tile
+              wide
               label={t('usage.cost')}
               value={costText(totals, locale)}
               title={`${t('usage.costHint')}${totals.costPartial || (totals.costUsd === null && totals.turns > 0) ? `\n${t('usage.costUnpriced')}` : ''}`}
@@ -188,9 +189,9 @@ export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: ()
   );
 }
 
-function Tile(props: { label: string; value: string; title?: string; sub?: string }) {
+function Tile(props: { label: string; value: string; title?: string; sub?: string; wide?: boolean }) {
   return (
-    <div className="usage-tile" title={props.title}>
+    <div className={`usage-tile${props.wide ? ' usage-tile-wide' : ''}`} title={props.title}>
       <div className="usage-tile-label">{props.label}</div>
       <div className="usage-tile-value">{props.value}</div>
       {props.sub && <div className="usage-tile-sub">{props.sub}</div>}

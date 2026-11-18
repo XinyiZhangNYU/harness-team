@@ -1,4 +1,6 @@
 import { useId, useState } from 'react';
+import Markdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import type { ActivityKind, AgentWithStatus, ApprovalAnswers, ApprovalAnswerValue, ApprovalDecision, ApprovalField, ApprovalForm, Message, SessionChoiceOption } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
 import { fromLocalInput, toLocalInput } from '../date-time.ts';
@@ -34,6 +36,9 @@ const ACTIVITY_ICON: Record<ActivityKind, IconName> = {
 
 const activityLabel = (t: TFunc, k: ActivityKind) => t(`activity.${k}`);
 
+/** Reasoning text: Markdown without images. */
+const REASONING_MD: Components = { img: ({ alt }) => (alt ? <span>{alt}</span> : null) };
+
 function statusText(t: TFunc, s: Message['status']): string {
   return t(`activity.${s}`);
 }
@@ -45,6 +50,10 @@ function nativeStatusText(t: TFunc, s: string): string | undefined {
   if (s === 'sessionApproved') return t('activity.sessionApproved');
   return undefined;
 }
+
+/** Reasoning rows the user folded, by message id; kept outside the row so a folded one stays folded when the list
+ *  renders it again (scrolling back, switching chats). */
+const foldedReasoning = new Set<string>();
 
 export function ActivityItem({ message, sender, showAvatar }: { message: Message; sender?: AgentWithStatus; showAvatar?: boolean }) {
   const t = useT();
@@ -71,6 +80,30 @@ export function ActivityItem({ message, sender, showAvatar }: { message: Message
       </span>
     </>
   );
+  // Reasoning is shown as returned, open until the user folds it; it is an activity row, so it is neither in the
+  // reply's copy nor in what other members are sent.
+  if (kind === 'reasoning' && meta?.detail) {
+    return (
+      <div className={`activity activity-reasoning activity-${message.status}`} data-seq={message.seq} data-native-item={meta.nativeItemId}>
+        {lead(showAvatar, sender)}
+        <details
+          className="activity-detail"
+          open={!foldedReasoning.has(message.id)}
+          onToggle={(e) => {
+            if (e.currentTarget.open) foldedReasoning.delete(message.id);
+            else foldedReasoning.add(message.id);
+          }}
+        >
+          <summary className="activity-head">{head}</summary>
+          <div className="reasoning-body">
+            <Markdown remarkPlugins={[remarkGfm]} components={REASONING_MD}>
+              {localizeDetail(meta.detail, lang)}
+            </Markdown>
+          </div>
+        </details>
+      </div>
+    );
+  }
   const plan = kind === 'plan' ? parsePlan(meta?.detail ? localizeDetail(meta.detail, lang) : null) : null;
   if (plan) {
     return (
@@ -578,6 +611,9 @@ export function QuotaCard({ message, sender, members }: { message: Message; send
  * What a folded group still shows: its latest plan, the latest item and anything still running. Failures are counted
  * in the head.
  */
+/** Tool activity folds into a member's group; its reasoning stays open on its own row. */
+export const foldsIntoGroup = (m: Message) => m.kind === 'activity' && !(m.meta?.type === 'activity' && m.meta.activity === 'reasoning');
+
 export const foldedActivities = (messages: Message[]) => {
   const plan = messages.findLast((m) => m.meta?.type === 'activity' && m.meta.activity === 'plan');
   return messages.filter((m, i) => m === plan || i === messages.length - 1 || m.status === 'streaming');

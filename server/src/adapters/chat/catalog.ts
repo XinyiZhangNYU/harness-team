@@ -1,5 +1,7 @@
 import type { ChatApiFormat, ChatModelFields, ChatPreset } from '../../../../shared/protocol.ts';
 
+const GPT_62 = ['gpt-6.2-sol', 'gpt-6.2-astra'];
+
 /**
  * Presets and the known-model table of chat members (docs/MODEL_PROVIDERS_PRESETS.md, checked 2026-11-14). A preset is
  * only a filled-in template: nothing here is vendor code. Recommended model values are looked up by model id, Base URL
@@ -13,7 +15,7 @@ export const CHAT_PRESETS: ChatPreset[] = [
     format: 'openai_responses',
     baseUrl: 'https://api.openai.com/v1',
     vertex: false,
-    models: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna'],
+    models: [...GPT_62, 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna'],
   },
   {
     id: 'anthropic',
@@ -100,18 +102,29 @@ const DEEPSEEK_ANTHROPIC_MAPPING = json({
 const GEMINI_MAPPING = json({ generationConfig: { thinkingConfig: { thinkingLevel: '{level}', includeThoughts: true } } });
 const OFF_ON_THINKING = json({ off: { thinking: { type: 'disabled' } }, on: { thinking: { type: 'enabled' } } });
 /**
- * Faster tiers (checked 2026-11-13). OpenAI: service_tier "fast" (formerly "priority") on Responses and Chat
- * Completions, "ultrafast" on Responses for gpt-6-astra and gpt-6.1-sol only. Anthropic: speed "fast" on Opus 5.5 and
+ * Faster tiers. OpenAI: service_tier "fast" (formerly "priority") on Responses and Chat Completions, "ultrafast" on
+ * Responses for GPT-6.2 Astra/Sol, GPT-6 Astra and GPT-6.1 Sol. Anthropic: speed "fast" on Opus 5.5 and
  * Fable 5.2 (no beta header). Gemini API (not Vertex AI): service_tier "priority", Tier 2 / 3 billing accounts only.
  * Whether an account may use a tier is only known from the answer (see UsageTally / tierNotice in adapter.ts).
  */
 const SERVICE_TIER = json({ service_tier: '{speed}' });
 const ANTHROPIC_SPEED = json({ speed: '{speed}' });
+const OPENAI_CHAT_FIELDS = {
+  contextTokens: 272_000,
+  maxOutputTokens: 128_000,
+  image: true,
+  tools: false,
+  reasoningLevels: UP_TO_MAX,
+  reasoningMapping: json({ reasoning_effort: '{level}' }),
+  speeds: ['fast'],
+  speedMapping: SERVICE_TIER,
+  extraBody: json({ prompt_cache_key: '{session}' }),
+};
 
 const KNOWN: Known[] = [
-  // OpenAI: 1.05M context, but above 272K input is billed at double rate (user, 2026-11-10), so 272K is recommended.
+  // OpenAI: 1.05M context, with higher rates above 272K input, so 272K is recommended.
   {
-    ids: ['gpt-6-astra', 'gpt-6.1-sol'],
+    ids: [...GPT_62, 'gpt-6-astra', 'gpt-6.1-sol'],
     formats: ['openai_responses'],
     fields: { contextTokens: 272_000, maxOutputTokens: 128_000, image: true, pdf: true, webSearch: true, reasoningLevels: UP_TO_MAX, reasoningMapping: json({ reasoning: { effort: '{level}', summary: 'auto' } }), speeds: ['fast', 'ultrafast'], speedMapping: SERVICE_TIER, extraBody: json({ prompt_cache_key: '{session}' }) },
   },
@@ -122,10 +135,16 @@ const KNOWN: Known[] = [
   },
   // In Chat Completions these models cannot call tools (only through Responses).
   {
+    ids: GPT_62,
+    formats: ['openai_chat'],
+    hosts: ['api.openai.com'],
+    fields: { ...OPENAI_CHAT_FIELDS, pdf: true, replayReasoning: false },
+  },
+  {
     ids: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra'],
     formats: ['openai_chat'],
     hosts: ['api.openai.com'],
-    fields: { contextTokens: 272_000, maxOutputTokens: 128_000, image: true, tools: false, reasoningLevels: UP_TO_MAX, reasoningMapping: json({ reasoning_effort: '{level}' }), speeds: ['fast'], speedMapping: SERVICE_TIER, extraBody: json({ prompt_cache_key: '{session}' }) },
+    fields: OPENAI_CHAT_FIELDS,
   },
   {
     ids: ['claude-opus-5-5', 'claude-fable-5-2'],

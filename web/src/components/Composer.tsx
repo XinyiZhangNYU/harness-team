@@ -32,6 +32,14 @@ function implicitCommandQuery(text: string, caret: number, handle: string): { ha
 /** A "/name" with no member mentioned before it (commands always go to one member). */
 const BARE_COMMAND = /^\s*\/[A-Za-z][\w:-]*(\s|$)/;
 
+/**
+ * Chrome on Android offers a sound recorder, and asks for the microphone first, whenever a file input accepts audio
+ * (no accept list counts as accepting everything). There it lists every other kind instead: videos still come from
+ * the gallery or the files app. Elsewhere any file.
+ */
+const ANDROID_ATTACH_ACCEPT =
+  typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent) ? 'image/*,video/*,text/*,application/*,font/*,model/*,message/*' : undefined;
+
 type Suggestion = Pick<AgentWithStatus, 'id' | 'handle' | 'displayName'> & { isMock?: boolean };
 
 /** Per member: its commands and skills as last listed (shared by every room's composer; refreshed after 5 minutes). */
@@ -568,6 +576,7 @@ export function Composer(props: {
         ref={fileRef}
         type="file"
         multiple
+        accept={ANDROID_ATTACH_ACCEPT}
         hidden
         onChange={(e) => {
           atts.add(Array.from(e.target.files ?? []));

@@ -9,6 +9,8 @@ import { MembersPanel } from './components/MembersPanel.tsx';
 import { SchedulesPanel } from './components/SchedulesPanel.tsx';
 import { SettingsDialog } from './components/SettingsDialog.tsx';
 import { UsageDialog } from './components/UsageDialog.tsx';
+import { RemoteDialog } from './components/RemoteDialog.tsx';
+import { remoteHost } from './remote-host.ts';
 import { usePrefs } from './i18n.tsx';
 import { saveDraft } from './composer-logic.ts';
 import { attachImage } from './attachments.ts';
@@ -89,13 +91,14 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
+  const [showRemote, setShowRemote] = useState(false);
   const [newChatSignal, setNewChatSignal] = useState(0);
   const mode = useLayoutMode();
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [collapsed, setCollapsed] = useCollapsedPanels();
   // A member whose settings were asked for from the chat (e.g. "/model"); `n` makes asking again reopen them.
   const [openMember, setOpenMember] = useState<{ agentId: string; n: number } | null>(null);
-  const { t, lang } = usePrefs();
+  const { t, lang, syncWith, adoptShared } = usePrefs();
   // Application menu (desktop app): "Add member" and "Next approval".
   const [addMember, setAddMember] = useState(0);
   const [focusApproval, setFocusApproval] = useState<{ roomId: string; seq: number; n: number } | null>(null);
@@ -113,7 +116,10 @@ export function App() {
       const [rooms, agents, runtimes] = await Promise.all([api.rooms(), api.agents(), api.runtimes()]);
       dispatch({ type: 'bootstrap', rooms, agents, runtimes });
       dispatch({ type: 'avatarDefaults', defaults: await api.avatarDefaults() });
+      // Only a window on the computer itself gives the computer its first preferences; a phone just follows.
+      void api.uiPrefs().then((p) => adoptShared(p, !remoteHost()), () => {});
       dispatch({ type: 'planUsage', usage: await api.planUsage() });
+      if (!remoteHost()) dispatch({ type: 'remote', remote: await api.remote() });
       const roomId = currentRoomRef.current ?? rooms[0]?.id;
       if (roomId && rooms.some((r) => r.id === roomId)) {
         dispatch({ type: 'snapshot', snapshot: await api.room(roomId) });
@@ -121,7 +127,7 @@ export function App() {
     } catch (err) {
       report(err);
     }
-  }, [report]);
+  }, [report, adoptShared]);
 
   useEffect(() => {
     api
@@ -132,12 +138,20 @@ export function App() {
 
   useEffect(() => {
     if (auth !== 'ok') return;
-    return connectEvents({
-      onEvent: (event) => dispatch({ type: 'event', event }),
+    syncWith(api.setUiPrefs);
+    const stop = connectEvents({
+      onEvent: (event) => {
+        if (event.type === 'ui-prefs.updated') adoptShared(event.prefs, false);
+        dispatch({ type: 'event', event });
+      },
       onState: (s) => dispatch({ type: 'connection', state: s }),
       onOpen: () => void resync(),
     });
-  }, [auth, resync]);
+    return () => {
+      stop();
+      syncWith(null);
+    };
+  }, [auth, resync, syncWith, adoptShared]);
 
   // Load the snapshot whenever the selected room changes.
   useEffect(() => {
@@ -283,6 +297,8 @@ export function App() {
         newChatSignal={newChatSignal}
         onOpenSettings={() => setShowSettings(true)}
         onOpenUsage={() => setShowUsage(true)}
+        onOpenRemote={() => setShowRemote(true)}
+        remoteOnline={state.remote?.devices.filter((d) => d.online).length ?? 0}
         onSelect={(roomId) => dispatch({ type: 'select', roomId })}
         onCreate={async (name, projectDir, agentLanguage, parallelInFolder) => {
           const r = await api.createRoom(name, projectDir, agentLanguage, parallelInFolder);
@@ -395,6 +411,7 @@ export function App() {
         />
       )}
       {showUsage && <UsageDialog runtimes={state.runtimes} onClose={() => setShowUsage(false)} />}
+      {showRemote && <RemoteDialog remote={state.remote} onState={(remote) => dispatch({ type: 'remote', remote })} onClose={() => setShowRemote(false)} />}
     </div>
     </PlanUsageContext.Provider>
     </AvatarDefaultsContext.Provider>

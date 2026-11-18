@@ -1,9 +1,11 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { isPaletteId, PALETTE_VAR_NAMES, paletteVars, type PaletteId } from './themes.ts';
 import { isNotice, type Localized, renderNotice, type NoticeText } from '../../shared/notices.ts';
+import { isAgentAvatar, UI_USER_NAME_MAX, type UiPrefs } from '../../shared/protocol.ts';
 
 /**
- * UI language and theme (per window, kept in localStorage). System notices, tool titles and approval titles from the
+ * UI language and theme (kept by the computer, the same in every window and on paired devices; localStorage holds a
+ * copy for the first paint). System notices, tool titles and approval titles from the
  * server carry a code (shared/notices.ts) and are shown in this language; other server text (errors, tool output,
  * runtime-reported details) is shown as sent.
  */
@@ -66,6 +68,43 @@ const en = {
   'sidebar.pending': '{n} awaiting your approval',
   'sidebar.newInProject': 'New chat in {name}',
   'sidebar.usage': 'Usage',
+  'sidebar.remote': 'Remote',
+  'sidebar.computers': 'Remote',
+  'remote.title': 'Remote',
+  'remote.unavailable': 'Remote access is not set up in this build',
+  'remote.relayOffline': 'Cannot reach the remote server',
+  'remote.add': 'Add',
+  'remote.tabPhone': 'Phone',
+  'remote.tabCode': 'Code',
+  'remote.expires': 'Expires in {time}',
+  'remote.expired': 'Expired',
+  'remote.newCode': 'New code',
+  'remote.request': '{name} wants to connect',
+  'remote.allow': 'Allow',
+  'remote.deny': 'Deny',
+  'remote.devices': 'Devices that can control this computer',
+  'remote.computers': 'Computers this one can control',
+  'remote.computersNote': 'On the computer to control, open Remote › Control this computer › Add › Code, then enter the code it shows here.',
+  'remote.revoke': 'Revoke access',
+  'remote.revokeTitle': 'Revoke access for {name}?',
+  'remote.online': 'Online',
+  'remote.lastSeen': 'Last connected {time}',
+  'remote.neverSeen': 'Offline',
+  'remote.rename': 'Rename',
+  'remote.remove': 'Remove',
+  'remote.removeTitle': 'Remove {name}?',
+  'remote.name': 'Name',
+  'remote.save': 'Save',
+  'remote.viewDevices': 'Control this computer',
+  'remote.viewComputers': 'Control other computers',
+  'remote.connect': 'Connect',
+  'remote.joinConnecting': 'Connecting…',
+  'remote.joinConfirming': 'Waiting for the other computer to allow…',
+  'remote.connecting': 'Connecting',
+  'remote.open': 'Open',
+  'remote.openFailed': "Couldn't open the computer's window. Allow pop-ups for this page and try again.",
+  'settings.remote': 'Remote',
+  'settings.remoteKeepAwake': 'Keep the computer awake while connected remotely',
   'usage.title': 'Token usage',
   'usage.range': 'Time range',
   'usage.today': 'Today',
@@ -740,7 +779,7 @@ const en = {
   'cp.browserNoBrowser': 'No Google Chrome or Microsoft Edge found on this computer',
   'cp.browserNoPackage': 'Playwright MCP is not installed with this app',
   'cp.dailyTokenLimit': 'Daily token limit (0 = none)',
-  'cp.maxToolRounds': 'Tool rounds per turn',
+  'cp.maxToolRounds': 'Tool rounds per turn (0 = none)',
   'add.meteredChat': 'Billed per token by the provider, to your own API key.',
   'billing.metered': 'API',
   'billing.meteredTitle': 'Billed per token',
@@ -803,6 +842,43 @@ const zh: Record<Key, string> = {
   'sidebar.pending': '{n} 个请求等待你审批',
   'sidebar.newInProject': '在 {name} 中新建群聊',
   'sidebar.usage': '用量',
+  'sidebar.remote': '远程',
+  'sidebar.computers': '远程',
+  'remote.title': '远程',
+  'remote.unavailable': '此版本未配置远程服务器',
+  'remote.relayOffline': '无法连接远程服务器',
+  'remote.add': '添加',
+  'remote.tabPhone': '手机扫码',
+  'remote.tabCode': '验证码',
+  'remote.expires': '{time} 后过期',
+  'remote.expired': '已过期',
+  'remote.newCode': '重新生成',
+  'remote.request': '{name} 请求连接',
+  'remote.allow': '允许',
+  'remote.deny': '拒绝',
+  'remote.devices': '可以控制这台电脑的设备',
+  'remote.computers': '本机可以控制的电脑',
+  'remote.computersNote': '在要控制的电脑上打开「远程 › 控制这台电脑 › 添加 › 验证码」，把那里显示的验证码填到这里。',
+  'remote.revoke': '撤销访问',
+  'remote.revokeTitle': '撤销「{name}」的访问？',
+  'remote.online': '在线',
+  'remote.lastSeen': '上次连接 {time}',
+  'remote.neverSeen': '离线',
+  'remote.rename': '重命名',
+  'remote.remove': '移除',
+  'remote.removeTitle': '移除「{name}」？',
+  'remote.name': '名称',
+  'remote.save': '保存',
+  'remote.viewDevices': '控制这台电脑',
+  'remote.viewComputers': '控制其他电脑',
+  'remote.connect': '连接',
+  'remote.joinConnecting': '正在连接…',
+  'remote.joinConfirming': '等待对方允许…',
+  'remote.connecting': '连接中',
+  'remote.open': '打开',
+  'remote.openFailed': '无法打开这台电脑的窗口。请允许此页面弹出窗口后重试。',
+  'settings.remote': '远程',
+  'settings.remoteKeepAwake': '远程连接时防止电脑睡眠',
   'usage.title': 'Token 用量',
   'usage.range': '时间范围',
   'usage.today': '今天',
@@ -1473,7 +1549,7 @@ const zh: Record<Key, string> = {
   'cp.browserNoBrowser': '这台电脑上没有找到 Google Chrome 或 Microsoft Edge',
   'cp.browserNoPackage': '这个版本没有带 Playwright MCP',
   'cp.dailyTokenLimit': '每日 token 上限（0 为不限）',
-  'cp.maxToolRounds': '每轮工具调用次数上限',
+  'cp.maxToolRounds': '每回合工具调用轮数上限（0 为不限）',
   'add.meteredChat': '由供应商按 token 计费，使用你自己的 API Key。',
   'billing.metered': '按量',
   'billing.meteredTitle': '按 token 计费',
@@ -1498,7 +1574,7 @@ interface Prefs {
   /** Your name as this app shows it; empty = the default "You". Display only: agents never see it. */
   userName: string;
 }
-export const USER_NAME_MAX = 40;
+export const USER_NAME_MAX = UI_USER_NAME_MAX;
 const DEFAULT_PREFS: Prefs = { lang: 'en', theme: 'system', palette: 'default', userName: '' };
 
 function loadPrefs(): Prefs {
@@ -1550,6 +1626,13 @@ interface PrefsContext extends Prefs {
   setUserAvatar: (dataUrl: string | null) => boolean;
   /** Whether the dark tone is in effect (explicit choice or the system setting). */
   dark: boolean;
+  /** Saves changes made here on the computer through `write` (null: not connected). */
+  syncWith: (write: ((p: UiPrefs) => Promise<unknown>) | null) => void;
+  /**
+   * Takes the computer's preferences unless a change made here is still being saved. null = the computer has none
+   * yet: with `seed`, this window's are saved there.
+   */
+  adoptShared: (p: UiPrefs | null, seed: boolean) => void;
 }
 
 const darkQuery = (): MediaQueryList | null =>
@@ -1579,6 +1662,74 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
   const [userAvatar, setAvatarState] = useState<string | null>(loadAvatar);
   const systemDark = useSystemDark();
   const dark = prefs.theme === 'dark' || (prefs.theme === 'system' && systemDark);
+  const writer = useRef<((p: UiPrefs) => Promise<unknown>) | null>(null);
+  // A change made here that the computer does not have yet; `edits` tells a newer change from the one being saved.
+  const dirty = useRef(false);
+  const edits = useRef(0);
+  const edited = () => {
+    dirty.current = true;
+    edits.current++;
+  };
+  const latest = useRef<UiPrefs>({ ...prefs, userAvatar });
+  latest.current = { ...prefs, userAvatar };
+  // One write at a time, of what is current when it starts; anything asked for meanwhile goes after it.
+  const writing = useRef(false);
+  const again = useRef(false);
+  const flush = useRef(() => {});
+  flush.current = () => {
+    const write = writer.current;
+    if (!dirty.current || !write) return;
+    if (writing.current) {
+      again.current = true;
+      return;
+    }
+    writing.current = true;
+    again.current = false;
+    const sent = edits.current;
+    // Kept as a change to send until the computer has it: a failed write is sent again when the computer answers next.
+    const done = (ok: boolean) => {
+      writing.current = false;
+      if (ok && sent === edits.current) dirty.current = false;
+      if (again.current) flush.current();
+    };
+    void write(latest.current).then(
+      () => done(true),
+      () => done(false),
+    );
+  };
+  useEffect(() => {
+    if (!dirty.current || !writer.current) return;
+    const timer = setTimeout(() => flush.current(), 300);
+    return () => clearTimeout(timer);
+  }, [prefs, userAvatar]);
+  const syncWith = useCallback((write: ((p: UiPrefs) => Promise<unknown>) | null) => {
+    writer.current = write;
+    flush.current();
+  }, []);
+  const adoptShared = useCallback((p: UiPrefs | null, seed: boolean) => {
+    if (!p && seed) dirty.current = true;
+    if (!p || dirty.current) {
+      flush.current();
+      return;
+    }
+    const next: Prefs = {
+      lang: p.lang === 'zh' ? 'zh' : 'en',
+      theme: p.theme === 'light' || p.theme === 'dark' ? p.theme : 'system',
+      palette: isPaletteId(p.palette) ? p.palette : DEFAULT_PREFS.palette,
+      userName: p.userName.slice(0, USER_NAME_MAX),
+    };
+    setPrefs((cur) =>
+      cur.lang === next.lang && cur.theme === next.theme && cur.palette === next.palette && cur.userName === next.userName ? cur : next,
+    );
+    const avatar = isAgentAvatar(p.userAvatar) ? p.userAvatar : null;
+    setAvatarState(avatar);
+    try {
+      if (avatar) localStorage.setItem(AVATAR_KEY, avatar);
+      else localStorage.removeItem(AVATAR_KEY);
+    } catch {
+      // only the copy for the first paint
+    }
+  }, []);
   // Layout effect: apply colors before paint so switching (and first load) does not flash the default palette.
   useLayoutEffect(() => {
     savePrefs(prefs);
@@ -1597,10 +1748,22 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
       dark,
       locale: prefs.lang === 'zh' ? 'zh-CN' : 'en-US',
       t: (key, vars) => translate(prefs.lang, key, vars),
-      setLang: (lang) => setPrefs((p) => ({ ...p, lang })),
-      setTheme: (theme) => setPrefs((p) => ({ ...p, theme })),
-      setPalette: (palette) => setPrefs((p) => ({ ...p, palette })),
-      setUserName: (userName) => setPrefs((p) => ({ ...p, userName: userName.slice(0, USER_NAME_MAX) })),
+      setLang: (lang) => {
+        edited();
+        setPrefs((p) => ({ ...p, lang }));
+      },
+      setTheme: (theme) => {
+        edited();
+        setPrefs((p) => ({ ...p, theme }));
+      },
+      setPalette: (palette) => {
+        edited();
+        setPrefs((p) => ({ ...p, palette }));
+      },
+      setUserName: (userName) => {
+        edited();
+        setPrefs((p) => ({ ...p, userName: userName.slice(0, USER_NAME_MAX) }));
+      },
       userLabel: prefs.userName.trim() || translate(prefs.lang, 'common.you'),
       userAvatar,
       setUserAvatar: (dataUrl) => {
@@ -1608,13 +1771,17 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
           if (dataUrl) localStorage.setItem(AVATAR_KEY, dataUrl);
           else localStorage.removeItem(AVATAR_KEY);
         } catch {
-          return false;
+          // Without the copy here it still lives on the computer.
+          if (!writer.current) return false;
         }
+        edited();
         setAvatarState(dataUrl);
         return true;
       },
+      syncWith,
+      adoptShared,
     }),
-    [prefs, dark, userAvatar],
+    [prefs, dark, userAvatar, syncWith, adoptShared],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

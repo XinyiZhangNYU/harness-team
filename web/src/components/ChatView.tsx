@@ -8,7 +8,7 @@ import { Composer } from './Composer.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
 import { MessageItem } from './MessageItem.tsx';
-import { ActivityGroup } from './RuntimeEvents.tsx';
+import { ActivityGroup, foldsIntoGroup } from './RuntimeEvents.tsx';
 import { RUNTIME_NAME } from './RuntimeBadge.tsx';
 import { ChangedFiles, collectTurnChanges } from './ChangedFiles.tsx';
 import { expandedFrom, type SeqRange, windowStart } from '../message-window.ts';
@@ -83,12 +83,13 @@ function groupRows(messages: Message[]): Row[] {
     run = [];
   };
   for (const m of messages) {
-    if (m.kind === 'activity' && (run.length === 0 || run[0]!.senderId === m.senderId)) {
+    const fold = foldsIntoGroup(m);
+    if (fold && (run.length === 0 || run[0]!.senderId === m.senderId)) {
       run.push(m);
       continue;
     }
     flush();
-    if (m.kind === 'activity') run.push(m);
+    if (fold) run.push(m);
     else rows.push({ kind: 'one', message: m });
   }
   flush();

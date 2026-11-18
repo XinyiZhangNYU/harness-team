@@ -18,9 +18,13 @@ import {
 import { api } from '../api.ts';
 import { useLocalized, useT, type TFunc } from '../i18n.tsx';
 import { compactNumber } from '../format.ts';
+import { remoteHost } from '../remote-host.ts';
 import { Dialog, errorText } from './Dialog.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
+
+/** On another device the computer refuses changes to providers and their keys: shown there, not edited. */
+const readOnly = () => !!remoteHost();
 
 // ---- shared state ----
 
@@ -105,9 +109,11 @@ export function useProviderPage(view: ProviderView | null, onView: (v: ProviderV
       <button type="button" className="push-left" disabled={busy} onClick={back}>
         {t('common.back')}
       </button>
-      <button type="submit" form="chat-provider-form" className="primary" disabled={busy}>
-        {busy ? t('common.saving') : view.kind === 'new' ? t('common.create') : t('common.save')}
-      </button>
+      {!readOnly() && (
+        <button type="submit" form="chat-provider-form" className="primary" disabled={busy}>
+          {busy ? t('common.saving') : view.kind === 'new' ? t('common.create') : t('common.save')}
+        </button>
+      )}
     </>
   );
   const body = !data ? (
@@ -176,6 +182,7 @@ function ProviderList(props: { data: ChatProvidersResponse; onOpen: (id: string)
           })}
         </ul>
       )}
+      {!readOnly() && (
       <div className="field">
         <span className="field-label">{t('cp.addProvider')}</span>
         <div className="preset-grid">
@@ -189,6 +196,7 @@ function ProviderList(props: { data: ChatProvidersResponse; onOpen: (id: string)
           </button>
         </div>
       </div>
+      )}
     </div>
   );
 }
@@ -296,11 +304,13 @@ function ProviderForm(props: {
   }
 
   const listed = new Set(p?.models.map((m) => m.id) ?? []);
-  const unlisted = check?.models.filter((id) => !listed.has(id)) ?? [];
+  const available = check?.listed ? check.models : (props.preset?.models ?? []);
+  const unlisted = available.filter((id) => !listed.has(id));
 
   return (
     <>
       <form id="chat-provider-form" className="form" noValidate onSubmit={(e) => void save(e)}>
+        <fieldset className="form-lock" disabled={readOnly()}>
         <div className="field-row">
           <div className="field">
             <label className="field-label" htmlFor="cp-label">
@@ -382,6 +392,7 @@ function ProviderForm(props: {
           <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
           <span>{t('cp.enabled')}</span>
         </label>
+        </fieldset>
         {result && <div className={result.ok ? 'ok-text' : 'error-text'}>{result.text}</div>}
       </form>
 
@@ -390,9 +401,11 @@ function ProviderForm(props: {
           <div className="field">
             <div className="field-head">
               <span className="field-label">{t('cp.models')}</span>
-              <button type="button" disabled={checking} onClick={() => void runCheck()}>
-                {checking ? t('cp.checking') : t('cp.check')}
-              </button>
+              {!readOnly() && (
+                <button type="button" disabled={checking} onClick={() => void runCheck()}>
+                  {checking ? t('cp.checking') : t('cp.check')}
+                </button>
+              )}
             </div>
             {check && (
               <div className={check.ok ? 'ok-text' : 'error-text'}>
@@ -402,7 +415,7 @@ function ProviderForm(props: {
             <ul className="model-list">
               {p.models.map((m) => (
                 <li key={m.id}>
-                  <input type="checkbox" aria-label={t('cp.enabled')} checked={m.enabled} onChange={(e) => void toggleModel(m, e.target.checked)} />
+                  <input type="checkbox" aria-label={t('cp.enabled')} checked={m.enabled} disabled={readOnly()} onChange={(e) => void toggleModel(m, e.target.checked)} />
                   <button type="button" className="link model-name" onClick={() => props.onModel(m.id)}>
                     {modelName(m)}
                   </button>
@@ -422,6 +435,7 @@ function ProviderForm(props: {
                 </li>
               ))}
             </ul>
+            {!readOnly() && (
             <div className="input-group">
               <input
                 className="mono"
@@ -441,7 +455,8 @@ function ProviderForm(props: {
                 {t('common.add')}
               </button>
             </div>
-            {unlisted.length > 0 && (
+            )}
+            {unlisted.length > 0 && !readOnly() && (
               <details className="sessions">
                 <summary>{t(check?.listed ? 'cp.fromList' : 'cp.fromPreset', { n: unlisted.length })}</summary>
                 <ul className="model-list">
@@ -457,11 +472,13 @@ function ProviderForm(props: {
               </details>
             )}
           </div>
-          <div>
-            <button type="button" className="danger-outline" onClick={() => setDeleting(true)}>
-              {t('cp.deleteProvider')}
-            </button>
-          </div>
+          {!readOnly() && (
+            <div>
+              <button type="button" className="danger-outline" onClick={() => setDeleting(true)}>
+                {t('cp.deleteProvider')}
+              </button>
+            </div>
+          )}
           {deleting && (
             <ConfirmAction
               title={t('cp.deleteProviderTitle', { name: p.label })}
@@ -734,6 +751,7 @@ function ModelForm(props: { provider: ChatProvider; model: ChatModel; onBusy: (b
   return (
     <>
       <form id="chat-provider-form" className="form" noValidate onSubmit={(e) => void save(e)}>
+        <fieldset className="form-lock" disabled={readOnly()}>
         {text('displayName', t('cp.displayName'))}
         {check('enabled')}
         <div className="field-row">
@@ -766,8 +784,10 @@ function ModelForm(props: { provider: ChatProvider; model: ChatModel; onBusy: (b
             {price('priceCacheWrite')}
           </div>
         </div>
+        </fieldset>
         {result && <div className={result.ok ? 'ok-text' : 'error-text'}>{result.text}</div>}
       </form>
+      {!readOnly() && (
       <div className="button-row">
         <button type="button" disabled={!m.manual.length} onClick={() => void resetAll()}>
           {t('cp.resetRecommended')}
@@ -797,6 +817,7 @@ function ModelForm(props: { provider: ChatProvider; model: ChatModel; onBusy: (b
           {t('cp.removeModel')}
         </button>
       </div>
+      )}
       {test && (
         <div className={test.ok ? 'test-result' : 'error-text'}>
           {test.ok ? (
@@ -1030,7 +1051,7 @@ export function ChatSettingsFields(props: { value: ChatMemberSettings; model: Ch
             id="chat-rounds"
             inputMode="numeric"
             value={String(v.maxToolRounds)}
-            onChange={(e) => props.onChange({ ...v, maxToolRounds: Math.min(200, Math.max(1, Math.floor(Number(e.target.value) || 1))) })}
+            onChange={(e) => props.onChange({ ...v, maxToolRounds: Math.min(200, Math.max(0, Math.floor(Number(e.target.value) || 0))) })}
           />
         </div>
       </div>

@@ -18,9 +18,20 @@ const { editorArgs, findEditors, looksLikeText } = require('./editors.cjs');
 const { readState, restoreBounds, writeState } = require('./window-state.cjs');
 const { keepAwakeWanted, readPrefs, writePrefs } = require('./prefs.cjs');
 const { createUpdater, launchInstaller } = require('./updater.cjs');
+/** Updates from the private repository of development builds (github-signin.cjs); a build without that file updates
+ *  from public releases only. */
+const devSignIn = (() => {
+  try {
+    return require('./github-signin.cjs');
+  } catch {
+    return null;
+  }
+})();
 const { PAGE_COMMANDS, REPO_URL, secondLaunchNotice, cleanMenuState, diagnosticsText, emptyMenuState, isSettingsKey, menuTemplate, osLabel } = require('./menu.cjs');
 
 const PREFERRED_PORT = 4317;
+/** The relay installed builds use for remote access (HT_REMOTE_RELAY overrides it; development runs use none unless set). */
+const DEFAULT_REMOTE_RELAY = 'wss://harness-team.com';
 const SHUTDOWN_TIMEOUT_MS = 15_000;
 const ATTENTION_POLL_MS = 3_000;
 /** In-app updates: the installed Windows app only (the installer is the NSIS Setup of each release). */
@@ -42,6 +53,39 @@ const ATTACH_MAX = 20 * 1024 * 1024;
 /** Same folder, as the platform's default file system compares names. */
 const samePath = (a, b) => (process.platform === 'win32' || process.platform === 'darwin' ? a.toLowerCase() === b.toLowerCase() : a === b);
 const DATA_DIR = process.env.HT_DATA_DIR || path.join(app.getPath('userData'), 'data');
+const REMOTE_RELAY = (process.env.HT_REMOTE_RELAY || (app.isPackaged ? DEFAULT_REMOTE_RELAY : '')).trim().replace(/\/+$/, '');
+/** Origin of the page that shows another computer (the server's HT_REMOTE_APP, by default the relay's own site). */
+const REMOTE_APP_ORIGIN = (() => {
+  if (!REMOTE_RELAY) return null;
+  try {
+    return new URL(process.env.HT_REMOTE_APP || `${REMOTE_RELAY.replace(/^ws/, 'http')}/`).origin;
+  } catch {
+    return null;
+  }
+})();
+
+/** shared/remote-client.ts computerLabel / computerOrigin (kept in step). */
+function computerLabel(desktopId) {
+  const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
+  let out = '';
+  let value = 0;
+  let bits = 0;
+  for (const byte of Buffer.from(desktopId, 'utf8')) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += B32[(value >>> bits) & 31];
+    }
+    value &= (1 << bits) - 1;
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+function computerOrigin(siteUrl, desktopId) {
+  const u = new URL(siteUrl);
+  return /^(\d{1,3}\.){3}\d{1,3}$|^\[/.test(u.hostname) ? u.origin : `${u.protocol}//${computerLabel(desktopId)}.${u.host}`;
+}
 
 // One window at a time. A second launch focuses the running window; one that asked for another data folder is also
 // told that it was not opened (macOS `open` without -n reuses the running app and starts no second process at all).
@@ -112,6 +156,8 @@ function main() {
         currentVersion: app.getVersion(),
         dir: path.join(app.getPath('userData'), 'updates'),
         fetch: (url, init) => net.fetch(url, init),
+        token: devSignIn ? () => devSignIn.githubToken() : undefined,
+        redirectOf: devSignIn ? (url, headers) => devSignIn.redirectOf(net, url, headers) : undefined,
         log: (s) => log.write(s),
         onState: (s) => {
           if (win && !win.isDestroyed()) win.webContents.send('ht:update', s);
@@ -197,7 +243,7 @@ function main() {
         stdio: 'pipe',
         serviceName: 'Harness Team Core',
         // Language of Core's startup error, which the dialog below shows.
-        env: { ...process.env, HT_LANG: lang() },
+        env: { ...process.env, ...(REMOTE_RELAY ? { HT_REMOTE_RELAY: REMOTE_RELAY } : {}), HT_LANG: lang() },
       });
       let stderr = '';
       let settled = false;
@@ -255,6 +301,79 @@ function main() {
     writeState(windowStateFile, win.getNormalBounds(), win.isMaximized());
   }
 
+  /**
+   * Remote → Computers opens another computer's page (`<label>.<relay site>/?c=<id>#import=…`, shared/remote-client.ts
+   * computerOrigin) in a window of its own.
+   */
+  function isComputerPage(url) {
+    if (!REMOTE_APP_ORIGIN) return false;
+    try {
+      const u = new URL(url);
+      const id = u.searchParams.get('c');
+      return !!id && u.pathname === '/' && u.origin === computerOrigin(REMOTE_APP_ORIGIN, id);
+    } catch {
+      return false;
+    }
+  }
+
+  const computerWindows = new Map();
+  function openComputerWindow(url) {
+    const id = new URL(url).searchParams.get('c');
+    const open = computerWindows.get(id);
+    if (open && !open.isDestroyed()) {
+      if (open.isMinimized()) open.restore();
+      open.focus();
+      return;
+    }
+    const pageOrigin = new URL(url).origin;
+    // Another computer's UI: no preload (none of this computer's desktop features), sandboxed like a browser tab.
+    const w = new BrowserWindow({
+      width: 1280,
+      height: 840,
+      title: 'Harness Team',
+      icon: path.join(__dirname, '..', 'icons', 'icon-256.png'),
+      autoHideMenuBar: true,
+      // A session of its own per computer (in memory): its pages share nothing with another computer's.
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, partition: `remote-${id}` },
+    });
+    computerWindows.set(id, w);
+    w.on('closed', () => {
+      if (computerWindows.get(id) === w) computerWindows.delete(id);
+    });
+    // That computer's page may not open anything on this one by itself: each link asks first (one question at a time).
+    let asking = false;
+    const askOpen = (u) => {
+      if (asking || !/^https?:\/\//i.test(u) || u.startsWith(pageOrigin + '/')) return;
+      asking = true;
+      void dialog
+        .showMessageBox(w, {
+          type: 'question',
+          buttons: [tr('打开', 'Open'), tr('取消', 'Cancel')],
+          defaultId: 1,
+          cancelId: 1,
+          message: tr('在浏览器中打开这个链接？', 'Open this link in your browser?'),
+          detail: u.length > 2000 ? `${u.slice(0, 2000)}…` : u,
+        })
+        .then((r) => {
+          if (r.response === 0) void shell.openExternal(u);
+        })
+        .catch(() => {})
+        .finally(() => {
+          asking = false;
+        });
+    };
+    w.webContents.setWindowOpenHandler(({ url: u }) => {
+      askOpen(u);
+      return { action: 'deny' };
+    });
+    w.webContents.on('will-navigate', (e, u) => {
+      if (u.startsWith(pageOrigin + '/')) return;
+      e.preventDefault();
+      askOpen(u);
+    });
+    void w.loadURL(url);
+  }
+
   function createWindow() {
     const origin = new URL(info.url).origin;
     const saved = restoreBounds(readState(windowStateFile), screen.getAllDisplays().map((d) => d.workArea));
@@ -287,7 +406,8 @@ function main() {
     for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, saveSoon);
     // Links in chat open in the user's browser; the window itself never leaves the local UI.
     win.webContents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url) && !url.startsWith(origin + '/')) void shell.openExternal(url);
+      if (isComputerPage(url)) openComputerWindow(url);
+      else if (/^https?:\/\//i.test(url) && !url.startsWith(origin + '/')) void shell.openExternal(url);
       return { action: 'deny' };
     });
     // The UI is one page: a link in a message that points back at the server (`/api/…`) must not replace it either.
@@ -638,6 +758,19 @@ function main() {
       setKeepAwake(lastAttention ? keepAwakeWanted(prefs, lastAttention) : false);
       return prefs.keepAwake;
     });
+    // Settings → remote: keep the computer awake while a paired device is connected (on unless turned off).
+    ipcMain.removeHandler('ht:remote-keep-awake-get');
+    ipcMain.handle('ht:remote-keep-awake-get', (event) => (fromPage(event) && prefs ? prefs.remoteKeepAwake : null));
+    ipcMain.removeHandler('ht:remote-keep-awake-set');
+    ipcMain.handle('ht:remote-keep-awake-set', (event, on) => {
+      if (!fromPage(event) || !prefs || typeof on !== 'boolean') return null;
+      const next = { ...prefs, remoteKeepAwake: on };
+      if (!writePrefs(prefsFile, next)) return prefs.remoteKeepAwake;
+      prefs = next;
+      log.write(`[shell] keep awake while a device is connected remotely: ${on ? 'on' : 'off'}`);
+      setKeepAwake(lastAttention ? keepAwakeWanted(prefs, lastAttention) : false);
+      return prefs.remoteKeepAwake;
+    });
     // Settings → updates: scheduled checks that download a found update (on unless turned off).
     ipcMain.removeHandler('ht:auto-update-get');
     ipcMain.handle('ht:auto-update-get', (event) => (fromPage(event) && updater && prefs ? prefs.autoUpdate : null));
@@ -733,11 +866,11 @@ function main() {
   function setKeepAwake(on) {
     if (on && keepAwakeId === null) {
       keepAwakeId = powerSaveBlocker.start('prevent-app-suspension');
-      log.write('[shell] members are working: keeping the computer awake');
+      log.write('[shell] members are working or a device is connected: keeping the computer awake');
     } else if (!on && keepAwakeId !== null) {
       powerSaveBlocker.stop(keepAwakeId);
       keepAwakeId = null;
-      log.write('[shell] no member is working: the computer may sleep again');
+      log.write('[shell] no member is working and no device is connected: the computer may sleep again');
     }
   }
 

@@ -49,6 +49,10 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   getKeepAwake: () => ipcRenderer.invoke('ht:keep-awake-get'),
   /** @param {boolean} on @returns {Promise<boolean | null>} the choice now in effect */
   setKeepAwake: (on) => ipcRenderer.invoke('ht:keep-awake-set', on === true),
+  /** Settings → remote: keep the computer awake while a paired device is connected (on by default). */
+  getRemoteKeepAwake: () => ipcRenderer.invoke('ht:remote-keep-awake-get'),
+  /** @param {boolean} on @returns {Promise<boolean | null>} the choice now in effect */
+  setRemoteKeepAwake: (on) => ipcRenderer.invoke('ht:remote-keep-awake-set', on === true),
   /** Settings → automatic updates: the saved choice (on by default; null where the shell does not update itself). */
   getAutoUpdate: () => ipcRenderer.invoke('ht:auto-update-get'),
   /** @param {boolean} on @returns {Promise<boolean | null>} the choice now in effect */

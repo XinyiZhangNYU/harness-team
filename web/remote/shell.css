@@ -1,0 +1,484 @@
+/* Phone shell. Only `.rs-` classes and `html.rs-page`, so nothing leaks into the computer's UI loaded in computer mode. */
+
+.rs-screen {
+  --rs-bg: #f5f5f7;
+  --rs-card: #ffffff;
+  --rs-fg: #1b1b1f;
+  --rs-muted: #6b6b74;
+  --rs-border: #e6e6e9;
+  --rs-accent: #4f46e5;
+  --rs-accent-text: #ffffff;
+  --rs-green: #16a34a;
+  --rs-red: #dc2626;
+  --rs-amber: #d97706;
+  --rs-press: rgba(0, 0, 0, 0.05);
+  --rs-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 1px 1px rgba(0, 0, 0, 0.03);
+}
+
+@media (prefers-color-scheme: dark) {
+  .rs-screen {
+    --rs-bg: #111113;
+    --rs-card: #1c1c20;
+    --rs-fg: #ececf0;
+    --rs-muted: #8f8f98;
+    --rs-border: #2a2a30;
+    --rs-accent: #7c74ff;
+    --rs-accent-text: #111113;
+    --rs-green: #22c55e;
+    --rs-red: #f87171;
+    --rs-amber: #fbbf24;
+    --rs-press: rgba(255, 255, 255, 0.06);
+    --rs-shadow: none;
+  }
+}
+
+html.rs-page,
+html.rs-page body {
+  margin: 0;
+  height: 100%;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.rs-screen {
+  box-sizing: border-box;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--rs-bg);
+  color: var(--rs-fg);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', Roboto, sans-serif;
+  font-size: 16px;
+  line-height: 1.4;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+.rs-screen *,
+.rs-screen *::before,
+.rs-screen *::after {
+  box-sizing: border-box;
+}
+
+.rs-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+}
+
+.rs-frame {
+  position: fixed;
+  top: env(safe-area-inset-top);
+  right: env(safe-area-inset-right);
+  bottom: env(safe-area-inset-bottom);
+  left: env(safe-area-inset-left);
+  width: calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right));
+  height: calc(100% - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  border: 0;
+}
+
+.rs-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 56px;
+  padding: 8px 16px;
+}
+
+.rs-bar h1 {
+  flex: 1;
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-logo {
+  width: 28px;
+  height: 28px;
+}
+
+.rs-back {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-left: -10px;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  color: var(--rs-fg);
+  cursor: pointer;
+}
+
+.rs-back:active,
+.rs-more:active {
+  background: var(--rs-press);
+}
+
+.rs-pill {
+  border: 1px solid var(--rs-border);
+  border-radius: 999px;
+  background: var(--rs-card);
+  color: var(--rs-fg);
+  font: inherit;
+  font-size: 14px;
+  padding: 6px 14px;
+  cursor: pointer;
+}
+
+.rs-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 4px 16px 24px;
+}
+
+.rs-center {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding-bottom: 15vh;
+}
+
+.rs-section {
+  margin: 12px 4px 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--rs-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.rs-list {
+  list-style: none;
+  margin: 0 0 20px;
+  padding: 0;
+  border-radius: 16px;
+  background: var(--rs-card);
+  box-shadow: var(--rs-shadow);
+  overflow: hidden;
+}
+
+.rs-list:empty {
+  display: none;
+}
+
+.rs-row {
+  display: flex;
+  align-items: center;
+}
+
+.rs-row + .rs-row {
+  border-top: 1px solid var(--rs-border);
+}
+
+.rs-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 4px 14px 16px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.rs-row-main:active {
+  background: var(--rs-press);
+}
+
+.rs-row-main[aria-disabled='true'] {
+  opacity: 0.6;
+}
+
+.rs-pc {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--rs-bg);
+  color: var(--rs-fg);
+}
+
+.rs-row-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rs-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--rs-muted);
+}
+
+.rs-status i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--rs-muted);
+}
+
+.rs-online i {
+  background: var(--rs-green);
+}
+
+.rs-connecting i {
+  background: var(--rs-amber);
+}
+
+.rs-removed i {
+  background: var(--rs-red);
+}
+
+.rs-more {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-right: 6px;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  color: var(--rs-muted);
+  cursor: pointer;
+}
+
+.rs-primary,
+.rs-secondary,
+.rs-danger {
+  width: 100%;
+  min-height: 50px;
+  border-radius: 14px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rs-primary {
+  border: 0;
+  background: var(--rs-accent);
+  color: var(--rs-accent-text);
+}
+
+.rs-primary:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.rs-primary:not(:disabled):active {
+  filter: brightness(0.92);
+}
+
+.rs-secondary {
+  border: 1px solid var(--rs-border);
+  background: var(--rs-card);
+  color: var(--rs-fg);
+}
+
+.rs-danger {
+  border: 0;
+  background: var(--rs-card);
+  color: var(--rs-red);
+}
+
+.rs-center .rs-secondary {
+  width: auto;
+  min-width: 140px;
+  padding: 0 24px;
+  margin-top: 8px;
+}
+
+.rs-ios {
+  margin: 20px 8px 0;
+  font-size: 14px;
+  color: var(--rs-muted);
+  text-align: center;
+}
+
+.rs-code-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.rs-label {
+  margin-left: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--rs-muted);
+}
+
+.rs-code {
+  width: 100%;
+  height: 64px;
+  border: 1px solid var(--rs-border);
+  border-radius: 14px;
+  background: var(--rs-card);
+  color: var(--rs-fg);
+  font: inherit;
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 28px;
+  letter-spacing: 0.12em;
+  text-align: center;
+  outline: none;
+}
+
+.rs-code:focus {
+  border-color: var(--rs-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--rs-accent) 25%, transparent);
+}
+
+.rs-code::placeholder {
+  color: var(--rs-border);
+}
+
+.rs-state {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  margin-bottom: 16px;
+}
+
+.rs-busy,
+.rs-idle {
+  background: var(--rs-card);
+  color: var(--rs-muted);
+}
+
+.rs-ok {
+  background: color-mix(in srgb, var(--rs-green) 15%, transparent);
+  color: var(--rs-green);
+}
+
+.rs-err {
+  background: color-mix(in srgb, var(--rs-red) 14%, transparent);
+  color: var(--rs-red);
+}
+
+.rs-message {
+  margin: 0 0 12px;
+  font-size: 17px;
+  font-weight: 550;
+}
+
+.rs-spinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid var(--rs-border);
+  border-top-color: var(--rs-accent);
+  border-radius: 50%;
+  animation: rs-spin 0.9s linear infinite;
+}
+
+@keyframes rs-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.rs-sheet-back {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.rs-sheet {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 18px 16px calc(16px + env(safe-area-inset-bottom));
+  border-radius: 20px 20px 0 0;
+  background: var(--rs-bg);
+}
+
+.rs-sheet-title {
+  font-weight: 650;
+  text-align: center;
+}
+
+.rs-sheet-sub {
+  margin-bottom: 8px;
+  color: var(--rs-muted);
+  text-align: center;
+  font-size: 14px;
+}
+
+.rs-add {
+  margin-top: 4px;
+}
+
+.rs-scan-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.rs-scan-btn + .rs-code-form {
+  margin-top: 28px;
+}
+
+.rs-scan {
+  background: #000;
+  color: #fff;
+}
+
+.rs-scan .rs-back {
+  color: #fff;
+}
+
+.rs-scan-view {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+}
+
+.rs-scan-view video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.rs-scan-frame {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(68vw, 300px);
+  aspect-ratio: 1;
+  transform: translate(-50%, -55%);
+  border: 3px solid rgba(255, 255, 255, 0.9);
+  border-radius: 24px;
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.45);
+}

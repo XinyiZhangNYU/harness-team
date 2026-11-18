@@ -428,6 +428,9 @@ export class Core {
   recover(): void {
     const res = this.store.recoverAfterRestart();
     const notified = new Set<string>();
+    // A member runs one turn at a time in a chat, so it gets one "continue" there, however many messages that turn took.
+    const resumable = new Set<string>();
+    const resumeOnce = (roomId: string, agentIds: string[]) => agentIds.filter((id) => !resumable.has(`${roomId}\u0000${id}`) && !!resumable.add(`${roomId}\u0000${id}`));
     // "Outcome unknown" first: a request that was in flight may have changed files, which matters more than the
     // fact that a partial reply or tool activity was cut off (one notice per request).
     const unknownByMessage = new Map<string, DeliveryInfo[]>();
@@ -440,13 +443,14 @@ export class Core {
         'When the app last stopped, this message had already been sent to {handles}, but the outcome is unknown (files may have changed). It is not sent again automatically; check the working folder before deciding whether to send it again.',
         { handles },
       );
+      const agentIds = resumeOnce(list[0]!.roomId, [...new Set(list.map((d) => d.agentId))]);
       this.store.insertMessage({
         roomId: list[0]!.roomId,
         kind: 'system',
         senderKind: 'system',
         senderId: 'system',
         body: zhText(unknown),
-        meta: { type: 'notice', notice: unknown, resume: { agentIds: [...new Set(list.map((d) => d.agentId))], state: 'pending' } },
+        meta: { type: 'notice', notice: unknown, ...(agentIds.length ? { resume: { agentIds, state: 'pending' as const } } : {}) },
         status: 'complete',
         replyTo: messageId,
       });
@@ -469,7 +473,9 @@ export class Core {
         meta: {
           type: 'notice',
           notice: CUT_OFF_NOTICE,
-          ...(m.senderKind === 'agent' && this.store.getAgent(m.senderId) ? { resume: { agentIds: [m.senderId], state: 'pending' as const } } : {}),
+          ...(m.senderKind === 'agent' && this.store.getAgent(m.senderId) && resumeOnce(m.roomId, [m.senderId]).length
+            ? { resume: { agentIds: [m.senderId], state: 'pending' as const } }
+            : {}),
         },
         status: 'complete',
         replyTo: m.id,

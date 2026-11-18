@@ -323,6 +323,21 @@ export type AvatarDefaultKind = (typeof AVATAR_DEFAULT_KINDS)[number];
 export type AvatarDefaultKey = AvatarDefaultKind | `chat:${string}`;
 /** Default avatar per runtime or model provider (data URLs, see AGENT_AVATAR_RE); a missing key = the letter mark. Display only. */
 export type AvatarDefaults = Partial<Record<AvatarDefaultKey, string>>;
+/**
+ * The user's own look of the app (language, theme, colors, name and picture), kept by the computer so every window
+ * and every paired device shows the same. Display only: agents never see the name or the picture.
+ */
+export interface UiPrefs {
+  lang: 'zh' | 'en';
+  theme: 'system' | 'light' | 'dark';
+  /** A palette id of the web UI (unknown ids fall back to the default there). */
+  palette: string;
+  /** Empty = the default "You". */
+  userName: string;
+  /** A data URL (see AGENT_AVATAR_RE), or null for the letter mark. */
+  userAvatar: string | null;
+}
+export const UI_USER_NAME_MAX = 40;
 export const isAvatarDefaultKind = (v: unknown): v is AvatarDefaultKind => (AVATAR_DEFAULT_KINDS as readonly unknown[]).includes(v);
 export const chatAvatarKey = (providerId: string): AvatarDefaultKey => `chat:${providerId}`;
 export const isAvatarDefaultKey = (v: unknown): v is AvatarDefaultKey =>
@@ -967,6 +982,51 @@ export interface RuntimeDescriptor {
   capabilities: RuntimeCapabilities;
 }
 
+// ---- Remote access ----
+
+export interface RemoteDevice {
+  id: string;
+  name: string;
+  /** e.g. 'ios', 'android', 'windows', 'mac', 'other'. */
+  platform: string;
+  addedAt: string;
+  lastSeenAt: string | null;
+  online: boolean;
+}
+
+/** Another computer this one connects to (paired with its code). */
+export interface RemoteComputer {
+  desktopId: string;
+  name: string;
+  addedAt: string;
+  /** While the list is being watched (the Remote dialog is open); null otherwise. */
+  state: 'connecting' | 'offline' | 'online' | 'removed' | null;
+}
+
+export interface RemoteState {
+  /** False when this build has no relay configured. */
+  available: boolean;
+  relay: 'off' | 'connecting' | 'online' | 'offline';
+  desktopName: string;
+  devices: RemoteDevice[];
+  /** Open pairing (the code itself only comes back from POST /api/remote/pairing). */
+  pairing: null | { expiresAt: string; request: null | { id: string; name: string; platform: string } };
+  /** Computers this one connects to. */
+  computers: RemoteComputer[];
+  /** Connecting to another computer with its code: reaching it, then waiting for the user there to allow it. */
+  joining: null | 'connecting' | 'confirming';
+  /** Why the last attempt to connect to a computer failed (cleared by the next). */
+  joinError: { en: string; zh: string } | null;
+}
+
+export interface RemotePairing {
+  /** 8 symbols, shown as XXXX-XXXX. */
+  code: string;
+  /** Phone link carried by the QR code. */
+  url: string;
+  expiresAt: string;
+}
+
 // ---- WebSocket server -> client events ----
 
 export type ServerEvent =
@@ -1007,7 +1067,11 @@ export type ServerEvent =
   /** The installed runtimes were detected again (Check again in the add-member form). */
   | { type: 'runtimes.updated'; eventSeq: number; runtimes: RuntimeDescriptor[] }
   /** A harness reported how much of its plan is used. */
-  | { type: 'plan-usage.updated'; eventSeq: number; usage: PlanUsage };
+  | { type: 'plan-usage.updated'; eventSeq: number; usage: PlanUsage }
+  /** Remote access changed: devices, their connections, the relay connection or pairing. */
+  | { type: 'remote.updated'; eventSeq: number; remote: RemoteState }
+  /** The user's language, theme, colors, name or picture changed (in any window or on a paired device). */
+  | { type: 'ui-prefs.updated'; eventSeq: number; prefs: UiPrefs };
 
 /** Distributes Omit over a union so each event variant keeps its own fields. */
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -1307,10 +1371,10 @@ export interface ChatMemberSettings {
   browser: boolean;
   /** Tokens (all kinds) this member may use per local day; 0 = no limit. */
   dailyTokenLimit: number;
-  /** Tool rounds per turn before the turn stops. */
+  /** Tool rounds per turn before the turn stops; 0 = no limit. */
   maxToolRounds: number;
 }
-export const DEFAULT_CHAT_MEMBER: ChatMemberSettings = { projectTools: false, webSearch: false, webFetch: false, browser: false, dailyTokenLimit: 2_000_000, maxToolRounds: 20 };
+export const DEFAULT_CHAT_MEMBER: ChatMemberSettings = { projectTools: false, webSearch: false, webFetch: false, browser: false, dailyTokenLimit: 2_000_000, maxToolRounds: 100 };
 
 /** USD per 1M tokens. */
 export interface ChatModelPrice {

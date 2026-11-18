@@ -18,6 +18,8 @@ interface Entry {
   command: string;
   /** When it was started (ms since epoch). */
   startedAt: number;
+  /** What the OS reported for it right after it started, when it could be asked: matched exactly later. */
+  os?: ProcessInfo;
 }
 
 export interface ProcessInfo {
@@ -25,24 +27,40 @@ export interface ProcessInfo {
   startedAt: number;
   /** Executable path or name. */
   exe: string;
+  /** The start time is to the millisecond (Windows), not whole seconds (`ps`). */
+  exact?: boolean;
 }
 
 /** A process counts as the one recorded only when its executable and start time match (pids are reused). */
 const START_SLACK_MS = 10_000;
+/** The same, against the start time the OS reported for it (`ps` gives whole seconds; Windows, milliseconds). */
+const OS_START_SLACK_MS = 2_000;
+const OS_START_SLACK_EXACT_MS = 1;
 
 export class ChildProcessFile implements ChildProcessTracker {
   private readonly file: string;
   private entries: Entry[];
 
-  constructor(dataDir: string) {
+  private readonly probe: (pids: number[]) => Promise<Map<number, ProcessInfo>>;
+
+  /** `probe` is replaced by tests. */
+  constructor(dataDir: string, probe: (pids: number[]) => Promise<Map<number, ProcessInfo>> = processInfo) {
     this.file = join(dataDir, 'child-processes.json');
+    this.probe = probe;
     this.entries = this.read();
   }
 
   private read(): Entry[] {
     try {
       const v = JSON.parse(readFileSync(this.file, 'utf8'));
-      return Array.isArray(v) ? v.filter((e) => Number.isInteger(e?.pid) && typeof e.command === 'string' && typeof e.startedAt === 'number') : [];
+      return Array.isArray(v)
+        ? v
+            .filter((e) => Number.isInteger(e?.pid) && typeof e.command === 'string' && typeof e.startedAt === 'number')
+            .map((e): Entry => {
+              const os = e.os && typeof e.os.exe === 'string' && typeof e.os.startedAt === 'number' ? { exe: e.os.exe, startedAt: e.os.startedAt, ...(e.os.exact === true ? { exact: true } : {}) } : undefined;
+              return { pid: e.pid, command: e.command, startedAt: e.startedAt, ...(os ? { os } : {}) };
+            })
+        : [];
     } catch {
       return [];
     }
@@ -59,8 +77,18 @@ export class ChildProcessFile implements ChildProcessTracker {
   }
 
   add(pid: number, command: string): void {
-    this.entries = [...this.entries.filter((e) => e.pid !== pid), { pid, command, startedAt: Date.now() }];
+    const entry: Entry = { pid, command, startedAt: Date.now() };
+    this.entries = [...this.entries.filter((e) => e.pid !== pid), entry];
     this.write();
+    // The OS's own start time and executable for it, so a later run tells it apart from a process given the same pid.
+    void this.probe([pid])
+      .then((found) => {
+        const p = found.get(pid);
+        if (!p || !this.entries.includes(entry) || !sameExe(p.exe, command)) return;
+        entry.os = p;
+        this.write();
+      })
+      .catch(() => {});
   }
 
   remove(pid: number): void {
@@ -73,14 +101,22 @@ export class ChildProcessFile implements ChildProcessTracker {
    * At startup, before anything is started: ends the recorded processes a previous run left running. Returns how many
    * were ended. `probe` and `kill` are replaced by tests.
    */
-  async cleanup(probe: (pids: number[]) => Promise<Map<number, ProcessInfo>> = processInfo, kill: (pid: number) => void = defaultKillTree): Promise<number> {
+  async cleanup(probe: (pids: number[]) => Promise<Map<number, ProcessInfo>> = this.probe, kill: (pid: number) => void = defaultKillTree): Promise<number> {
     const left = this.entries;
     if (!left.length) return 0;
     let ended = 0;
-    const found = await probe(left.map((e) => e.pid)).catch(() => new Map<number, ProcessInfo>());
+    let found: Map<number, ProcessInfo>;
+    try {
+      found = await probe(left.map((e) => e.pid));
+    } catch {
+      // Could not look: they stay recorded for the next start.
+      return 0;
+    }
     for (const e of left) {
       const p = found.get(e.pid);
-      if (!p || !sameExe(p.exe, e.command) || Math.abs(p.startedAt - e.startedAt) > START_SLACK_MS) continue;
+      if (!p || !sameExe(p.exe, e.command)) continue;
+      const slack = e.os ? (p.exact && e.os.exact ? OS_START_SLACK_EXACT_MS : OS_START_SLACK_MS) : START_SLACK_MS;
+      if (e.os ? p.exe !== e.os.exe || Math.abs(p.startedAt - e.os.startedAt) > slack : Math.abs(p.startedAt - e.startedAt) > slack) continue;
       kill(e.pid);
       ended++;
     }
@@ -106,13 +142,13 @@ export function processInfo(pids: number[]): Promise<Map<number, ProcessInfo>> {
     return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]).then((text) => {
       for (const line of text.split(/\r?\n/)) {
         const [pid, at, exe] = line.trim().split('|');
-        if (pid && at && exe) out.set(Number(pid), { startedAt: Number(at), exe });
+        if (pid && at && exe) out.set(Number(pid), { startedAt: Number(at), exe, exact: true });
       }
       return out;
     });
   }
   // etime: [[dd-]hh:]mm:ss since it started; comm: the executable.
-  // ps exits 1 when some of them are not running; what it printed still counts.
+  // ps exits 1 when some of them are not running; what it printed still counts. Anything else is a failed lookup.
   return run('ps', ['-o', 'pid=,etime=,comm=', '-p', ids.join(',')], true).then((text) => {
     const now = Date.now();
     for (const line of text.split('\n')) {
@@ -132,10 +168,11 @@ export function elapsedSeconds(etime: string): number | null {
   return Number(m[1] ?? 0) * 86400 + Number(m[2] ?? 0) * 3600 + Number(m[3]) * 60 + Number(m[4]);
 }
 
-function run(cmd: string, args: string[], exitCodeOk = false): Promise<string> {
+/** `notFoundOk`: exit status 1 with nothing on stderr (none of the processes asked about is running) is an answer. */
+function run(cmd: string, args: string[], notFoundOk = false): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout: 15_000, windowsHide: true }, (err, stdout) => {
-      if (err && !(exitCodeOk && typeof err.code === 'number')) reject(err);
+    execFile(cmd, args, { timeout: 15_000, windowsHide: true }, (err, stdout, stderr) => {
+      if (err && !(notFoundOk && err.code === 1 && !String(stderr).trim())) reject(err);
       else resolve(String(stdout));
     });
   });
