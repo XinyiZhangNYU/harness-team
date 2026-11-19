@@ -46,7 +46,7 @@ import { parseUiPrefs, UiPrefsFile } from './ui-prefs.ts';
 import { BrowserSettingsFile, browserProfiles, browserUnavailable, ExtensionTokens, findBrowser, installedBrowsers, openExtensionStore, type LaunchBrowser } from './adapters/chat/browser.ts';
 import { checkConnection, testModel } from './adapters/chat/call.ts';
 import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
-import { KeyFiles, type SecretBox } from './adapters/chat/secrets.ts';
+import { KeyFiles, KeyStoreUnavailableError, type SecretBox } from './adapters/chat/secrets.ts';
 import { PlanUsageService } from './plan-usage.ts';
 import { ChildProcessFile } from './child-processes.ts';
 import { RemoteError, RemoteService } from './remote/service.ts';
@@ -541,6 +541,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   server.on('request', (req, res) => {
     handleRequest(req, res).catch((err) => {
       if (err instanceof ChatConfigError) err = new HttpError(err.status, err.notice);
+      if (err instanceof KeyStoreUnavailableError) err = new HttpError(503, err.notice);
       let status = err instanceof HttpError || err instanceof CoreError ? err.status : 500;
       let message = status === 500 ? 'internal error' : (err as Error).message;
       if (err instanceof z.ZodError) {
@@ -738,10 +739,11 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       createReadStream(f.path).pipe(res);
       return;
     }
-    if (a === 'attention' && !b && method === 'GET') return sendJson(res, 200, { ...core.attention(), remoteOnline: remote.onlineCount() });
+    if (a === 'attention' && !b && method === 'GET') return sendJson(res, 200, { ...core.attention(), remoteOnline: remote.onlineCount(), pairingRequest: remote.state().pairing?.request != null });
     if (a === 'remote') {
       try {
         if (!b && method === 'GET') return sendJson(res, 200, remote.state());
+        if (b === 'pairing' && !c && method === 'GET') return sendJson(res, 200, { pairing: remote.currentPairing() });
         if (b === 'pairing' && !c && method === 'POST') return sendJson(res, 200, await remote.startPairing());
         if (b === 'pairing' && !c && method === 'DELETE') return sendJson(res, 200, remote.cancelPairing());
         if (b === 'pairing' && c === 'decision' && !d && method === 'POST') {

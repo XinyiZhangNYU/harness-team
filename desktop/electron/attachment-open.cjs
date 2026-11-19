@@ -3,6 +3,7 @@
 // Used by main.cjs for the "Open" / "Show in folder" buttons on file cards. The page only names the attachment
 // (room id, attachment id, file name, as the server reported them); the path is rebuilt here under the data
 // directory and must point at an existing file inside `<dataDir>/attachments`.
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -16,8 +17,8 @@ const NO_DIRECT_OPEN = new Set(
   (
     'exe com scr pif bat cmd ps1 psm1 psd1 vbs vbe js jse mjs cjs wsf wsh wsc hta msi msp mst msix msixbundle appx ' +
     'appxbundle appinstaller application appref-ms lnk url website reg inf scf cpl dll sys ocx drv jar py pyw pyz pyzw pyc pyo rb pl sh ' +
-    'html htm xhtml mht mhtml svg shtml xml chm hlp msc gadget settingcontent-ms library-ms search-ms searchconnector-ms ' +
-    'iso img vhd vhdx xll xla xlam ppam docm dotm xlsm xltm pptm potm sldm ' +
+    'html htm xhtml xht xhtm mht mhtml svg svgz shtml xml chm hlp msc gadget settingcontent-ms library-ms search-ms searchconnector-ms ' +
+    'iso img vhd vhdx xll xla xlam ppam docm dotm xlsm xltm pptm potm sldm xlsb slk ' +
     // macOS: Terminal runs these, Finder follows location files, installers, profiles, bundles and scripts.
     'command terminal tool fileloc webloc inetloc afploc ftploc pkg mpkg dmg sparseimage sparsebundle mobileconfig ' +
     'mobileprovision shortcut scpt scptd applescript workflow wflow action app prefpane kext plugin bundle osax saver ' +
@@ -25,7 +26,7 @@ const NO_DIRECT_OPEN = new Set(
     // macOS, found by asking LaunchServices: services and libraries it runs, interpreters (Wish, Java), Terminal and
     // Screen Sharing locations, profiles, disk images, network settings, certificates and keychains.
     'service dylib so framework appex dext systemextension tcl term class vncloc configprofile cdr toast udif dmgpart ' +
-    'internetconnect networkconnect ipa cer crt der p12 pfx keychain keychain-db ' +
+    'internetconnect networkconnect ipa cer crt der pem p7b p7c p12 pfx keychain keychain-db webbookmark mailloc provisionprofile ' +
     // Linux desktops: launchers and self-running packages.
     'desktop appimage run deb rpm flatpakref snap'
   ).split(' '),
@@ -69,9 +70,26 @@ function mayOpenDirectly(p, folder, platform = process.platform) {
       return !(platform === 'darwin' && fs.existsSync(path.join(p, 'Contents')));
     }
     if (!canOpenDirectly(p)) return false;
+    if (platform === 'darwin' && process.platform === 'darwin' && isFinderAlias(p)) return false;
     return platform === 'win32' || (fs.statSync(p).mode & 0o111) === 0;
   } catch {
     return false;
+  }
+}
+
+/**
+ * macOS: whether a file is a Finder alias (the alias flag in its Finder info). To lstat it is an ordinary file, but
+ * opening it opens what it points to, whatever its own name. When the Finder info cannot be read, it counts as one.
+ * @param {string} p
+ */
+function isFinderAlias(p) {
+  try {
+    const hex = execFileSync('/usr/bin/xattr', ['-px', 'com.apple.FinderInfo', p], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).replace(/\s+/g, '');
+    // Finder flags: bytes 8–9, big-endian; kIsAlias is 0x8000.
+    return (parseInt(hex.slice(16, 20), 16) & 0x8000) !== 0;
+  } catch (e) {
+    // Exit status 1: the file has no Finder info.
+    return !(e && /** @type {{ status?: number }} */ (e).status === 1);
   }
 }
 

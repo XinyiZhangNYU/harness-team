@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { L, NoticeError } from '../../../../shared/notices.ts';
 
 /**
  * Encrypts provider keys with the operating system's key store (Electron safeStorage: DPAPI on Windows, the Keychain on
@@ -11,6 +12,19 @@ export interface SecretBox {
   decrypt(cipher: Buffer): Promise<string>;
 }
 
+/** The shell reports that the system key store cannot be used (none, or Linux without GNOME Keyring / KWallet). */
+export class KeyStoreUnavailableError extends NoticeError {
+  constructor() {
+    super(
+      L(
+        '系统密钥存储不可用，无法加密保存 Key（Linux 需要 GNOME Keyring 或 KWallet）。可以改用环境变量。',
+        'The system key store is not available, so the key cannot be stored encrypted (on Linux this needs GNOME Keyring or KWallet). Use an environment variable instead.',
+      ),
+    );
+    this.name = 'KeyStoreUnavailableError';
+  }
+}
+
 type Port = { on(e: 'message', f: (ev: { data: unknown }) => void): void; postMessage(m: unknown): void };
 
 const TIMEOUT_MS = 10_000;
@@ -20,14 +34,14 @@ export function parentPortSecretBox(port: Port): SecretBox {
   let next = 1;
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   port.on('message', (ev) => {
-    const m = ev.data as { type?: string; id?: number; ok?: boolean; data?: string; error?: string } | null;
+    const m = ev.data as { type?: string; id?: number; ok?: boolean; data?: string; error?: string; unavailable?: boolean } | null;
     if (!m || m.type !== 'secret-result' || typeof m.id !== 'number') return;
     const p = pending.get(m.id);
     if (!p) return;
     pending.delete(m.id);
     clearTimeout(p.timer);
     if (m.ok && typeof m.data === 'string') p.resolve(m.data);
-    else p.reject(new Error(m.error || 'the system key store refused the request'));
+    else p.reject(m.unavailable === true ? new KeyStoreUnavailableError() : new Error(m.error || 'the system key store refused the request'));
   });
   const call = (op: 'encrypt' | 'decrypt', data: string) =>
     new Promise<string>((resolve, reject) => {

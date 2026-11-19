@@ -137,6 +137,8 @@ export function remotePathAllowed(method: string, path: string): boolean {
   if (!p.startsWith('/api/')) return false;
   if (p.startsWith('/api/browser-extension')) return false;
   if ((p === '/api/remote' || p.startsWith('/api/remote/')) && method !== 'GET') return false;
+  // The open pairing's code and QR secret are for this computer's own screen.
+  if (p.startsWith('/api/remote/pairing')) return false;
   if (p.startsWith('/api/chat-providers') && method !== 'GET') return false;
   return true;
 }
@@ -336,7 +338,7 @@ export class RemoteService {
         (err) => {
           const reason = err instanceof PairError ? err.reason : 'failed';
           if (reason === 'cancelled') return;
-          if (reason === 'wrong-code') return fail('wrong or expired code', '验证码错误或已过期');
+          if (reason === 'wrong-code') return fail('wrong or expired code', '验证码错误或已失效');
           if (reason === 'denied') return fail('the other computer declined', '对方拒绝了连接');
           if (reason === 'unreachable') return fail('could not reach the relay', '无法连接远程服务器');
           fail('could not connect', '连接失败');
@@ -481,9 +483,19 @@ export class RemoteService {
       if (this.pairing === p) this.endPairing(true);
       throw err;
     }
+    return this.pairingInfo(p);
+  }
+
+  /** The pairing still open (its code and QR link, for the Remote window opened again), if any. */
+  currentPairing(): RemotePairing | null {
+    const p = this.pairing;
+    return p && p.registered ? this.pairingInfo(p) : null;
+  }
+
+  private pairingInfo(p: Pairing): RemotePairing {
     const fp = fingerprint(xPublic(this.identity.x));
-    const url = `${this.opts.appUrl}#pair=${this.desktopId}.${b64u(secret)}.${fp}&r=${encodeURIComponent(this.opts.relayUrl!)}`;
-    return { code, url, expiresAt: new Date(p.expiresAt).toISOString() };
+    const url = `${this.opts.appUrl}#pair=${this.desktopId}.${b64u(p.secret)}.${fp}&r=${encodeURIComponent(this.opts.relayUrl!)}`;
+    return { code: p.code, url, expiresAt: new Date(p.expiresAt).toISOString() };
   }
 
   cancelPairing(): RemoteState {

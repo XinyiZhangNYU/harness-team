@@ -92,6 +92,11 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
   const [showRemote, setShowRemote] = useState(false);
+  // A device asking to pair (the pairing outlives the Remote window): the window opens for the answer.
+  const pairingRequest = state.remote?.pairing?.request?.id ?? null;
+  useEffect(() => {
+    if (pairingRequest && !remoteHost()) setShowRemote(true);
+  }, [pairingRequest]);
   const [newChatSignal, setNewChatSignal] = useState(0);
   const mode = useLayoutMode();
   const [drawer, setDrawer] = useState<Drawer>(null);

@@ -100,9 +100,15 @@ function menuTemplate({ platform, zh, state, approvals, run, updates = false }) 
       cmd('new-chat', tr('新建群聊…', 'New Chat…'), { accelerator: 'CmdOrCtrl+N' }),
       cmd('add-member', tr('添加成员…', 'Add Member…'), { accelerator: 'CmdOrCtrl+Shift+N', enabled: hasRoom }),
       sep,
-      cmd('open-folder', mac ? tr('在访达中打开项目文件夹', 'Open Project Folder in Finder') : tr('在资源管理器中打开项目文件夹', 'Open Project Folder in Explorer'), {
-        enabled: hasRoom && !!state.folder,
-      }),
+      cmd(
+        'open-folder',
+        mac
+          ? tr('在访达中打开项目文件夹', 'Open Project Folder in Finder')
+          : platform === 'win32'
+            ? tr('在资源管理器中打开项目文件夹', 'Open Project Folder in Explorer')
+            : tr('打开项目文件夹', 'Open Project Folder'),
+        { enabled: hasRoom && !!state.folder },
+      ),
       sep,
       ...(mac ? [{ role: 'close', label: tr('关闭窗口', 'Close Window') }] : [settings, usage, sep, cmd('quit', tr('退出', 'Exit'))]),
     ],
@@ -161,7 +167,19 @@ function menuTemplate({ platform, zh, state, approvals, run, updates = false }) 
     ],
   });
 
-  if (mac) menu.push({ role: 'windowMenu', label: tr('窗口', 'Window') });
+  // The items Electron would fill in are always in English; macOS still adds its own (window list, tiling).
+  if (mac) {
+    menu.push({
+      role: 'windowMenu',
+      label: tr('窗口', 'Window'),
+      submenu: [
+        { role: 'minimize', label: tr('最小化', 'Minimize') },
+        { role: 'zoom', label: tr('缩放', 'Zoom') },
+        sep,
+        { role: 'front', label: tr('前置全部窗口', 'Bring All to Front') },
+      ],
+    });
+  }
 
   menu.push({
     ...(mac ? { role: 'help' } : {}),

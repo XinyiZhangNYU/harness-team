@@ -149,6 +149,23 @@ function toBytes(data: unknown): Uint8Array | null {
   return null;
 }
 
+/** Whether the relay behind a `ws(s)://` address answers plain HTTP at all (any status), within 5 s. */
+async function relayAnswers(wsUrl: string): Promise<boolean> {
+  const u = new URL(wsUrl);
+  const http = `${u.protocol === 'ws:' ? 'http:' : 'https:'}//${u.host}/`;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 5_000);
+  try {
+    // A page may not read another site's answer; that it came is enough.
+    await fetch(http, { signal: ac.signal, cache: 'no-store', ...(typeof document === 'undefined' ? {} : { mode: 'no-cors' as const }) });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** At most this many earlier pairings are offered for replacement, the latest first (the computer checks each). */
 const MAX_PRIOR = 32;
 
@@ -188,12 +205,21 @@ export function pairDevice(
     };
     if (signal?.aborted) return fail('cancelled');
     signal?.addEventListener('abort', () => fail('cancelled'), { once: true });
+    // Refused before it opened: the relay also refuses a computer that is not pairing (an expired or mistyped code, or
+    // its Remote window closed), so only a relay that does not answer at all is unreachable.
+    let refused = false;
+    const notOpened = () => {
+      if (refused) return;
+      refused = true;
+      void relayAnswers(url).then((up) => fail(up ? 'wrong-code' : 'unreachable'));
+    };
     ws.onopen = () => (opened = true);
-    ws.onerror = () => fail(opened ? 'failed' : 'unreachable');
+    ws.onerror = () => (opened ? fail('failed') : notOpened());
     ws.onclose = () => {
+      if (!opened) return notOpened();
       // The answer may still be being decrypted when the computer closes the connection after it.
       const settled = tunnel ? tunnel.settled() : Promise.resolve();
-      void settled.then(() => fail(opened ? (stage === 'pair2' ? 'wrong-code' : 'failed') : 'unreachable'));
+      void settled.then(() => fail(stage === 'pair2' ? 'wrong-code' : 'failed'));
     };
     ws.onmessage = (ev) => {
       const frame = toBytes(ev.data);

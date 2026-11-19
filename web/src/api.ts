@@ -95,6 +95,7 @@ export const api = {
   workspaceFile,
   remote: () => request<RemoteState>('GET', '/api/remote'),
   /** Opens pairing (a new code and QR link; a code already open is replaced). */
+  currentPairing: () => request<{ pairing: RemotePairing | null }>('GET', '/api/remote/pairing'),
   startPairing: () => request<RemotePairing>('POST', '/api/remote/pairing', {}),
   cancelPairing: () => request<RemoteState>('DELETE', '/api/remote/pairing', {}),
   decidePairing: (allow: boolean, requestId: string) => request<RemoteState>('POST', '/api/remote/pairing/decision', { allow, request: requestId }),

@@ -70,15 +70,14 @@ export function RemoteDialog(props: { remote: RemoteState | null; onState: (r: R
   const canJoin = !remoteHost();
   const onState = useRef(props.onState);
   onState.current = props.onState;
-  const pairingRef = useRef(pairing);
-  pairingRef.current = pairing;
 
   useEffect(() => {
     api.remote().then((r) => onState.current(r), (e) => setError(errorText(e)));
-    // Closing the dialog ends a pairing still open.
-    return () => {
-      if (pairingRef.current) void api.cancelPairing().then((r) => onState.current(r), () => undefined);
-    };
+    // A pairing outlives the dialog (until it expires): opened again, it shows the same code.
+    api.currentPairing().then(
+      (r) => r.pairing && setPairing((p) => p ?? r.pairing),
+      () => undefined,
+    );
   }, []);
 
   const open = pairing !== null && remote?.pairing != null;
@@ -115,6 +114,13 @@ export function RemoteDialog(props: { remote: RemoteState | null; onState: (r: R
       const p = await api.startPairing();
       setPairing(p);
       return api.remote();
+    });
+
+  const stopPairing = () =>
+    run(async () => {
+      const r = await api.cancelPairing();
+      setPairing(null);
+      return r;
     });
 
   const decide = (allow: boolean, requestId: string) =>
@@ -202,6 +208,9 @@ export function RemoteDialog(props: { remote: RemoteState | null; onState: (r: R
                   {t('remote.expires', { time: mmss })}
                   <button type="button" className="icon-btn" disabled={busy} aria-label={t('remote.newCode')} title={t('remote.newCode')} onClick={() => void startPairing()}>
                     <Icon name="refresh" size={14} />
+                  </button>
+                  <button type="button" className="icon-btn" disabled={busy} aria-label={t('remote.stopPairing')} title={t('remote.stopPairing')} onClick={() => void stopPairing()}>
+                    <Icon name="x" size={14} />
                   </button>
                 </div>
               )}

@@ -14,6 +14,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { attachmentPath, localFilePath, mayOpenDirectly } = require('./attachment-open.cjs');
+const { COMPUTER_PERMISSIONS, LOCAL_PERMISSIONS, allowOnly, guardComputerPage, pairedComputer } = require('./remote-window.cjs');
 const { editorArgs, findEditors, looksLikeText } = require('./editors.cjs');
 const { readState, restoreBounds, writeState } = require('./window-state.cjs');
 const { keepAwakeWanted, readPrefs, writePrefs } = require('./prefs.cjs');
@@ -45,6 +46,33 @@ const CUSTOM_TITLE_BAR = process.platform === 'win32';
 const TITLE_BAR_HEIGHT = 36;
 /** Settings → close to the tray: Windows / Linux (on macOS closing the window already keeps the app running). */
 const CLOSE_TO_TRAY = process.platform !== 'darwin';
+/** Narrower than this the composer and the header no longer fit (the page itself handles phone widths). With a height
+ * too: on Linux (X11) a minimum size with either side 0 is not set at all. */
+const MIN_WIDTH = 360;
+const MIN_HEIGHT = 320;
+
+/**
+ * Linux: whether the desktop shows tray icons, i.e. a StatusNotifierItem host is on the session bus (plain GNOME has
+ * none). Asked with gdbus; when it cannot be asked the answer is yes, as before.
+ */
+function linuxTrayHost() {
+  return new Promise((resolve) => {
+    let out = '';
+    let child;
+    try {
+      child = spawn(
+        'gdbus',
+        ['call', '--session', '--dest', 'org.freedesktop.DBus', '--object-path', '/org/freedesktop/DBus', '--method', 'org.freedesktop.DBus.NameHasOwner', 'org.kde.StatusNotifierWatcher'],
+        { stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 },
+      );
+    } catch {
+      return resolve(true);
+    }
+    child.stdout.on('data', (d) => (out += d));
+    child.on('error', () => resolve(true));
+    child.on('close', (code) => resolve(code === 0 && /\(false,?\)/.test(out) ? false : true));
+  });
+}
 /** Right-click on a cited file: "Copy Contents" is offered for text files up to this size. */
 const COPY_TEXT_MAX = 1024 * 1024;
 /** "Attach to Message": the attachment limit for files (shared/protocol.ts ATTACHMENT_LIMITS.fileBytes). */
@@ -124,6 +152,8 @@ function main() {
   /** Core's last /api/attention counts, so a changed setting takes effect at once. */
   let lastAttention = null;
   let lastApprovals = 0;
+  /** A device was asking to pair at the last poll (a new request brings the window up). */
+  let lastPairingRequest = false;
   /** @type {Electron.NativeImage | null} */
   let overlayDot = null;
   /** What the application menu lists, as the page last reported it. */
@@ -223,14 +253,17 @@ function main() {
    */
   function answerSecret(child, m) {
     const reply = (r) => child.postMessage({ type: 'secret-result', id: m.id, ...r });
+    const unavailable = () => Object.assign(new Error('the system key store is not available'), { unavailable: true });
     try {
       if (typeof m.id !== 'number' || typeof m.data !== 'string') throw new Error('bad request');
-      if (!safeStorage.isEncryptionAvailable()) throw new Error('the system key store is not available');
+      if (!safeStorage.isEncryptionAvailable()) throw unavailable();
+      // Linux without a keyring (GNOME Keyring / KWallet) falls back to a fixed built-in password: not a key store.
+      if (process.platform === 'linux' && ['basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend())) throw unavailable();
       if (m.op === 'encrypt') reply({ ok: true, data: safeStorage.encryptString(m.data).toString('base64') });
       else if (m.op === 'decrypt') reply({ ok: true, data: safeStorage.decryptString(Buffer.from(m.data, 'base64')) });
       else throw new Error('bad request');
     } catch (e) {
-      reply({ ok: false, error: e && e.message ? String(e.message) : 'failed' });
+      reply({ ok: false, error: e && e.message ? String(e.message) : 'failed', ...(e && e.unavailable ? { unavailable: true } : {}) });
     }
   }
 
@@ -294,6 +327,19 @@ function main() {
   const windowStateFile = path.join(app.getPath('userData'), 'window-state.json');
   prefsFile = path.join(app.getPath('userData'), 'prefs.json');
   prefs = readPrefs(prefsFile);
+  /** The desktop can show the tray icon (Linux: checked at start and whenever Settings asks). */
+  let trayHost = process.platform !== 'linux';
+  const checkTrayHost = async () => {
+    if (process.platform !== 'linux') return trayHost;
+    const now = await linuxTrayHost();
+    if (now !== trayHost) {
+      trayHost = now;
+      log.write(`[shell] tray icons: ${now ? 'shown by the desktop' : 'not shown by this desktop'}`);
+      syncTray();
+    }
+    return trayHost;
+  };
+  if (process.platform === 'linux') void checkTrayHost();
   let saveStateTimer = null;
   function saveWindowState() {
     clearTimeout(saveStateTimer);
@@ -317,7 +363,7 @@ function main() {
   }
 
   const computerWindows = new Map();
-  function openComputerWindow(url) {
+  function openComputerWindow(url, name) {
     const id = new URL(url).searchParams.get('c');
     const open = computerWindows.get(id);
     if (open && !open.isDestroyed()) {
@@ -330,13 +376,17 @@ function main() {
     const w = new BrowserWindow({
       width: 1280,
       height: 840,
-      title: 'Harness Team',
+      minWidth: MIN_WIDTH,
+      minHeight: MIN_HEIGHT,
+      title: name || 'Harness Team',
       icon: path.join(__dirname, '..', 'icons', 'icon-256.png'),
       autoHideMenuBar: true,
       // A session of its own per computer (in memory): its pages share nothing with another computer's.
       webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, partition: `remote-${id}` },
     });
     computerWindows.set(id, w);
+    // Named after that computer, not its page's title, so the Window menu and the taskbar tell the windows apart.
+    if (name) w.on('page-title-updated', (e) => e.preventDefault());
     w.on('closed', () => {
       if (computerWindows.get(id) === w) computerWindows.delete(id);
     });
@@ -362,16 +412,22 @@ function main() {
           asking = false;
         });
     };
-    w.webContents.setWindowOpenHandler(({ url: u }) => {
-      askOpen(u);
-      return { action: 'deny' };
-    });
-    w.webContents.on('will-navigate', (e, u) => {
-      if (u.startsWith(pageOrigin + '/')) return;
-      e.preventDefault();
-      askOpen(u);
-    });
+    allowOnly(w.webContents.session, COMPUTER_PERMISSIONS);
+    guardComputerPage(w.webContents, pageOrigin, askOpen);
     void w.loadURL(url);
+  }
+
+  /** A computer's page opens in a window of its own only for a computer this one connects to; else it is a link. */
+  async function openComputerIfPaired(url) {
+    let state;
+    try {
+      state = await coreGet('/api/remote');
+    } catch {
+      return; // Core busy or stopping: nothing is opened (the page carries this computer's keys for that one)
+    }
+    const paired = pairedComputer(state, new URL(url).searchParams.get('c'));
+    if (paired) openComputerWindow(url, paired.name);
+    else void shell.openExternal(url);
   }
 
   function createWindow() {
@@ -380,6 +436,8 @@ function main() {
     win = new BrowserWindow({
       width: saved ? saved.width : 1320,
       height: saved ? saved.height : 860,
+      minWidth: MIN_WIDTH,
+      minHeight: MIN_HEIGHT,
       ...(saved ? { x: saved.x, y: saved.y } : {}),
       title: 'Harness Team',
       icon: path.join(__dirname, '..', 'icons', 'icon-256.png'),
@@ -405,8 +463,9 @@ function main() {
     };
     for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, saveSoon);
     // Links in chat open in the user's browser; the window itself never leaves the local UI.
+    allowOnly(win.webContents.session, LOCAL_PERMISSIONS);
     win.webContents.setWindowOpenHandler(({ url }) => {
-      if (isComputerPage(url)) openComputerWindow(url);
+      if (isComputerPage(url)) void openComputerIfPaired(url);
       else if (/^https?:\/\//i.test(url) && !url.startsWith(origin + '/')) void shell.openExternal(url);
       return { action: 'deny' };
     });
@@ -786,10 +845,11 @@ function main() {
     });
     // Settings → close to the tray (off unless the user turns it on).
     ipcMain.removeHandler('ht:close-to-tray-get');
-    ipcMain.handle('ht:close-to-tray-get', (event) => (fromPage(event) && CLOSE_TO_TRAY && prefs ? prefs.closeToTray : null));
+    // Not offered where the desktop shows no tray icons: the hidden window could only come back by launching again.
+    ipcMain.handle('ht:close-to-tray-get', async (event) => (fromPage(event) && CLOSE_TO_TRAY && prefs && (await checkTrayHost()) ? prefs.closeToTray : null));
     ipcMain.removeHandler('ht:close-to-tray-set');
     ipcMain.handle('ht:close-to-tray-set', (event, on) => {
-      if (!fromPage(event) || !CLOSE_TO_TRAY || !prefs || typeof on !== 'boolean') return null;
+      if (!fromPage(event) || !CLOSE_TO_TRAY || !trayHost || !prefs || typeof on !== 'boolean') return null;
       const next = { ...prefs, closeToTray: on };
       if (!writePrefs(prefsFile, next)) return prefs.closeToTray;
       prefs = next;
@@ -852,6 +912,7 @@ function main() {
       lastAttention = a;
       setKeepAwake(prefs ? keepAwakeWanted(prefs, a) : false);
       showApprovals(a.approvals);
+      showPairingRequest(!!a.pairingRequest);
     } catch {
       // Core busy or stopping: try again at the next tick
     } finally {
@@ -872,6 +933,17 @@ function main() {
       keepAwakeId = null;
       log.write('[shell] no member is working and no device is connected: the computer may sleep again');
     }
+  }
+
+  /** The pairing outlives the Remote window: a device asking shows the window (which opens Remote) without taking focus. */
+  function showPairingRequest(on) {
+    const w = win && !win.isDestroyed() ? win : null;
+    if (on && !lastPairingRequest && w && !(w.isVisible() && w.isFocused())) {
+      if (!w.isVisible()) w.showInactive();
+      if (process.platform === 'darwin') app.dock?.bounce('informational');
+      else w.flashFrame(true);
+    }
+    lastPairingRequest = on;
   }
 
   /** Number of approvals on the Dock icon (macOS) / a dot on the taskbar button (Windows); a nudge when one arrives. */
@@ -922,7 +994,7 @@ function main() {
 
   /** The tray icon while "close to the tray" is on: click shows the window; its menu shows the window or quits. */
   function syncTray() {
-    if (!CLOSE_TO_TRAY || !prefs || !prefs.closeToTray || quitting) {
+    if (!CLOSE_TO_TRAY || !trayHost || !prefs || !prefs.closeToTray || quitting) {
       if (tray) {
         tray.destroy();
         tray = null;

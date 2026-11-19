@@ -35,6 +35,14 @@ Data is stored in `%APPDATA%\Harness Team\data`, logs in `%APPDATA%\Harness Team
 
 Data is stored in `~/Library/Application Support/Harness Team/data`, logs in `~/Library/Application Support/Harness Team/logs`. An app opened from Finder does not get your terminal's `PATH`; Harness Team reads it from your login shell and also looks in `~/.local/bin`, Homebrew and every Node version installed with nvm. Closing the window keeps Harness Team running, and members keep working; click its Dock icon to bring the window back, and quit with **⌘Q**. While a member is working, the Mac does not go to sleep (the display still can). The Dock icon shows how many approvals are waiting for you and bounces once when a new one arrives. Logging out, restarting or shutting down quits Harness Team without asking. The menu bar has the same commands as the Windows **☰** menu, with **⌘** shortcuts (**⌘⇧[** / **⌘⇧]** switch chats).
 
+## Install (Linux)
+
+1. Download `Harness-Team-<version>-amd64.deb` (Debian, Ubuntu) or `Harness-Team-<version>-x86_64.AppImage` (other x64 distributions) from [Releases](../../releases).
+2. deb: `sudo apt install ./Harness-Team-<version>-amd64.deb`, then start **Harness Team** from the applications menu. AppImage: `chmod +x Harness-Team-<version>-x86_64.AppImage` and run it; if it does not start, install FUSE 2 (`sudo apt install libfuse2t64` on Ubuntu 24.04).
+3. Install and sign in to at least one harness (see below).
+
+Data is stored in `~/.config/Harness Team/data`, logs in `~/.config/Harness Team/logs`. Keys for chat API members need a system key store (GNOME Keyring or KWallet); without one, Harness Team refuses to save them. Closing the window quits Harness Team, as on Windows; the setting to hide it to the tray instead is offered only when the desktop shows tray icons. New versions are not downloaded by the app: install the new package the same way.
+
 ## Harnesses
 
 Each harness is optional. A harness that is missing, too old or not signed in is greyed out with the reason, and **Check again** picks it up without a restart.
@@ -61,7 +69,7 @@ To use a CLI that is not on `PATH`, set `HT_ANTIGRAVITY_PATH`, `HT_DSH_PATH`, `H
 
 Add a provider in **Settings → Model providers**: OpenAI, Anthropic, DeepSeek, GLM, Gemini (AI Studio), Vertex AI, or **Custom** for any endpoint that speaks the OpenAI Chat Completions or Responses, Anthropic Messages or Gemini API. Presets fill in the Base URL and recommended models (context window, reasoning levels, prices); you can change any of it.
 
-- **Key.** The desktop app stores it encrypted with the system key store (DPAPI on Windows, the Keychain on macOS) in the data folder's `secrets`, never in the database. You can also give the name of an environment variable instead; when running from source, that is the only option.
+- **Key.** The desktop app stores it encrypted with the system key store (DPAPI on Windows, the Keychain on macOS, GNOME Keyring or KWallet on Linux) in the data folder's `secrets`, never in the database. You can also give the name of an environment variable instead; when running from source, that is the only option.
 - **Billing.** Every request is billed per token by the provider to your key. **Test…** sends one short message only after you confirm. Usage shows tokens and a list-price estimate, and each member has a daily token limit (2,000,000 by default; 0 for none).
 - **Tools.** A model with tool calls gets the Team tools. **Read project files** lets it list, read and search the chat's project folder, when the chat has one (files that usually hold secrets are skipped). **Web search** uses the model's own search where it has one.
 - **Context.** The conversation is kept by Harness Team. Near the model's context window, older tool results are shortened first, then earlier turns are summarized; `/compact` does it now and `/clear` starts over. Requests keep the same prefix so the provider's prompt cache can hit.
@@ -88,6 +96,7 @@ This builds the web UI, starts the server at `http://127.0.0.1:4317` and opens a
 | `npm run desktop` | Run the Electron desktop window (data in the app's folder, not `data/`) |
 | `npm run dist:win` | Build the Windows installer into `release/` (unsigned) |
 | `npm run dist:mac` | Build the macOS dmg files (arm64 and x64) into `release/` (ad-hoc signed, not notarized) |
+| `npm run dist:linux` | Build the Linux AppImage and deb (x64) into `release/` |
 
 | Option | Environment variable | Default |
 |---|---|---|
@@ -96,7 +105,7 @@ This builds the web UI, starts the server at `http://127.0.0.1:4317` and opens a
 | `--no-antigravity`, `--no-dsh`, `--no-opencode` | — | All harnesses enabled |
 | — | `HT_ANTIGRAVITY_PATH`, `HT_DSH_PATH`, `HT_OPENCODE_PATH` | Found on `PATH` and common install locations |
 
-Tested on macOS 14 (Apple silicon). Linux should work from source but has not been tested.
+Tested on macOS 14 and 15 (Apple silicon) and Ubuntu 24.04 (Xfce, X11).
 
 ## Good to know
 
