@@ -1,5 +1,5 @@
 import { L, type Localized } from '../../../shared/notices.ts';
-import type { PlanUsage, RuntimeDescriptor, RuntimeKind } from '../../../shared/protocol.ts';
+import type { PlanUsage, RuntimeDescriptor, RuntimeKind, RuntimeUpdate } from '../../../shared/protocol.ts';
 import type { RuntimeAdapter } from './types.ts';
 
 const NO_CAPABILITIES = {
@@ -105,6 +105,16 @@ const PLANNED: Record<Exclude<RuntimeKind, 'mock'>, RuntimeDescriptor> = {
     requiresWorkspace: true,
     capabilities: NO_CAPABILITIES,
   },
+  codebuddy: {
+    kind: 'codebuddy',
+    label: 'CodeBuddy Code',
+    isMock: false,
+    available: false,
+    installed: false,
+    note: L('未找到 CodeBuddy Code CLI，或本次启动停用了 CodeBuddy。', 'CodeBuddy Code CLI was not found or was disabled for this run.'),
+    requiresWorkspace: true,
+    capabilities: NO_CAPABILITIES,
+  },
   chat: {
     kind: 'chat',
     label: 'API',
@@ -130,9 +140,15 @@ export class AdapterRegistry {
 
   /** Plan usage an adapter reported on its own (PlanUsageService). */
   onPlanUsage: ((usage: PlanUsage) => void) | null = null;
+  /** A newer release of a runtime's CLI (CliUpdates), added to its descriptor. */
+  updateOf: ((kind: RuntimeKind) => RuntimeUpdate | null) | null = null;
+
+  /** An adapter's own state changed (RuntimeAdapter.onStateChange). */
+  onStateChange: ((kind: RuntimeKind) => void) | null = null;
 
   register(adapter: RuntimeAdapter): void {
     if (adapter.readPlanUsage) adapter.onPlanUsage = (u) => this.onPlanUsage?.(u);
+    adapter.onStateChange = () => this.onStateChange?.(adapter.kind);
     this.adapters.set(adapter.kind, adapter);
   }
 
@@ -145,10 +161,15 @@ export class AdapterRegistry {
   }
 
   describeAll(): RuntimeDescriptor[] {
-    const kinds: RuntimeKind[] = ['mock', 'codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'chat'];
+    const kinds: RuntimeKind[] = ['mock', 'codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy', 'chat'];
     return kinds.map((k) => {
       const a = this.adapters.get(k);
-      if (a) return a.describe();
+      if (a) {
+        const d = a.describe();
+        const update = this.updateOf?.(k) ?? null;
+        // Whether `@member /` asks the runtime for skills follows from the adapter, not from each descriptor.
+        return { ...d, ...(a.listSkills ? { capabilities: { ...d.capabilities, skills: true } } : {}), ...(update ? { update } : {}) };
+      }
       if (k !== 'mock') {
         const why = this.missing.get(k);
         return why ? { ...PLANNED[k], problem: why, note: why } : PLANNED[k];

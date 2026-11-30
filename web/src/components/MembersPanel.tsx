@@ -5,13 +5,16 @@ import type {
   AgentLanguage,
   AgentWithStatus,
   BrowserSettingsResponse,
+  ChatModel,
   ContextUsage,
   KimiWebbridgeState,
   PermissionMode,
   PermissionModeAvailability,
+  RuntimeBilling,
   RuntimeDescriptor,
   RuntimeKind,
   RuntimeModelCatalog,
+  RuntimeModelOption,
   RuntimeSpeedOption,
   Room,
 } from '../../../shared/protocol.ts';
@@ -23,13 +26,23 @@ import {
   isAgentAvatar,
   avatarDefaultKey,
   chatAvatarKey,
+  chatCompactAt,
   isAvatarDefaultKind,
   PERMISSION_MODES,
   PERMISSION_WARNING_VERSION,
   RISKY_PERMISSION_MODES,
+  RUNTIME_SHELL_FOLLOW,
   RESERVED_HANDLES,
   codexImplicitEffort,
   SPEED_RUNTIMES,
+  AUTO_COMPACT_PERCENT,
+  AUTO_COMPACT_RANGE,
+  CONTEXT_TIERS,
+  CONTEXT_WINDOW_RANGES,
+  DSH_COMPACT_DEFAULT,
+  claudeMaxContext,
+  codexCompactAt,
+  codexDefaultWindow,
   STANDARD_SPEED,
   handleKey,
   handleLength,
@@ -43,11 +56,12 @@ import { ContextMenu, type MenuItem } from './ContextMenu.tsx';
 import { Dialog, errorText } from './Dialog.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
-import { groupModels } from '../model-groups.ts';
+import { groupModels, isOpenCodeFreeModel } from '../model-groups.ts';
 import { AgentAvatar, AvatarDefaultsContext, MeteredBadge, RUNTIME_NAME, RuntimeBadge } from './RuntimeBadge.tsx';
 import { ContextLabel, MemberPlanRing } from './PlanUsage.tsx';
-import { ChatModelPicker, ChatSettingsFields, cachedChatModel, speedTagName, chatDefaults, forModel, newChatDefaults, usableProviders, useChatModel, useChatProviders } from './ChatProviders.tsx';
+import { ChatModelPicker, ChatSettingsFields, cachedChatModel, reasoningName, speedTagName, chatDefaults, forModel, newChatDefaults, usableProviders, useChatModel, useChatProviders } from './ChatProviders.tsx';
 import { WorkspacePicker } from './WorkspacePicker.tsx';
+import { RuntimeVersion, UpdateArrow } from './RuntimeVersion.tsx';
 
 // ---- model catalog (always discovered from the runtime through the Core; never a list in the UI) ----
 
@@ -70,13 +84,14 @@ const catalogKey = (kind: RuntimeKind, cwd?: string | null) => `${kind}|${cwd ??
  * its own short cache), so models the runtime adds later appear without reopening the app. `generation` changes after
  * the harnesses were detected again.
  */
-function useCatalog(kind: RuntimeKind, cwd?: string | null, generation = 0) {
-  const key = catalogKey(kind, cwd);
+function useCatalog(kind: RuntimeKind | null, cwd?: string | null, generation = 0) {
+  const key = kind === null ? '' : catalogKey(kind, cwd);
   const [state, setState] = useState<{ key: string; catalog: RuntimeModelCatalog | null; loading: boolean; error: string | null }>(
     () => ({ key, catalog: catalogCache.get(key) ?? null, loading: false, error: null }),
   );
   const [nonce, setNonce] = useState(0);
   useEffect(() => {
+    if (kind === null) return;
     let alive = true;
     const cached = catalogCache.get(key);
     setState({ key, catalog: cached ?? null, loading: !cached, error: null });
@@ -110,6 +125,9 @@ function knownModel(kind: RuntimeKind, id: string | null) {
   return null;
 }
 
+/** A saved model in a catalog: its own entry, or the alias the runtime resolves to it (fable -> claude-fable-5-2). */
+const findModel = (models: RuntimeModelOption[], id: string) => models.find((m) => m.id === id) ?? models.find((m) => m.resolvedModel === id) ?? null;
+
 /** A model value as people know it: dsh's values are JSON pairs such as ["deepseek-official","deepseek-flash"]. */
 function plainModelId(id: string): string {
   if (!id.startsWith('[')) return id;
@@ -122,11 +140,32 @@ function plainModelId(id: string): string {
   return id;
 }
 
+function modelNameForPicker(kind: RuntimeKind, name: string, id: string, t: TFunc): string {
+  if (kind !== 'cursor') return name;
+  const variant = /\[([^\]]+)\]$/.exec(id)?.[1];
+  const settings = new URLSearchParams(variant?.replaceAll(',', '&'));
+  const effort = settings.get('reasoning_effort');
+  const context = settings.get('context');
+  return [name.replace(/\s*\[[^\]]+\]$/, ''), effort && effortName(t, effort), context?.toUpperCase(), settings.get('fast') === 'true' && t('speed.fast')].filter(Boolean).join(' · ');
+}
+
 const titleCase = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
 const EFFORTS = new Set(['none', 'off', 'on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 /** Reasoning effort in the UI language; values this build does not know stay as the runtime reported them. */
 const effortName = (t: TFunc, s: string) =>
   s === 'disabled' ? t('effort.off') : s === 'enabled' ? t('effort.on') : EFFORTS.has(s) ? t(`effort.${s}` as Parameters<TFunc>[0]) : titleCase(s);
+
+function runtimeEfforts(kind: RuntimeKind, model: string | null, catalog: RuntimeModelCatalog | null | undefined) {
+  const models = catalog?.available ? catalog.models : [];
+  const selected = model ? findModel(models, model) : null;
+  const native = catalog?.nativeDefault;
+  const efforts = model ? selected?.efforts ?? [] : native?.efforts ?? [];
+  // With a selected Codex model, the runtime keeps its configured effort if that model supports it.
+  const defaultEffort = model
+    ? selected && (kind === 'codex' ? codexImplicitEffort(selected, native?.effort) : selected.defaultEffort)
+    : native?.effort;
+  return { selected, efforts, defaultEffort };
+}
 
 /** e.g. "Opus · High"; "Default (GPT-5) · Default (Medium)" when following the runtime's own configuration. */
 export function configSummary(a: AgentWithStatus, t: TFunc): string {
@@ -134,7 +173,7 @@ export function configSummary(a: AgentWithStatus, t: TFunc): string {
   // When following the runtime's default, show what the runtime itself reported it is using.
   const eff = a.effective;
   const name = (id: string) =>
-    a.runtimeKind === 'chat' ? cachedChatModel(a.providerId, id)?.displayName || id : (knownModel(a.runtimeKind, id)?.displayName ?? id);
+    a.runtimeKind === 'chat' ? cachedChatModel(a.providerId, id)?.displayName || id : modelNameForPicker(a.runtimeKind, knownModel(a.runtimeKind, id)?.displayName ?? id, id, t);
   const model = a.model ? name(a.model) : eff?.model ? t('common.defaultOf', { value: name(eff.model) }) : t('common.default');
   const effort = a.effort ? effortName(t, a.effort) : eff?.effort ? t('common.defaultOf', { value: effortName(t, eff.effort) }) : null;
   // A chosen speed other than standard is worth seeing on the card (it changes usage); standard / follow is not shown.
@@ -150,15 +189,19 @@ function ModelEffortFields(props: {
   generation?: number;
   model: string;
   effort: string;
+  billing?: RuntimeBilling | null;
   onChange: (v: { model: string; effort: string }) => void;
   /** Whether the model that will run (the chosen one, else the runtime's default) is billed per token. */
   onMetered?: (metered: boolean) => void;
+  onAccountBlocked?: (kind: RuntimeKind, reason: string | null) => void;
 }) {
-  const t = useT();
+  const { t, locale } = usePrefs();
   const lz = useLocalized();
   const { catalog, loading, error, reload } = useCatalog(props.runtimeKind, props.cwd, props.generation);
   const models = catalog?.available ? catalog.models : [];
   const failed = error || (catalog && !catalog.available) ? (error ?? lz(catalog?.error)) : null;
+  const accountBlocked = failed && /\bnot (?:authenticated|logged in)\b|\blogin required\b|未登录|尚未登录|会员套餐暂时不能使用|套餐的用量已用完/i.test(failed) ? failed : null;
+  useEffect(() => props.onAccountBlocked?.(props.runtimeKind, accountBlocked), [props.runtimeKind, accountBlocked]);
   const status = loading ? (
     <div className="hint">{t('model.loading')}</div>
   ) : failed !== null ? (
@@ -170,34 +213,36 @@ function ModelEffortFields(props: {
     </div>
   ) : null;
 
-  const selected = models.find((m) => m.id === props.model) ?? null;
+  const { selected, efforts, defaultEffort } = runtimeEfforts(props.runtimeKind, props.model, catalog);
   // A saved model that the runtime no longer lists stays visible (and is rejected by the Core) instead of vanishing.
   const unknownSaved = props.model && !selected;
-  const efforts = props.model ? (selected?.efforts ?? []) : (catalog?.nativeDefault?.efforts ?? []);
   const unknownEffort = props.effort && !efforts.includes(props.effort);
   const nd = catalog?.nativeDefault;
-  // What "Default" really runs with. Codex with an explicit model keeps the configured effort when the model supports it
-  // (same rule as the Core's turn overrides), so the label must not just show the model's own default.
-  const defEffort = props.model
-    ? selected && (props.runtimeKind === 'codex' ? codexImplicitEffort(selected, nd?.effort) : selected.defaultEffort)
-    : nd?.effort;
-  const defaultEffortText = defEffort ? t('common.defaultOf', { value: effortName(t, defEffort) }) : t('common.default');
+  const defaultEffortText = defaultEffort ? t('common.defaultOf', { value: effortName(t, defaultEffort) }) : t('common.default');
   const isMock = props.runtimeKind === 'mock';
-  const metered = (id: string) => models.find((m) => m.id === id)?.billing === 'metered_api';
-  const hosted = (id: string) =>
-    props.runtimeKind === 'opencode' && id.startsWith('opencode/') ? ` · ${t('model.opencodeHosted')}` : metered(id) ? ` · ${t('billing.metered')}` : '';
+  const billing = (id: string) => isOpenCodeFreeModel(props.runtimeKind, id) ? 'free' : (findModel(models, id)?.billing ?? props.billing ?? 'unknown');
+  const rate = new Intl.NumberFormat(locale, { maximumFractionDigits: 6 });
+  const rateLabel = (m: RuntimeModelOption | null) => m?.rates ?
+    t('cp.modelRate', { input: rate.format(m.rates.input), output: rate.format(m.rates.output) }) : t('cp.modelRateUnknown');
   const modelOption = (m: (typeof models)[number]) => (
     <option key={m.id} value={m.id} title={lz(m.description) || m.resolvedModel || undefined}>
-      {m.displayName}
-      {m.displayName.toLowerCase().replace(/[\s.-]/g, '') !== plainModelId(m.id).toLowerCase().replace(/[\s.-]/g, '') ? ` · ${plainModelId(m.id)}` : ''}
-      {hosted(m.id)}
+      {modelNameForPicker(props.runtimeKind, m.displayName, m.id, t)}
+      {props.runtimeKind !== 'cursor' && m.displayName.toLowerCase().replace(/[\s.-]/g, '') !== plainModelId(m.id).toLowerCase().replace(/[\s.-]/g, '') ? ` · ${plainModelId(m.id)}` : ''}
+      {billing(m.id) === 'metered_api' && ` · ${rateLabel(m)}`}
     </option>
   );
-  const runsMetered = metered(props.model || (nd?.model ?? ''));
+  const runsMetered = billing(props.model || (nd?.model ?? '')) === 'metered_api';
   useEffect(() => props.onMetered?.(runsMetered), [runsMetered]);
   useEffect(() => () => props.onMetered?.(false), []);
   const groups = groupModels(props.runtimeKind, models);
-  const defModel = nd?.model ? `${knownModel(props.runtimeKind, nd.model)?.displayName ?? nd.model}${hosted(nd.model)}` : null;
+  const defModel = nd?.model ? modelNameForPicker(props.runtimeKind, knownModel(props.runtimeKind, nd.model)?.displayName ?? nd.model, nd.model, t) : null;
+  const billingLabels = { free: 'billing.free', subscription: 'billing.included', metered_api: 'billing.byUse', unknown: 'billing.unknown' } as const;
+  const byBilling = (items: RuntimeModelOption[], pinned = false) => (Object.keys(billingLabels) as (keyof typeof billingLabels)[]).map((type) => {
+    const matching = items.filter((model) => billing(model.id) === type);
+    if (!matching.length) return null;
+    const label = t(billingLabels[type]);
+    return <optgroup key={`${type}:${pinned}`} label={pinned ? `${label} · ${t('model.pinned')}` : label}>{matching.map(modelOption)}</optgroup>;
+  });
 
   return (
     <>
@@ -205,7 +250,7 @@ function ModelEffortFields(props: {
         <div className="field">
           <label className="field-label">{t('model.model')}</label>
           <select
-            value={props.model}
+            value={selected?.id ?? props.model}
             disabled={isMock}
             onChange={(e) => {
               const model = e.target.value;
@@ -213,10 +258,11 @@ function ModelEffortFields(props: {
               props.onChange({ model, effort: next.includes(props.effort) ? props.effort : '' });
             }}
           >
-            <option value="">{defModel ? t('common.defaultOf', { value: defModel }) : t('common.default')}</option>
-            {groups.main.map(modelOption)}
-            {groups.pinned.length > 0 && <optgroup label={t('model.pinned')}>{groups.pinned.map(modelOption)}</optgroup>}
-            {unknownSaved && <option value={props.model}>{t('model.notListed', { model: props.model })}</option>}
+            <option value="">{defModel ? t('common.defaultOf', { value: defModel }) : t('common.default')}
+              {nd?.model && billing(nd.model) === 'metered_api' ? ` · ${rateLabel(findModel(models, nd.model))}` : ''}</option>
+            {byBilling(groups.main)}
+            {byBilling(groups.pinned, true)}
+            {unknownSaved && <option value={props.model}>{t('model.notListed', { model: modelNameForPicker(props.runtimeKind, props.model, props.model, t) })}</option>}
           </select>
         </div>
         <div className="field">
@@ -253,7 +299,7 @@ function SpeedField(props: { runtimeKind: RuntimeKind; cwd?: string | null; gene
   const lz = useLocalized();
   const { catalog } = useCatalog(props.runtimeKind, props.cwd, props.generation);
   if (!SPEED_RUNTIMES.has(props.runtimeKind) || !catalog?.available) return null;
-  const speeds = (props.model ? catalog.models.find((m) => m.id === props.model)?.speeds : catalog.nativeDefault?.speeds) ?? [];
+  const speeds = (props.model ? findModel(catalog.models, props.model)?.speeds : catalog.nativeDefault?.speeds) ?? [];
   if (!speeds.length && !props.value) return null;
   const unknown = props.value && props.value !== STANDARD_SPEED && !speeds.some((s) => s.id === props.value);
   const credits = props.runtimeKind === 'claude' ? ` · ${t('speed.credits')}` : '';
@@ -280,6 +326,139 @@ function SpeedField(props: { runtimeKind: RuntimeKind; cwd?: string | null; gene
   );
 }
 
+/** Context settings as the form keeps them: "" = the runtime's own. */
+type ContextForm = { contextWindow: string; autoCompact: string; contextTier: string };
+const contextForm = (a?: { contextWindow: number | null; autoCompact: number | null; contextTier: string | null }): ContextForm => ({
+  contextWindow: a?.contextWindow ? String(a.contextWindow) : '',
+  autoCompact: a?.autoCompact ? String(a.autoCompact) : '',
+  contextTier: a?.contextTier ?? '',
+});
+/** OpenCode sets the window per model ("provider/model"), so it needs a chosen one. */
+const windowField = (kind: RuntimeKind, model: string) => !!CONTEXT_WINDOW_RANGES[kind] && (kind !== 'opencode' || model.indexOf('/') > 0);
+/** Request fields for the context settings the runtime has (null = back to the runtime's own). */
+function contextRequest(kind: RuntimeKind, f: ContextForm, model: string): { contextWindow?: number | null; autoCompact?: number | null; contextTier?: string | null } {
+  return {
+    ...(CONTEXT_WINDOW_RANGES[kind] ? { contextWindow: f.contextWindow && windowField(kind, model) ? Number(f.contextWindow) : null } : {}),
+    ...(AUTO_COMPACT_RANGE[kind] ? { autoCompact: f.autoCompact ? Number(f.autoCompact) : null } : {}),
+    ...(CONTEXT_TIERS[kind] ? { contextTier: f.contextTier || null } : {}),
+  };
+}
+/** A token count typed in. Empty = the default, which the field shows as the number itself. */
+function TokenField(props: { id: string; label: string; value: string; def: number | null; range: { min: number; max: number }; onChange: (v: string) => void }) {
+  const t = useT();
+  const [draft, setDraft] = useState<string | null>(null);
+  const def = props.def ? String(props.def) : '';
+  const shown = draft ?? (props.value || def);
+  return (
+    <div className="field">
+      <label className="field-label" htmlFor={props.id}>
+        {props.label}
+      </label>
+      <input
+        id={props.id}
+        type="number"
+        inputMode="numeric"
+        min={props.range.min}
+        max={props.range.max}
+        value={shown}
+        placeholder={def ? undefined : t('common.default')}
+        onFocus={() => setDraft(shown)}
+        onChange={(e) => {
+          const v = e.target.value.trim();
+          setDraft(e.target.value);
+          props.onChange(v === def ? '' : v);
+        }}
+        onBlur={() => setDraft(null)}
+      />
+    </div>
+  );
+}
+
+function ChatContextFields({ model, value, onChange }: { model: ChatModel | null; value: ContextForm; onChange: (value: ContextForm) => void }) {
+  const t = useT();
+  const window = Number(value.contextWindow) || model?.contextTokens || null;
+  return (
+    <>
+      <TokenField id="ctx-window-chat" label={t('context.window')} value={value.contextWindow}
+        def={model?.contextTokens ?? null} range={CONTEXT_WINDOW_RANGES.chat!}
+        onChange={(contextWindow) => onChange({ ...value, contextWindow })} />
+      <TokenField id="ctx-compact-chat" label={t('context.autoCompact')} value={value.autoCompact}
+        def={model && window ? chatCompactAt({ ...model, contextTokens: window }) : null} range={AUTO_COMPACT_RANGE.chat!}
+        onChange={(autoCompact) => onChange({ ...value, autoCompact })} />
+    </>
+  );
+}
+
+/**
+ * Codex context window and auto-compact threshold; Claude Code auto-compact window; OpenCode window and compaction
+ * percentage; dsh compaction percentage; Copilot context tier. Nothing for other runtimes.
+ * Defaults: Codex the model's largest window (LONG_CONTEXT_TOKENS with an API key) and its own 90% threshold;
+ * Claude Code the model's window; dsh its own 80%.
+ */
+function ContextFields(props: {
+  runtimeKind: RuntimeKind;
+  cwd?: string | null;
+  generation?: number;
+  model: string;
+  metered: boolean;
+  value: ContextForm;
+  onChange: (v: ContextForm) => void;
+}) {
+  const t = useT();
+  const kind = props.runtimeKind;
+  const { catalog } = useCatalog(kind, props.cwd, props.generation);
+  const compactRange = AUTO_COMPACT_RANGE[kind];
+  const windowRange = CONTEXT_WINDOW_RANGES[kind];
+  const tiers = CONTEXT_TIERS[kind];
+  if (!compactRange && !tiers) return null;
+  const models = catalog?.available ? catalog.models : [];
+  const id = props.model || catalog?.nativeDefault?.model || '';
+  const entry = id ? findModel(models, id) : null;
+  const defWindow = kind === 'codex' ? codexDefaultWindow(props.metered ? 'metered_api' : 'subscription', entry?.maxContext) : (entry?.maxContext ?? null);
+  const win = Number(props.value.contextWindow) || defWindow;
+  const defCompact =
+    kind === 'codex' ? (win ? codexCompactAt(win) : null) : kind === 'claude' ? claudeMaxContext(entry?.resolvedModel ?? (id || null)) : kind === 'dsh' ? DSH_COMPACT_DEFAULT : null;
+  return (
+    <>
+      {windowRange && windowField(kind, props.model) && (
+        <TokenField
+          id={`ctx-window-${kind}`}
+          label={t('context.window')}
+          value={props.value.contextWindow}
+          def={defWindow}
+          range={windowRange}
+          onChange={(v) => props.onChange({ ...props.value, contextWindow: v })}
+        />
+      )}
+      {compactRange && (
+        <TokenField
+          id={`ctx-compact-${kind}`}
+          label={t(kind === 'claude' ? 'context.compactWindow' : AUTO_COMPACT_PERCENT.has(kind) ? 'context.compactPercent' : 'context.autoCompact')}
+          value={props.value.autoCompact}
+          def={defCompact}
+          range={compactRange}
+          onChange={(v) => props.onChange({ ...props.value, autoCompact: v })}
+        />
+      )}
+      {tiers && (
+        <div className="field">
+          <label className="field-label" htmlFor={`ctx-tier-${kind}`}>
+            {t('context.tier')}
+          </label>
+          <select id={`ctx-tier-${kind}`} value={props.value.contextTier} onChange={(e) => props.onChange({ ...props.value, contextTier: e.target.value })}>
+            <option value="">{t('common.default')}</option>
+            {tiers.map((tier) => (
+              <option key={tier} value={tier}>
+                {t(tier === 'long_context' ? 'context.tierLong' : 'context.tierStandard')}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+    </>
+  );
+}
+
 const isRiskyMode = (m: string | null | undefined) => !!m && RISKY_PERMISSION_MODES.includes(m as PermissionMode);
 
 /** What a request must carry to set `mode`: the warning version for a mode in which nothing asks for approval. */
@@ -296,6 +475,7 @@ function PermissionField(props: {
   cwd?: string | null;
   generation?: number;
   onChange: (v: string) => void;
+  showSummary?: boolean;
 }) {
   const t = useT();
   const lz = useLocalized();
@@ -304,8 +484,11 @@ function PermissionField(props: {
   // What this machine allows, as the runtime reports it.
   const { catalog } = useCatalog(props.runtimeKind, props.cwd, props.generation);
   const modes = PERMISSION_MODES[props.runtimeKind] ?? [];
-  if (!modes.length) return null;
   const runtime = RUNTIME_NAME[props.runtimeKind];
+  if (!modes.length) return props.showSummary ? <div className="field">
+    <span className="field-label">{t('perm.label')}</span>
+    <span className="hint">{t('perm.nativeControls', { runtime })}</span>
+  </div> : null;
   const label = (m: PermissionMode) => noticeText(permissionLabel(props.runtimeKind, m), m);
   const off = unavailableModes(catalog);
   const offTip = [...off].map(([m, why]) => `${label(m)}: ${lz(why)}`).join('\n');
@@ -337,6 +520,9 @@ function PermissionField(props: {
         ))}
         {unknown && <option value={props.value}>{props.value}</option>}
       </select>
+      {props.showSummary && !unknown && <div className="hint">
+        {value ? t(help, { runtime }) : t('perm.nativeControls', { runtime })}
+      </div>}
       {asking && (
         <PermissionRiskDialog
           handle={props.handle}
@@ -520,6 +706,7 @@ export function MembersPanel(props: {
   members: AgentWithStatus[];
   allAgents: AgentWithStatus[];
   runtimes: RuntimeDescriptor[];
+  terminalAvailable?: boolean;
   /** Opens this member's settings when it changes (asked for from the chat, e.g. "/model"). */
   openMember?: { agentId: string; n: number } | null;
   /** Opens the "Add member" dialog when it changes (application menu). */
@@ -548,8 +735,11 @@ export function MembersPanel(props: {
   const [menu, setMenu] = useState<MemberMenu | null>(null);
   // The permission-mode menu opened from a member's menu, and the warning before a mode in which nothing asks.
   const [modeMenu, setModeMenu] = useState<MemberMenu | null>(null);
+  const [effortMenu, setEffortMenu] = useState<MemberMenu | null>(null);
+  const effortMember = effortMenu && props.members.find(a => a.id === effortMenu.agent.id);
+  const effortCatalog = useCatalog(effortMember && effortMember.runtimeKind !== 'chat' ? effortMember.runtimeKind : null, effortMember?.workspace);
   const [riskAsk, setRiskAsk] = useState<{ agent: AgentWithStatus; mode: PermissionMode } | null>(null);
-  const [modeBusy, setModeBusy] = useState(false);
+  const [configBusy, setConfigBusy] = useState(false);
   const panelNoticeText = useNoticeText();
   const [removing, setRemoving] = useState<AgentWithStatus | null>(null);
   const [deleting, setDeleting] = useState<AgentWithStatus | null>(null);
@@ -733,7 +923,7 @@ export function MembersPanel(props: {
   // Display names for the summary come from the runtimes' own catalogs (cached by the Core; no prompt is sent).
   const [, setCatalogsLoaded] = useState(0);
   // Chat members' models come from the providers, not from a runtime catalog.
-  useChatProviders();
+  const { data: chatProviders, error: chatProvidersError } = useChatProviders();
   const kinds = [...new Set(props.members.filter((m) => !m.isMock && m.runtimeKind !== 'chat' && (m.model || m.effective?.model)).map((m) => m.runtimeKind))]
     .sort()
     .join(',');
@@ -779,12 +969,20 @@ export function MembersPanel(props: {
         ? [
             {
               label: `${t('perm.menu')} ›`,
+              disabled: configBusy,
               onSelect: () => {
                 setModeMenu({ agent: a, x: menu?.x ?? 0, y: menu?.y ?? 0 });
                 loadModeCatalog(a);
               },
             },
           ]
+        : []),
+      ...(canPickEffort(a)
+        ? [{
+            label: `${t('model.effort')} · ${a.effort ? memberEffortName(a, a.effort) : t('common.default')} ›`,
+            disabled: configBusy,
+            onSelect: () => setEffortMenu({ agent: a, x: menu?.x ?? 0, y: menu?.y ?? 0 }),
+          }]
         : []),
       ...(busy
         ? [{ label: here === 'waiting' ? t('members.cancelWait') : t('members.stop'), onSelect: () => void api.interrupt(a.id, roomId).catch(props.onError) }]
@@ -794,18 +992,57 @@ export function MembersPanel(props: {
     ];
   };
 
-  async function setMode(a: AgentWithStatus, mode: PermissionMode | null) {
-    setModeBusy(true);
+  async function saveMemberConfig(a: AgentWithStatus, patch: Parameters<typeof api.updateAgent>[1]) {
+    setConfigBusy(true);
     try {
-      const r = await api.updateAgent(a.id, { permissionMode: mode, ...permissionRiskAck(mode) });
+      const r = await api.updateAgent(a.id, patch);
       setRiskAsk(null);
       setFlash(r.applies === 'after_turn' ? t('agent.savedAfterTurn') : r.applies === 'now' ? t('agent.savedNext') : t('agent.noChange'));
     } catch (err) {
       setRiskAsk(null);
       props.onError(err);
     } finally {
-      setModeBusy(false);
+      setConfigBusy(false);
     }
+  }
+
+  const setMode = (a: AgentWithStatus, mode: PermissionMode | null) =>
+    saveMemberConfig(a, { permissionMode: mode, ...permissionRiskAck(mode) });
+
+  const chatEfforts = (a: AgentWithStatus) =>
+    chatProviders?.providers.find(p => p.id === a.providerId)?.models.find(m => m.id === a.model)?.reasoningLevels ?? [];
+  const memberEffortName = (a: AgentWithStatus, effort: string) =>
+    a.runtimeKind === 'chat' ? reasoningName(t, effort) : effortName(t, effort);
+
+  function canPickEffort(a: AgentWithStatus) {
+    if (a.isMock) return false;
+    if (a.effort) return true;
+    if (a.runtimeKind === 'chat') return chatEfforts(a).length > 0;
+    const cached = catalogCache.get(catalogKey(a.runtimeKind, a.workspace));
+    return !cached || runtimeEfforts(a.runtimeKind, a.model, cached).efforts.length > 0;
+  }
+
+  function effortActions(a: AgentWithStatus): MenuItem[] {
+    const chat = a.runtimeKind === 'chat';
+    const native = runtimeEfforts(a.runtimeKind, a.model, effortCatalog.catalog);
+    const efforts = chat ? chatEfforts(a) : native.efforts;
+    const loadError = chat ? chatProvidersError : effortCatalog.error || lz(effortCatalog.catalog?.error);
+    if (!efforts.length && (loadError || (chat ? !chatProviders : effortCatalog.loading))) {
+      return [{ label: loadError ? t('model.error', { error: loadError }) : t('model.loading'), disabled: true, onSelect: () => {} }];
+    }
+    if (!efforts.length && !a.effort) {
+      return [{ label: t('model.noEffort'), disabled: true, onSelect: () => {} }];
+    }
+    const follow = !chat && native.defaultEffort
+      ? t('common.defaultOf', { value: memberEffortName(a, native.defaultEffort) }) : t('common.default');
+    return [null, ...efforts].map(effort => ({
+      label: effort === null ? follow : memberEffortName(a, effort),
+      checked: effort === a.effort,
+      disabled: configBusy,
+      onSelect: () => {
+        if (effort !== a.effort) void saveMemberConfig(a, { effort });
+      },
+    }));
   }
 
   /** The runtime's catalog for the member's folder (what this machine allows), loaded once in the background. */
@@ -854,6 +1091,8 @@ export function MembersPanel(props: {
       setMenu({ agent: a, x: anchor ? rect.right - 4 : rect.left + 12, y: rect.bottom + 2 });
     } else setMenu({ agent: a, x: e.clientX, y: e.clientY });
   }
+
+  const quickEffortItems = effortMember ? effortActions(effortMember) : null;
 
   return (
     <section className="panel members">
@@ -990,11 +1229,21 @@ export function MembersPanel(props: {
           onClose={() => setModeMenu(null)}
         />
       )}
+      {effortMenu && quickEffortItems && (
+        <ContextMenu
+          key={quickEffortItems.map(item => item.label).join('|')}
+          x={effortMenu.x}
+          y={effortMenu.y}
+          label={t('model.effort')}
+          items={quickEffortItems}
+          onClose={() => setEffortMenu(null)}
+        />
+      )}
       {riskAsk && (
         <PermissionRiskDialog
           handle={riskAsk.agent.handle}
           mode={panelNoticeText(permissionLabel(riskAsk.agent.runtimeKind, riskAsk.mode), riskAsk.mode)}
-          busy={modeBusy}
+          busy={configBusy}
           onKeep={() => setRiskAsk(null)}
           onEnable={() => void setMode(riskAsk.agent, riskAsk.mode)}
         />
@@ -1002,6 +1251,8 @@ export function MembersPanel(props: {
       {open && (
         <AgentDialog
           agent={open}
+          update={props.runtimes.find((r) => r.kind === open.runtimeKind)?.update ?? null}
+          terminalAvailable={props.terminalAvailable}
           roomId={memberIds.has(open.id) ? roomId : null}
           roomLanguage={memberIds.has(open.id) ? props.room.agentLanguage : null}
           roomWorkspace={memberIds.has(open.id) && open.workspace ? (props.room.memberWorkspaces[open.id] ?? open.workspace) : null}
@@ -1197,6 +1448,7 @@ function AddMemberDialog(props: {
           runtimes={props.runtimes}
           existingNames={props.existingNames}
           defaultReply={defaultReply}
+          busy={busy}
           onAdded={(a) => props.onAdded([a])}
           onBusy={setBusy}
           onCanSubmit={setCanCreate}
@@ -1304,6 +1556,7 @@ function NewAgentForm(props: {
   runtimes: RuntimeDescriptor[];
   existingNames: { name: string; handle: string }[];
   defaultReply: boolean;
+  busy: boolean;
   onAdded: (a: AgentWithStatus) => void;
   onBusy: (busy: boolean) => void;
   onCanSubmit: (ok: boolean) => void;
@@ -1336,6 +1589,7 @@ function NewAgentForm(props: {
   const userPicked = useRef(false);
   const [cfg, setCfg] = useState({ model: '', effort: '' });
   const [speed, setSpeed] = useState('');
+  const [context, setContext] = useState<ContextForm>(contextForm);
   /** Chat members: the member's own settings. */
   const [chatSettings, setChatSettings] = useState(newChatDefaults);
   const chatModel = useChatModel(chatCfg.providerId, chatCfg.model);
@@ -1354,6 +1608,7 @@ function NewAgentForm(props: {
   const [worktree, setWorktree] = useState(false);
   const [handle, setHandle] = useState('');
   const [suggested, setSuggested] = useState('');
+  const creating = useRef(false);
   const [error, setError] = useState<string | null>(null);
   // A failed create shows its error at the end of a long form: bring it into view; a taken @ name also focuses that field.
   const errorRef = useRef<HTMLDivElement>(null);
@@ -1370,15 +1625,17 @@ function NewAgentForm(props: {
   // The harness's own login bills per token (API key, cloud provider): allowed as in a terminal, with a note.
   // A model of the runtime's own login that bills per token (Kimi: an API-key provider) counts as well.
   const [modelMetered, setModelMetered] = useState(false);
-  const ownMetered = runtime?.available === true && (runtime.billing === 'metered_api' || (!isChat && modelMetered));
+  const [accountBlocks, setAccountBlocks] = useState<Partial<Record<RuntimeKind, string | null>>>({});
+  const ownMetered = runtime?.available === true && (isChat ? runtime.billing === 'metered_api' : modelMetered);
   const handleErr = handleProblem(handle.trim(), t);
-  const sameName = props.existingNames.find((x) => x.name.trim().toLowerCase() === displayName.trim().toLowerCase());
+  const sameName = !props.busy && props.existingNames.find((x) => x.name.trim().toLowerCase() === displayName.trim().toLowerCase());
   const blocked =
     !displayName.trim() ||
     !runtime ||
     !runtimeUsable(runtime) ||
     (needsWorkspace && !workspace.trim()) ||
     !!handleErr ||
+    !!accountBlocks[runtimeKind] ||
     (isChat && (!chatCfg.providerId || !chatCfg.model));
 
   useEffect(() => props.onCanSubmit(!blocked && !unusablePage), [blocked, unusablePage]);
@@ -1405,16 +1662,19 @@ function NewAgentForm(props: {
 
   useEffect(() => {
     const name = displayName.trim();
-    if (!name) return setSuggested('');
+    setSuggested('');
+    if (!name) return;
+    let current = true;
     const timer = window.setTimeout(() => {
-      api.handleSuggestion(name, runtimeKind).then(setSuggested, () => setSuggested(''));
+      void api.handleSuggestion(name, runtimeKind).then((hint) => { if (current) setSuggested(hint); }, () => {});
     }, 250);
-    return () => window.clearTimeout(timer);
+    return () => { current = false; window.clearTimeout(timer); };
   }, [displayName, runtimeKind]);
 
   function resetConfig() {
     setCfg({ model: '', effort: '' });
     setSpeed('');
+    setContext(contextForm());
   }
 
   const redetectButton = (
@@ -1465,13 +1725,15 @@ function NewAgentForm(props: {
         </label>
       );
     const usable = runtimeUsable(r);
+    const accountProblem = accountBlocks[r.kind];
     return (
       <label key={r.kind} className={`choice${runtimeKind === r.kind ? ' on' : ''}${usable ? '' : ' disabled'}`} title={(r.kind === 'chat' && r.available ? t('add.chatNoProviderTip') : lz(r.problem ?? r.note)) || undefined}>
         <input type="radio" name="runtime" checked={runtimeKind === r.kind} disabled={!usable} {...runtimeRadioHandlers(markPicked, pickThis)} />
         {usable && <AgentAvatar agent={{ runtimeKind: r.kind, displayName: RUNTIME_NAME[r.kind], avatar: null }} />}
         <span className="choice-main">
           <span className="choice-title">{RUNTIME_NAME[r.kind]}</span>
-          <span className="choice-sub">{r.kind === 'chat' && r.available ? t('add.chatNoProvider') : r.available ? (r.version ?? '') : lz(r.problem ?? r.note) || t('add.notAvailable')}</span>
+          <span className="choice-sub">{r.kind === 'chat' && r.available ? t('add.chatNoProvider') : r.available ? <RuntimeVersion r={r} /> : lz(r.problem ?? r.note) || t('add.notAvailable')}</span>
+          {accountProblem && <span className="choice-sub warn-text">{accountProblem}</span>}
         </span>
       </label>
     );
@@ -1506,7 +1768,8 @@ function NewAgentForm(props: {
           setHandleFault(true);
           return setError(handleErr);
         }
-        if (blocked) return;
+        if (blocked || creating.current) return;
+        creating.current = true;
         props.onBusy(true);
         setError(null);
         try {
@@ -1527,6 +1790,7 @@ function NewAgentForm(props: {
                   ...(cfg.effort ? { effort: cfg.effort } : {}),
                   ...(speed && SPEED_RUNTIMES.has(runtimeKind) ? { speed } : {}),
                 }),
+            ...Object.fromEntries(Object.entries(contextRequest(runtimeKind, context, isChat ? chatCfg.model : cfg.model)).filter(([, v]) => v !== null)),
             ...(perm && (PERMISSION_MODES[runtimeKind] ?? []).includes(perm as PermissionMode) ? { permissionMode: perm as PermissionMode, ...permissionRiskAck(perm) } : {}),
             ...(runtimeKind === 'antigravity' && collab === 'full' ? { collabMode: 'full' as const, acknowledgeCollabRisk: COLLAB_WARNING_VERSION } : {}),
             ...(needsWorkspace ? { workspace: workspace.trim(), ...(worktree ? { worktree: true } : {}) } : {}),
@@ -1537,6 +1801,7 @@ function NewAgentForm(props: {
           await api.addMember(props.room.id, agent.id, props.defaultReply);
           props.onAdded(agent);
         } catch (err) {
+          creating.current = false;
           setHandleFault(err instanceof ApiError && err.status === 409 && !!handle.trim() && err.message.includes(`@${handle.trim().replace(/^@/, '').normalize('NFKC')}`));
           setError(errorText(err));
           props.onBusy(false);
@@ -1585,34 +1850,31 @@ function NewAgentForm(props: {
       ) : (
         !runtime?.isMock && (
           <>
-            <ModelEffortFields runtimeKind={runtimeKind} generation={detected} model={cfg.model} effort={cfg.effort} onChange={setCfg} onMetered={setModelMetered} />
+            <ModelEffortFields runtimeKind={runtimeKind} generation={detected} model={cfg.model} effort={cfg.effort} billing={runtime?.billing} onChange={setCfg} onMetered={setModelMetered}
+              onAccountBlocked={(kind, reason) => setAccountBlocks((current) => ({ ...current, [kind]: reason }))} />
             <SpeedField runtimeKind={runtimeKind} generation={detected} model={cfg.model} value={speed} onChange={setSpeed} />
           </>
         )
       )}
-      {runtimeKind === 'claude' && <ChromeCheck checked={chrome} onChange={setChrome} />}
-      {runtimeKind === 'kimi' && !runtime?.isMock && <KimiBrowserCheck />}
-      {runtimeKind !== 'chat' && !runtime?.isMock && runtime?.capabilities.teamMcp && <HtBrowserCheck checked={htBrowser} onChange={setHtBrowser} />}
       {needsWorkspace && <WorkspacePicker value={workspace} onChange={setWorkspace} />}
+      {!runtime?.isMock && <PermissionField runtimeKind={runtimeKind} generation={detected} handle={handle.trim() || displayName.trim()}
+        value={(PERMISSION_MODES[runtimeKind] ?? []).includes(perm as PermissionMode) ? perm : ''} onChange={setPerm} showSummary />}
       <details className="form-more">
-        <summary>{t('add.more')}</summary>
+        <summary>{t('common.advanced')}</summary>
         <LanguageField id="agent-lang" value={language} roomLanguage={props.room.agentLanguage} onChange={setLanguage} />
         {needsWorkspace && <WorktreeCheck checked={worktree} onChange={setWorktree} />}
+        {runtimeKind === 'claude' && <ChromeCheck checked={chrome} onChange={setChrome} />}
+        {runtimeKind === 'kimi' && !runtime?.isMock && <KimiBrowserCheck />}
+        {runtimeKind !== 'chat' && !runtime?.isMock && runtime?.capabilities.teamMcp && <HtBrowserCheck checked={htBrowser} onChange={setHtBrowser} />}
         {isChat ? (
           <>
+            <ChatContextFields model={chatModel} value={context} onChange={setContext} />
             <ChatSettingsFields value={chatSettings} model={chatModel} onChange={setChatSettings} />
-            <PermissionField runtimeKind="chat" handle={handle.trim() || displayName.trim()} value={(PERMISSION_MODES.chat as readonly string[]).includes(perm) ? perm : ''} onChange={setPerm} />
           </>
         ) : (
           !runtime?.isMock && (
             <>
-              <PermissionField
-                runtimeKind={runtimeKind}
-                generation={detected}
-                handle={handle.trim() || displayName.trim()}
-                value={(PERMISSION_MODES[runtimeKind] ?? []).includes(perm as PermissionMode) ? perm : ''}
-                onChange={setPerm}
-              />
+              <ContextFields runtimeKind={runtimeKind} generation={detected} model={cfg.model} metered={runtime?.billing === 'metered_api'} value={context} onChange={setContext} />
               {runtimeKind === 'antigravity' && (
                 <CollabModeSelect
                   value={collab}
@@ -1809,6 +2071,9 @@ function HtBrowserCheck(props: { checked: boolean; onChange: (on: boolean) => vo
 
 function AgentDialog(props: {
   agent: AgentWithStatus;
+  /** A newer release of the member's CLI (RuntimeDescriptor.update). */
+  update: RuntimeDescriptor['update'];
+  terminalAvailable?: boolean;
   /** The room the member is in (null when opened for an agent outside it). */
   roomId: string | null;
   /** That room's language, which the member follows unless it has its own. */
@@ -1832,11 +2097,19 @@ function AgentDialog(props: {
   const chatProvider = useChatProviders().data?.providers.find((p) => p.id === a.providerId) ?? null;
   const [perm, setPerm] = useState<string>(a.permissionMode ?? '');
   const [speed, setSpeed] = useState<string>(a.speed ?? '');
+  const [context, setContext] = useState<ContextForm>(() => contextForm(a));
   const [avatar, setAvatar] = useState<string | null>(a.avatar);
   const [language, setLanguage] = useState<string>(a.language ?? '');
   const [chrome, setChrome] = useState(a.chrome === true);
   const [htBrowser, setHtBrowser] = useState(a.browser === true);
   const [defaultReply, setDefaultReply] = useState(props.defaultReply);
+  // The same for the chat's default reply: changed elsewhere, it follows unless changed here.
+  const [defaultBase, setDefaultBase] = useState(props.defaultReply);
+  useEffect(() => {
+    if (props.defaultReply === defaultBase) return;
+    if (defaultReply === defaultBase) setDefaultReply(props.defaultReply);
+    setDefaultBase(props.defaultReply);
+  }, [props.defaultReply]); // eslint-disable-line react-hooks/exhaustive-deps
   const [folder, setFolder] = useState(props.roomWorkspace ?? '');
   const [worktree, setWorktree] = useState(inWorktree(props.roomWorkspace));
   // Saved (here or elsewhere): the fields show the folder the member now works in.
@@ -1852,19 +2125,58 @@ function AgentDialog(props: {
     api.agentDetail(a.id).then(setDetail, () => setDetail(null));
   }, [a.id, a.effective?.reportedAt, a.configPending]);
 
-  const modelChanged = cfg.model !== (a.model ?? '') || cfg.effort !== (a.effort ?? '');
-  const permChanged = perm !== (a.permissionMode ?? '');
-  const chatChanged = isChat && JSON.stringify(chatSettings) !== JSON.stringify(a.chat ?? chatDefaults());
-  const chromeChanged = a.runtimeKind === 'claude' && chrome !== (a.chrome === true);
-  const browserChanged = a.browser !== null && htBrowser !== (a.browser === true);
-  const speedChanged = (SPEED_RUNTIMES.has(a.runtimeKind) || isChat) && speed !== (a.speed ?? '');
-  const configChanged = modelChanged || permChanged || chatChanged || chromeChanged || speedChanged;
-  const avatarChanged = avatar !== a.avatar;
-  const languageChanged = language !== (a.language ?? '');
-  const defaultChanged = !!props.roomId && defaultReply !== props.defaultReply;
+  // What the fields started from: only a field changed here counts as an edit (#17309). The member changed elsewhere
+  // (another window, a save here): fields not edited here follow it, those edited here keep the edit.
+  const [base, setBase] = useState(a);
+  useEffect(() => {
+    if (a === base) return;
+    const same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y);
+    if (displayName === base.displayName) setDisplayName(a.displayName);
+    // The model and the effort each on their own: another window's new model is taken while only the effort was
+    // changed here (#17935).
+    setCfg((cur) => ({
+      model: cur.model === (base.model ?? '') ? (a.model ?? '') : cur.model,
+      effort: cur.effort === (base.effort ?? '') ? (a.effort ?? '') : cur.effort,
+    }));
+    // Each API setting on its own: one changed here stays, the others follow (another window's Pro switch, say).
+    const chatWas = base.chat ?? chatDefaults();
+    const chatNow = a.chat ?? chatDefaults();
+    setChatSettings((cur) => Object.fromEntries(Object.entries(cur).map(([k, v]) => [k, same(v, chatWas[k as keyof typeof chatWas]) ? chatNow[k as keyof typeof chatNow] : v])) as typeof cur);
+    if (perm === (base.permissionMode ?? '')) setPerm(a.permissionMode ?? '');
+    if (speed === (base.speed ?? '')) setSpeed(a.speed ?? '');
+    const contextWas = contextForm(base);
+    const contextNow = contextForm(a);
+    setContext((cur) => ({
+      contextWindow: cur.contextWindow === contextWas.contextWindow ? contextNow.contextWindow : cur.contextWindow,
+      autoCompact: cur.autoCompact === contextWas.autoCompact ? contextNow.autoCompact : cur.autoCompact,
+      contextTier: cur.contextTier === contextWas.contextTier ? contextNow.contextTier : cur.contextTier,
+    }));
+    if (avatar === base.avatar) setAvatar(a.avatar);
+    if (language === (base.language ?? '')) setLanguage(a.language ?? '');
+    if (chrome === (base.chrome === true)) setChrome(a.chrome === true);
+    if (htBrowser === (base.browser === true)) setHtBrowser(a.browser === true);
+    setBase(a);
+  }, [a]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const modelEdited = cfg.model !== (base.model ?? '');
+  const effortEdited = cfg.effort !== (base.effort ?? '');
+  const modelChanged = modelEdited || effortEdited;
+  // Only the API settings changed here are sent (#17935): one changed in another window, even not seen here yet, stays.
+  const chatBase = base.chat ?? chatDefaults();
+  const chatEdits = Object.fromEntries(Object.entries(chatSettings).filter(([k, v]) => v !== chatBase[k as keyof typeof chatBase])) as Partial<typeof chatSettings>;
+  const permChanged = perm !== (base.permissionMode ?? '');
+  const chatChanged = isChat && Object.keys(chatEdits).length > 0;
+  const chromeChanged = a.runtimeKind === 'claude' && chrome !== (base.chrome === true);
+  const browserChanged = a.browser !== null && htBrowser !== (base.browser === true);
+  const speedChanged = (SPEED_RUNTIMES.has(a.runtimeKind) || isChat) && speed !== (base.speed ?? '');
+  const contextChanged = JSON.stringify(context) !== JSON.stringify(contextForm(base));
+  const configChanged = modelChanged || permChanged || chatChanged || chromeChanged || speedChanged || contextChanged;
+  const avatarChanged = avatar !== base.avatar;
+  const languageChanged = language !== (base.language ?? '');
+  const defaultChanged = !!props.roomId && defaultReply !== defaultBase;
   const folderChanged = !!props.roomId && props.roomWorkspace !== null && folder.trim() !== props.roomWorkspace;
   const worktreeChanged = !!props.roomId && props.roomWorkspace !== null && worktree !== inWorktree(props.roomWorkspace);
-  const agentChanged = displayName.trim() !== a.displayName || configChanged || avatarChanged || languageChanged || browserChanged;
+  const agentChanged = displayName.trim() !== base.displayName || configChanged || avatarChanged || languageChanged || browserChanged;
   const dirty = agentChanged || defaultChanged || folderChanged || worktreeChanged;
   const eff = a.effective;
   const reported = a.permission;
@@ -1880,13 +2192,15 @@ function AgentDialog(props: {
       if (worktreeChanged) await api.setMemberWorktree(props.roomId!, a.id, worktree);
       const r = agentChanged
         ? await api.updateAgent(a.id, {
-            ...(displayName.trim() !== a.displayName ? { displayName: displayName.trim() } : {}),
-            ...(modelChanged ? { model: cfg.model || null, effort: cfg.effort || null } : {}),
+            ...(displayName.trim() !== base.displayName ? { displayName: displayName.trim() } : {}),
+            ...(modelEdited ? { model: cfg.model || null } : {}),
+            ...(effortEdited ? { effort: cfg.effort || null } : {}),
             ...(permChanged ? { permissionMode: (perm || null) as PermissionMode | null, ...permissionRiskAck(perm) } : {}),
-            ...(chatChanged ? { chat: chatSettings } : {}),
+            ...(chatChanged ? { chat: chatEdits } : {}),
             ...(chromeChanged ? { chrome } : {}),
             ...(browserChanged ? { browser: htBrowser } : {}),
             ...(speedChanged ? { speed: speed || null } : {}),
+            ...(contextChanged || (modelChanged && a.runtimeKind === 'opencode') ? contextRequest(a.runtimeKind, context, cfg.model) : {}),
             ...(avatarChanged ? { avatar } : {}),
             ...(languageChanged ? { language: asLanguage(language) } : {}),
           })
@@ -1963,15 +2277,23 @@ function AgentDialog(props: {
             />
             <ChatSettingsFields value={chatSettings} model={chatModel} onChange={setChatSettings} />
             <PermissionField runtimeKind="chat" handle={a.handle} value={perm} onChange={setPerm} />
+            <details className="form-more">
+              <summary>{t('common.advanced')}</summary>
+              <ChatContextFields model={chatModel} value={context} onChange={setContext} />
+            </details>
           </>
         ) : !a.isMock && (
           <>
-            <ModelEffortFields runtimeKind={a.runtimeKind} cwd={a.workspace} model={cfg.model} effort={cfg.effort} onChange={setCfg} />
+            <ModelEffortFields runtimeKind={a.runtimeKind} cwd={a.workspace} model={cfg.model} effort={cfg.effort} billing={a.billing} onChange={setCfg} />
             <SpeedField runtimeKind={a.runtimeKind} cwd={a.workspace} model={cfg.model} value={speed} onChange={setSpeed} />
             <PermissionField runtimeKind={a.runtimeKind} cwd={a.workspace} handle={a.handle} value={perm} onChange={setPerm} />
-            {a.runtimeKind === 'claude' && <ChromeCheck checked={chrome} onChange={setChrome} />}
-            {a.runtimeKind === 'kimi' && <KimiBrowserCheck />}
-            {a.browser !== null && <HtBrowserCheck checked={htBrowser} onChange={setHtBrowser} />}
+            {(AUTO_COMPACT_RANGE[a.runtimeKind] || CONTEXT_TIERS[a.runtimeKind] || a.runtimeKind === 'claude' || a.runtimeKind === 'kimi' || a.browser !== null) && <details className="form-more">
+              <summary>{t('common.advanced')}</summary>
+              <ContextFields runtimeKind={a.runtimeKind} cwd={a.workspace} model={cfg.model} metered={a.billing === 'metered_api'} value={context} onChange={setContext} />
+              {a.runtimeKind === 'claude' && <ChromeCheck checked={chrome} onChange={setChrome} />}
+              {a.runtimeKind === 'kimi' && <KimiBrowserCheck />}
+              {a.browser !== null && <HtBrowserCheck checked={htBrowser} onChange={setHtBrowser} />}
+            </details>}
             <CollabModeField agent={a} onResult={setResult} />
           </>
         )}
@@ -1982,7 +2304,15 @@ function AgentDialog(props: {
         <dt>{t('agent.handle')}</dt>
         <dd>@{a.handle}</dd>
         <dt>{t('agent.type')}</dt>
-        <dd>{RUNTIME_NAME[a.runtimeKind]}</dd>
+        <dd>
+          {RUNTIME_NAME[a.runtimeKind]}
+          {props.update && <> · <UpdateArrow update={props.update} /></>}
+        </dd>
+        {props.terminalAvailable && !a.isMock && <>
+          <dt>{t('terminal.memberShell')}</dt>
+          <dd>{t(RUNTIME_SHELL_FOLLOW[a.runtimeKind] === 'all' ? 'terminal.memberShellFollows' :
+            RUNTIME_SHELL_FOLLOW[a.runtimeKind] === 'bash' ? 'terminal.memberShellFollowsBash' : 'terminal.memberShellOwn')}</dd>
+        </>}
         {!a.isMock && (
           <>
             <dt>{t('agent.account')}</dt>
@@ -1993,6 +2323,8 @@ function AgentDialog(props: {
                 </>
               ) : a.providerId ? (
                 <span className="warn-text">{t('agent.unavailable')}</span>
+              ) : isOpenCodeFreeModel(a.runtimeKind, a.model ?? a.effective?.model) ? (
+                <>{t('add.ownLogin')} <span className="badge">{t('billing.free')}</span></>
               ) : a.billing === 'metered_api' ? (
                 <>
                   {t('add.ownLogin')} <MeteredBadge />
@@ -2013,7 +2345,7 @@ function AgentDialog(props: {
           <>
             <dt>{t('agent.running')}</dt>
             <dd title={eff ? `${lz(eff.source)} · ${new Date(eff.reportedAt).toLocaleString(locale, { hourCycle: 'h23' })}` : undefined}>
-              {eff ? t('agent.runningValue', { model: eff.model ? (knownModel(a.runtimeKind, eff.model)?.displayName ?? plainModelId(eff.model)) : '—', effort: eff.effort ? effortName(t, eff.effort) : '—' }) : t('agent.notReported')}
+              {eff ? t('agent.runningValue', { model: eff.model ? modelNameForPicker(a.runtimeKind, knownModel(a.runtimeKind, eff.model)?.displayName ?? plainModelId(eff.model), eff.model, t) : '—', effort: eff.effort ? effortName(t, eff.effort) : '—' }) : t('agent.notReported')}
               {a.configPending && <span className="muted"> · {t('members.pending')}</span>}
               {eff?.mismatch && <div className="warn-text">{lz(eff.mismatch)}</div>}
             </dd>

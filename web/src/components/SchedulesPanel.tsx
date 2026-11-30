@@ -184,6 +184,8 @@ function ScheduleDialog(props: { roomId: string; schedule: ScheduledTask | null;
   const { locale } = usePrefs();
   const s = props.schedule;
   const r = s?.repeat;
+  /** The task as this editor opened it: what an edit is compared with, and the revision it was made on. */
+  const [opened] = useState(() => ({ revision: s?.revision ?? 0, agentIds: s?.agentIds ?? null, prompt: s?.prompt ?? '', repeat: s?.repeat }));
   const inAnHour = new Date(Date.now() + 3600_000);
   inAnHour.setMinutes(0, 0, 0);
   // Every member (agentIds null), or the members picked, in the members' order.
@@ -204,6 +206,10 @@ function ScheduleDialog(props: { roomId: string; schedule: ScheduledTask | null;
   const hours = r?.kind === 'interval' && r.minutes % 60 === 0;
   const [every, setEvery] = useState(r?.kind === 'interval' ? String(hours ? r.minutes / 60 : r.minutes) : '1');
   const [unit, setUnit] = useState<'min' | 'hour'>(r?.kind === 'interval' && !hours ? 'min' : 'hour');
+  // The time controls as opened: untouched, the rule is not sent (the form shows it to the minute, the task may have
+  // seconds, #17751).
+  const repeatForm = JSON.stringify({ kind, at, time, days, every, unit });
+  const [openedRepeatForm] = useState(repeatForm);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -236,9 +242,19 @@ function ScheduleDialog(props: { roomId: string; schedule: ScheduledTask | null;
     setError(null);
     try {
       if (s) {
-        // A one-time task that already ran starts again when given a new time.
-        const restart = s.repeat.kind === 'once' && !s.enabled && s.lastResult !== null;
-        await api.updateSchedule(props.roomId, s.id, { agentIds, prompt, repeat: rep, ...(restart ? { enabled: true } : {}) });
+        const same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y);
+        // A one-time task that already ran starts again when given a new time here; a new text alone leaves a paused
+        // task paused, at its time to the millisecond (#17935).
+        const timeChanged = repeatForm !== openedRepeatForm && !same(rep, opened.repeat);
+        const restart = s.repeat.kind === 'once' && !s.enabled && s.lastResult !== null && timeChanged;
+        // As opened: a change made since elsewhere is refused (look again), and fields not changed here are not sent.
+        await api.updateSchedule(props.roomId, s.id, {
+          revision: opened.revision,
+          ...(same(agentIds, opened.agentIds) ? {} : { agentIds }),
+          ...(prompt === opened.prompt ? {} : { prompt }),
+          ...(timeChanged ? { repeat: rep } : {}),
+          ...(restart ? { enabled: true } : {}),
+        });
       } else {
         await api.createSchedule(props.roomId, { agentIds, prompt, repeat: rep });
       }

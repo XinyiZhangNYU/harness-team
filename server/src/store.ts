@@ -14,19 +14,26 @@ import type {
   RuntimeKind,
   AgentLanguage,
   SenderKind,
-  Task,
   ScheduledTask,
   ScheduleRepeat,
-  TaskStatus,
+  UsageFilter,
   UsageGroup,
   UsageSummary,
   UsageTotals,
+  WorkflowAttempt,
+  WorkflowAttemptState,
+  WorkflowCursor,
+  WorkflowDef,
+  WorkflowRun,
+  WorkflowRunState,
+  WorkflowTemplate,
+  WorkflowVerdict,
 } from '../../shared/protocol.ts';
 import type { TurnUsage } from './adapters/types.ts';
 import { estimateCostUsd } from './pricing.ts';
 import { redactMessageCopy } from './message-copy.ts';
 import { isNotice, type Localized, type NoticeText, zhText } from '../../shared/notices.ts';
-import { DEFAULT_CHAT_MEMBER, SPEED_RUNTIMES, handleKey, isAgentAvatar, type ChatMemberSettings, isAvatarDefaultKey, PERMISSION_MODES, type AvatarDefaultKey, type AvatarDefaults, type CollabMode, type PermissionMode, type RuntimeBilling, type RuntimeKind as Kind } from '../../shared/protocol.ts';
+import { AUTO_COMPACT_RANGE, CONTEXT_TIERS, CONTEXT_WINDOW_RANGES, DEFAULT_CHAT_MEMBER, SPEED_RUNTIMES, handleKey, isAgentAvatar, type ChatMemberSettings, isAvatarDefaultKey, PERMISSION_MODES, type AvatarDefaultKey, type AvatarDefaults, type CollabMode, type PermissionMode, type RuntimeBilling, type RuntimeKind as Kind } from '../../shared/protocol.ts';
 
 export type { DeliveryState } from '../../shared/protocol.ts';
 
@@ -55,6 +62,7 @@ function toRoom(r: Row, defaultResponders: string[] = [], memberWorkspaces: Reco
     autoPaused: Number(r.auto_paused ?? 0) === 1,
     autoHopLimit: r.auto_hop_limit == null || Number(r.auto_hop_limit) < 0 ? null : Number(r.auto_hop_limit),
     projectDir: r.project_dir == null ? null : String(r.project_dir),
+    extraDirs: extraDirsOf(r.extra_dirs_json),
     pinned: Number(r.pinned ?? 0) === 1,
     archived: Number(r.archived ?? 0) === 1,
     agentLanguage: r.agent_language === 'en' ? 'en' : 'zh',
@@ -65,6 +73,17 @@ function toRoom(r: Row, defaultResponders: string[] = [], memberWorkspaces: Reco
 }
 
 const str = (v: unknown) => (v == null ? null : String(v));
+
+/** rooms.extra_dirs_json: a JSON array of paths (anything else: none). */
+function extraDirsOf(v: unknown): string[] {
+  if (typeof v !== 'string') return [];
+  try {
+    const list = JSON.parse(v) as unknown;
+    return Array.isArray(list) ? list.filter((d): d is string => typeof d === 'string' && d.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
 
 /**
  * Delivery errors are stored as text; a translatable one is stored as its JSON (see `encodeError`), so the UI can show
@@ -103,20 +122,6 @@ function toDelivery(r: Row): DeliveryInfo {
     acceptedAt: str(r.accepted_at),
     repliedAt: str(r.replied_at),
     finishedAt: str(r.finished_at),
-  };
-}
-
-function toTask(r: Row): Task {
-  return {
-    id: Number(r.id),
-    roomId: String(r.room_id),
-    title: String(r.title),
-    ...(r.title_redacted === 1 ? { titleRedacted: true as const } : r.title_redacted === null ? { titleRedactionUncertain: true as const } : {}),
-    status: r.status as TaskStatus,
-    assigneeId: str(r.assignee_agent_id),
-    createdBy: String(r.created_by),
-    createdAt: String(r.created_at),
-    updatedAt: String(r.updated_at),
   };
 }
 
@@ -168,9 +173,14 @@ function toAgent(r: Row): Agent {
     chrome: r.runtime_kind === 'claude' ? c.chrome === true : null,
     browser: r.runtime_kind === 'chat' ? null : c.browser === true,
     speed: (SPEED_RUNTIMES.has(r.runtime_kind as RuntimeKind) || r.runtime_kind === 'chat') && typeof c.speed === 'string' && c.speed ? c.speed : null,
+    contextWindow: CONTEXT_WINDOW_RANGES[r.runtime_kind as RuntimeKind] && tokenCount(c.contextWindow) ? (c.contextWindow as number) : null,
+    autoCompact: AUTO_COMPACT_RANGE[r.runtime_kind as RuntimeKind] && tokenCount(c.autoCompact) ? (c.autoCompact as number) : null,
+    contextTier: typeof c.contextTier === 'string' && CONTEXT_TIERS[r.runtime_kind as RuntimeKind]?.includes(c.contextTier) ? c.contextTier : null,
     chat: r.runtime_kind === 'chat' ? chatSettings(c.chat) : null,
   };
 }
+
+const tokenCount = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 
 /** A chat member's settings from its config (missing or invalid values take the defaults). */
 function chatSettings(v: unknown): ChatMemberSettings {
@@ -183,6 +193,7 @@ function chatSettings(v: unknown): ChatMemberSettings {
     browser: typeof o.browser === 'boolean' ? o.browser : DEFAULT_CHAT_MEMBER.browser,
     dailyTokenLimit: int(o.dailyTokenLimit, 0, 1e12, DEFAULT_CHAT_MEMBER.dailyTokenLimit),
     maxToolRounds: int(o.maxToolRounds, 0, 200, DEFAULT_CHAT_MEMBER.maxToolRounds),
+    pro: o.pro === true,
   };
 }
 
@@ -204,6 +215,12 @@ interface AgentConfigJson {
   browser?: boolean;
   /** Agent.speed (Codex, Claude Code and API members); absent = the runtime's own configuration (API: the standard tier). */
   speed?: string;
+  /** Agent.contextWindow (CONTEXT_WINDOW_RANGES runtimes); absent = the model's own window. */
+  contextWindow?: number;
+  /** Agent.autoCompact (AUTO_COMPACT_RANGE runtimes); absent = the runtime's own setting. */
+  autoCompact?: number;
+  /** Agent.contextTier (CONTEXT_TIERS runtimes); absent = the runtime's own setting. */
+  contextTier?: string;
   /** Chat members only: ChatMemberSettings. */
   chat?: Partial<ChatMemberSettings>;
   [k: string]: unknown;
@@ -283,6 +300,141 @@ export interface NewMessage {
   meta?: MessageMeta | null;
   /** Unsent attachments of the same room to bind to this message (in this order). All must bind, or nothing is inserted. */
   attachmentIds?: string[];
+  /** Runs inside the insert's transaction (after the row is written): a throw stores nothing. */
+  within?: (id: string) => void;
+}
+
+/** A workflow run as stored (the card's WorkflowRun adds the attempts and the cost). */
+export interface WorkflowRunRecord {
+  id: string;
+  roomId: string;
+  messageId: string;
+  templateId: string;
+  revision: number;
+  def: WorkflowDef;
+  bindings: Record<string, string>;
+  state: WorkflowRunState;
+  hold: WorkflowRun['hold'];
+  stepKey: string;
+  /** The attempt of the step the run is at (null before the first one exists). */
+  attemptId: string | null;
+  round: number;
+  turnsUsed: number;
+  /** Turns let through on the card past `def.maxTurns`. */
+  extraTurns: number;
+  /** "No limit this time" on the card, for the repair rounds / the turns of this run. */
+  noRoundLimit: boolean;
+  noTurnLimit: boolean;
+  /** The roles as the run started (null: never rebound, the same as `bindings`). */
+  startBindings: Record<string, string> | null;
+  /** When a role was last given to another member (null: never). */
+  bindingsAt: string | null;
+  bindingsRevision: number;
+  /** At a parallel step: its branches that have not ended (the main line waits on the step's own attempt). */
+  branches: WorkflowCursor[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowAttemptRecord extends WorkflowAttempt {
+  runId: string;
+  /** The attempt whose turn this one goes on from (its package); null for the first step. */
+  fromAttemptId: string | null;
+}
+
+function toWorkflowTemplate(r: Row): WorkflowTemplate {
+  return { id: String(r.id), builtIn: false, roomId: null, revision: Number(r.revision), def: JSON.parse(String(r.def_json)) as WorkflowDef, updatedAt: String(r.updated_at) };
+}
+
+function toWorkflowRun(r: Row): WorkflowRunRecord {
+  return {
+    id: String(r.id),
+    roomId: String(r.room_id),
+    messageId: String(r.message_id),
+    templateId: String(r.template_id),
+    revision: Number(r.revision),
+    def: JSON.parse(String(r.def_json)) as WorkflowDef,
+    bindings: JSON.parse(String(r.bindings_json)) as Record<string, string>,
+    state: String(r.state) as WorkflowRunState,
+    hold: r.hold_json == null ? null : (JSON.parse(String(r.hold_json)) as WorkflowRun['hold']),
+    stepKey: String(r.step_key),
+    attemptId: r.attempt_id == null ? null : String(r.attempt_id),
+    round: Number(r.round),
+    turnsUsed: Number(r.turns_used),
+    extraTurns: Number(r.extra_turns ?? 0),
+    noRoundLimit: Number(r.no_round_limit ?? 0) === 1,
+    noTurnLimit: Number(r.no_turn_limit ?? 0) === 1,
+    startBindings: r.start_bindings_json == null ? null : (JSON.parse(String(r.start_bindings_json)) as Record<string, string>),
+    bindingsAt: r.bindings_at == null ? null : String(r.bindings_at),
+    bindingsRevision: Number(r.bindings_rev ?? 0),
+    branches: r.branches_json == null ? [] : (JSON.parse(String(r.branches_json)) as WorkflowCursor[]),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+type AttemptNotes = Pick<WorkflowAttemptRecord, 'verdict' | 'reported' | 'brief' | 'adopted' | 'adopt' | 'disputes' | 'ruling' | 'note' | 'waitUntil' | 'pastTurnLimit' | 'confirmed' | 'adoptFrom'>;
+
+/**
+ * `verdict_json` holds the verdict the run went on by (its fields at the top, absent when there is none), the member's
+ * own one in `reported`, and the brief and adopted suggestions.
+ */
+function verdictOf(json: unknown, by: unknown): AttemptNotes {
+  if (json == null) return { verdict: null, reported: null, brief: null };
+  const { reported, brief, adopted, adopt, disputes, ruling, note, waitUntil, pastTurnLimit, confirmed, adoptFrom, ...rest } = JSON.parse(String(json)) as Partial<WorkflowVerdict> & Omit<AttemptNotes, 'verdict'>;
+  const verdict = typeof rest.verdict === 'string' ? (rest as WorkflowVerdict) : null;
+  return {
+    verdict,
+    // Stored before `reported` existed: a verdict the member gave is its report.
+    reported: reported ?? (by === 'agent' ? verdict : null),
+    brief: brief ?? null,
+    ...(adopted?.length ? { adopted } : {}),
+    ...(adopt?.length ? { adopt } : {}),
+    ...(disputes?.length ? { disputes } : {}),
+    ...(ruling ? { ruling } : {}),
+    ...(note ? { note } : {}),
+    ...(waitUntil ? { waitUntil } : {}),
+    ...(pastTurnLimit ? { pastTurnLimit } : {}),
+    ...(confirmed ? { confirmed } : {}),
+    ...(adoptFrom ? { adoptFrom } : {}),
+  };
+}
+
+function verdictJson(a: AttemptNotes): string | null {
+  const o = {
+    ...(a.verdict ?? {}),
+    ...(a.reported ? { reported: a.reported } : {}),
+    ...(a.brief ? { brief: a.brief } : {}),
+    ...(a.adopted?.length ? { adopted: a.adopted } : {}),
+    ...(a.adopt?.length ? { adopt: a.adopt } : {}),
+    ...(a.disputes?.length ? { disputes: a.disputes } : {}),
+    ...(a.ruling ? { ruling: a.ruling } : {}),
+    ...(a.note ? { note: a.note } : {}),
+    ...(a.waitUntil ? { waitUntil: a.waitUntil } : {}),
+    ...(a.pastTurnLimit ? { pastTurnLimit: true } : {}),
+    ...(a.confirmed ? { confirmed: true } : {}),
+    ...(a.adoptFrom ? { adoptFrom: a.adoptFrom } : {}),
+  };
+  return Object.keys(o).length ? JSON.stringify(o) : null;
+}
+
+function toWorkflowAttempt(r: Row): WorkflowAttemptRecord {
+  return {
+    id: String(r.id),
+    runId: String(r.run_id),
+    stepKey: String(r.step_key),
+    round: Number(r.round),
+    n: Number(r.n),
+    agentId: String(r.agent_id),
+    readOnly: !!Number(r.read_only),
+    fromAttemptId: r.from_attempt_id == null ? null : String(r.from_attempt_id),
+    messageId: r.message_id == null ? null : String(r.message_id),
+    state: String(r.state) as WorkflowAttemptState,
+    ...verdictOf(r.verdict_json, r.verdict_by),
+    verdictBy: r.verdict_by == null ? null : (String(r.verdict_by) as 'agent' | 'user'),
+    createdAt: String(r.created_at),
+    endedAt: r.ended_at == null ? null : String(r.ended_at),
+  };
 }
 
 export interface NewDelivery {
@@ -325,13 +477,14 @@ export class Store {
   }
 
   // ---- rooms ----
-  createRoom(name: string, projectDir: string | null = null, agentLanguage: AgentLanguage = 'zh', parallelInFolder = false): Room {
+  createRoom(name: string, projectDir: string | null = null, agentLanguage: AgentLanguage = 'zh', parallelInFolder = false, extraDirs: string[] = []): Room {
     const id = randomUUID();
     this.db
       .prepare('INSERT INTO rooms (id, name, created_at, project_dir, auto_hop_limit, agent_language) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, name, now(), projectDir, NO_HOP_LIMIT, agentLanguage);
     // Only when asked: older databases (migration tests) create rooms before the column exists.
     if (parallelInFolder) this.db.prepare('UPDATE rooms SET parallel_in_folder = 1 WHERE id = ?').run(id);
+    if (extraDirs.length) this.db.prepare('UPDATE rooms SET extra_dirs_json = ? WHERE id = ?').run(JSON.stringify(extraDirs), id);
     return this.getRoom(id)!;
   }
 
@@ -342,6 +495,10 @@ export class Store {
     this.db
       .prepare('UPDATE rooms SET name = ?, auto_paused = ?, auto_hop_limit = ?, project_dir = ?, pinned = ?, archived = ?, agent_language = ?, parallel_in_folder = ? WHERE id = ?')
       .run(next.name, next.autoPaused ? 1 : 0, next.autoHopLimit ?? NO_HOP_LIMIT, next.projectDir, next.pinned ? 1 : 0, next.archived ? 1 : 0, next.agentLanguage, next.parallelInFolder ? 1 : 0, id);
+    // Only when changed: older databases (migration tests) update rooms before the column exists.
+    if (patch.extraDirs !== undefined) {
+      this.db.prepare('UPDATE rooms SET extra_dirs_json = ? WHERE id = ?').run(next.extraDirs.length ? JSON.stringify(next.extraDirs) : null, id);
+    }
     return this.getRoom(id)!;
   }
 
@@ -440,8 +597,33 @@ export class Store {
    * which is the user's (the server only listens on loopback).
    */
   usageSummary(from: string | null, to: string | null): Omit<UsageSummary, 'from' | 'to'> {
-    const where = 'WHERE (? IS NULL OR at >= ?) AND (? IS NULL OR at < ?)';
+    const { overall, group, days } = this.usageAggregation(from, to);
+    return {
+      totals: overall(),
+      byProject: group('COALESCE(project_dir, workspace)'),
+      byRoom: group('room_id'),
+      byModel: group('model', 'runtime_kind'),
+      byAgent: group('agent_id'),
+      byDay: days(),
+    };
+  }
+
+  usageDays(from: string | null, to: string | null, filter: UsageFilter): UsageGroup[] {
+    return this.usageAggregation(from, to, filter).days();
+  }
+
+  private usageAggregation(from: string | null, to: string | null, filter?: UsageFilter) {
+    let where = 'WHERE (? IS NULL OR at >= ?) AND (? IS NULL OR at < ?)';
     const args = [from, from, to, to];
+    if (filter) {
+      const column = { project: 'COALESCE(project_dir, workspace)', room: 'room_id', model: 'model', member: 'agent_id' }[filter.group];
+      where += ` AND ${column} IS ?`;
+      args.push(filter.key);
+      if (filter.group === 'model') {
+        where += ' AND runtime_kind = ?';
+        args.push(filter.runtimeKind ?? null);
+      }
+    }
     const cols = `COUNT(DISTINCT reply_message_id) AS turns, SUM(input_tokens) AS input, SUM(cache_read_tokens) AS cache_read,
       SUM(cache_write_tokens) AS cache_write, SUM(output_tokens) AS output, SUM(reasoning_tokens) AS reasoning, SUM(cost_usd) AS cost`;
     // Rows without the runtime's own cost (Codex, Antigravity) are priced from the list-price table, per model and
@@ -535,13 +717,13 @@ export class Store {
         };
       });
     };
-    const all = mapKey('', null);
     return {
-      totals: totals(this.db.prepare(`SELECT ${cols} FROM usage_records ${where}`).get(...args) as Row | undefined, estimates("''", false).get(all), tokenTurns("''", false).get(all)),
-      byProject: group('COALESCE(project_dir, workspace)'),
-      byModel: group('model', 'runtime_kind'),
-      byAgent: group('agent_id'),
-      byDay: group(`date(at, 'localtime')`, '', `ORDER BY date(at, 'localtime')`),
+      overall: () => {
+        const all = mapKey('', null);
+        return totals(this.db.prepare(`SELECT ${cols} FROM usage_records ${where}`).get(...args) as Row | undefined, estimates("''", false).get(all), tokenTurns("''", false).get(all));
+      },
+      group,
+      days: () => group(`date(at, 'localtime')`, '', `ORDER BY date(at, 'localtime')`),
     };
   }
 
@@ -586,6 +768,24 @@ export class Store {
   memberWorkspace(roomId: string, agentId: string): string | null {
     const r = this.db.prepare('SELECT * FROM room_members WHERE room_id = ? AND agent_id = ?').get(roomId, agentId) as Row | undefined;
     return r?.workspace == null ? null : String(r.workspace);
+  }
+
+  /** The chat's folders this member's sessions there were ever given (see migration 49). */
+  givenDirs(roomId: string, agentId: string): string[] {
+    const r = this.db.prepare('SELECT given_dirs_json FROM room_members WHERE room_id = ? AND agent_id = ?').get(roomId, agentId) as Row | undefined;
+    try {
+      const v = JSON.parse(String(r?.given_dirs_json ?? '[]')) as unknown;
+      return Array.isArray(v) ? v.filter((d): d is string => typeof d === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Adds folders a session of this member in this chat was given. */
+  addGivenDirs(roomId: string, agentId: string, dirs: string[]): void {
+    const had = this.givenDirs(roomId, agentId);
+    const next = [...had, ...dirs.filter((d) => !had.includes(d))];
+    if (next.length !== had.length) this.db.prepare('UPDATE room_members SET given_dirs_json = ? WHERE room_id = ? AND agent_id = ?').run(JSON.stringify(next), roomId, agentId);
   }
 
   setMemberWorkspace(roomId: string, agentId: string, workspace: string | null): boolean {
@@ -658,6 +858,9 @@ export class Store {
     chrome?: boolean;
     browser?: boolean;
     speed?: string | null;
+    contextWindow?: number | null;
+    autoCompact?: number | null;
+    contextTier?: string | null;
     /** Chat members: their provider. */
     providerId?: string | null;
     chat?: ChatMemberSettings | null;
@@ -683,6 +886,9 @@ export class Store {
       chrome: input.runtimeKind === 'claude' ? input.chrome === true : null,
       browser: input.runtimeKind === 'chat' ? null : input.browser === true,
       speed: SPEED_RUNTIMES.has(input.runtimeKind) || input.runtimeKind === 'chat' ? (input.speed ?? null) : null,
+      contextWindow: CONTEXT_WINDOW_RANGES[input.runtimeKind] ? (input.contextWindow ?? null) : null,
+      autoCompact: AUTO_COMPACT_RANGE[input.runtimeKind] ? (input.autoCompact ?? null) : null,
+      contextTier: CONTEXT_TIERS[input.runtimeKind] ? (input.contextTier ?? null) : null,
       chat: input.runtimeKind === 'chat' ? (input.chat ?? { ...DEFAULT_CHAT_MEMBER }) : null,
     };
     const config: AgentConfigJson = {};
@@ -695,6 +901,9 @@ export class Store {
     if (agent.chrome) config.chrome = true;
     if (agent.browser) config.browser = true;
     if (agent.speed) config.speed = agent.speed;
+    if (agent.contextWindow) config.contextWindow = agent.contextWindow;
+    if (agent.autoCompact) config.autoCompact = agent.autoCompact;
+    if (agent.contextTier) config.contextTier = agent.contextTier;
     this.db
       .prepare(
         `INSERT INTO agents (id, handle, display_name, runtime_kind, is_mock, config_json, created_at, provider_id, collab_mode)
@@ -743,6 +952,9 @@ export class Store {
       chrome?: boolean;
       browser?: boolean;
       speed?: string | null;
+      contextWindow?: number | null;
+      autoCompact?: number | null;
+      contextTier?: string | null;
       chat?: ChatMemberSettings;
     },
   ): Agent {
@@ -781,6 +993,18 @@ export class Store {
     if (patch.speed !== undefined) {
       if (patch.speed) config.speed = patch.speed;
       else delete config.speed;
+    }
+    if (patch.contextWindow !== undefined) {
+      if (patch.contextWindow) config.contextWindow = patch.contextWindow;
+      else delete config.contextWindow;
+    }
+    if (patch.autoCompact !== undefined) {
+      if (patch.autoCompact) config.autoCompact = patch.autoCompact;
+      else delete config.autoCompact;
+    }
+    if (patch.contextTier !== undefined) {
+      if (patch.contextTier) config.contextTier = patch.contextTier;
+      else delete config.contextTier;
     }
     if (patch.displayName !== undefined) {
       this.db.prepare('UPDATE agents SET display_name = ?, config_json = ? WHERE id = ?').run(patch.displayName, JSON.stringify(config), id);
@@ -920,6 +1144,13 @@ export class Store {
 
   // ---- messages ----
 
+  countPendingWorkflowProposals(roomId: string, agentId: string): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE room_id = ? AND sender_id = ?
+      AND sender_kind = 'agent' AND json_extract(meta_json, '$.type') = 'workflowProposal'
+      AND json_extract(meta_json, '$.proposal.state') = 'pending'`).get(roomId, agentId) as { n: number };
+    return row.n;
+  }
+
   /** Inserts a message with the next per-room seq inside a write transaction. */
   insertMessage(input: NewMessage): Message {
     const copy = redactMessageCopy(input.body, input.meta ?? null);
@@ -962,6 +1193,7 @@ export class Store {
           copy.changed || input.contentRedacted ? 1 : input.contentRedacted === null ? null : 0,
         );
       for (const a of atts) this.db.prepare('UPDATE attachments SET message_id = ? WHERE id = ?').run(id, a.id);
+      input.within?.(id);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1079,6 +1311,16 @@ export class Store {
         .prepare('SELECT * FROM (SELECT * FROM messages WHERE room_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq')
         .all(roomId, limit) as Row[]
     ).map(toMessage);
+  }
+
+  /** Queue previews outside the history page, without turning them into a pagination boundary. */
+  queuedMessagesBefore(roomId: string, beforeSeq: number): Message[] {
+    return (this.db.prepare(
+      `SELECT m.* FROM messages m JOIN (
+         SELECT DISTINCT message_id FROM deliveries WHERE room_id = ? AND state IN ('queued','held')
+       ) q ON q.message_id = m.id
+       WHERE m.seq < ? AND m.kind = 'chat' AND m.sender_kind IN ('user','agent') ORDER BY m.seq`,
+    ).all(roomId, beforeSeq) as Row[]).map(toMessage);
   }
 
   updateMessage(
@@ -1251,6 +1493,261 @@ export class Store {
     return { deliveries: deliveries.map(toDelivery), messages: messages.map(toMessage) };
   }
 
+  /** A member's messages of one turn in a chat: everything it posted in reply to `replyTo`, in order. */
+  turnMessages(roomId: string, agentId: string, replyTo: string): Message[] {
+    return (
+      this.db.prepare(`SELECT * FROM messages WHERE room_id = ? AND sender_id = ? AND reply_to = ? ORDER BY seq`).all(roomId, agentId, replyTo) as Row[]
+    ).map(toMessage);
+  }
+
+  /** The deliveries one turn answered (they share the turn's first reply message). */
+  deliveriesAnsweredBy(replyMessageId: string): DeliveryInfo[] {
+    return (this.db.prepare('SELECT * FROM deliveries WHERE reply_message_id = ? ORDER BY created_at, rowid').all(replyMessageId) as Row[]).map(toDelivery);
+  }
+
+  /** Runs `fn` as one write transaction (its store calls must not open their own). */
+  private txDepth = 0;
+
+  /** One transaction; one inside another is a savepoint of it (its own failure undoes only its own writes). */
+  transaction<T>(fn: () => T): T {
+    const depth = this.txDepth;
+    this.db.exec(depth ? `SAVEPOINT tx${depth}` : 'BEGIN IMMEDIATE');
+    this.txDepth++;
+    try {
+      const out = fn();
+      this.db.exec(depth ? `RELEASE tx${depth}` : 'COMMIT');
+      return out;
+    } catch (e) {
+      this.db.exec(depth ? `ROLLBACK TO tx${depth}; RELEASE tx${depth}` : 'ROLLBACK');
+      throw e;
+    } finally {
+      this.txDepth--;
+    }
+  }
+
+  /** Handoff messages of a chat still held (waiting for their source member, or for the user to confirm). */
+  heldHandoffs(roomId: string | null = null): Message[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM messages WHERE (? IS NULL OR room_id = ?) AND json_extract(meta_json, '$.type') = 'handoff'
+           AND json_extract(meta_json, '$.state') IN ('waiting','confirm') ORDER BY room_id, seq`,
+        )
+        .all(roomId, roomId) as Row[]
+    ).map(toMessage);
+  }
+
+  // ---- workflows (DETAILED_DESIGN §17) ----
+
+  listWorkflowTemplates(): WorkflowTemplate[] {
+    return (this.db.prepare('SELECT * FROM workflow_templates ORDER BY updated_at, id').all() as Row[]).map(toWorkflowTemplate);
+  }
+
+  getWorkflowTemplate(id: string): WorkflowTemplate | undefined {
+    const r = this.db.prepare('SELECT * FROM workflow_templates WHERE id = ?').get(id) as Row | undefined;
+    return r ? toWorkflowTemplate(r) : undefined;
+  }
+
+  /** New when `id` is absent; else overwrites it when `revision` is its current one (null otherwise). */
+  saveWorkflowTemplate(input: { def: WorkflowDef; id?: string; revision?: number }): WorkflowTemplate | null {
+    const ts = now();
+    if (!input.id) {
+      const id = randomUUID();
+      this.db.prepare('INSERT INTO workflow_templates (id, revision, def_json, updated_at) VALUES (?, 1, ?, ?)').run(id, JSON.stringify(input.def), ts);
+      return this.getWorkflowTemplate(id)!;
+    }
+    const changed = this.db
+      .prepare('UPDATE workflow_templates SET revision = revision + 1, def_json = ?, updated_at = ? WHERE id = ? AND revision = ?')
+      .run(JSON.stringify(input.def), ts, input.id, input.revision ?? -1).changes;
+    return Number(changed) ? this.getWorkflowTemplate(input.id)! : null;
+  }
+
+  deleteWorkflowTemplate(id: string): boolean {
+    const gone = Number(this.db.prepare('DELETE FROM workflow_templates WHERE id = ?').run(id).changes) > 0;
+    if (gone) this.db.prepare('DELETE FROM workflow_template_rooms WHERE template_id = ?').run(id);
+    return gone;
+  }
+
+  /** The user's edits of built-in templates, by id (`def` null: restored to the default, at that revision). */
+  listBuiltInEdits(): Map<string, { revision: number; def: WorkflowDef | null; updatedAt: string }> {
+    const rows = this.db.prepare('SELECT * FROM workflow_builtin_edits').all() as Row[];
+    return new Map(rows.map((r) => [String(r.id), { revision: Number(r.revision), def: r.def_json == null ? null : JSON.parse(String(r.def_json)) as WorkflowDef, updatedAt: String(r.updated_at) }]));
+  }
+
+  /** A built-in template edited: `revision` is the current one (0 while never edited); null when it was changed meanwhile. */
+  saveBuiltInEdit(id: string, def: WorkflowDef, revision: number): { revision: number; def: WorkflowDef | null; updatedAt: string } | null {
+    const ts = now();
+    const json = JSON.stringify(def);
+    const changed = revision === 0
+      ? this.db.prepare('INSERT OR IGNORE INTO workflow_builtin_edits (id, revision, def_json, updated_at) VALUES (?, 1, ?, ?)').run(id, json, ts).changes
+      : this.db.prepare('UPDATE workflow_builtin_edits SET revision = revision + 1, def_json = ?, updated_at = ? WHERE id = ? AND revision = ?').run(json, ts, id, revision).changes;
+    return Number(changed) ? this.listBuiltInEdits().get(id)! : null;
+  }
+
+  /**
+   * "Restore default" of the version the user saw (`revision`): the built-in template as shipped again, at the next
+   * revision. False when it changed meanwhile; true (nothing to do) when it is the default at that revision already.
+   */
+  restoreBuiltInEdit(id: string, revision: number): boolean {
+    const changed = this.db
+      .prepare('UPDATE workflow_builtin_edits SET def_json = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ? AND def_json IS NOT NULL')
+      .run(now(), id, revision).changes;
+    if (Number(changed)) return true;
+    const row = this.listBuiltInEdits().get(id);
+    return row ? row.def === null && row.revision === revision : revision === 0;
+  }
+
+  /** The chats each template is offered in (`rooms` null or absent: every chat) and the revision of that choice. */
+  workflowTemplateRooms(): Map<string, { rooms: string[] | null; revision: number }> {
+    const rows = this.db.prepare('SELECT * FROM workflow_template_rooms').all() as Row[];
+    return new Map(rows.map((r) => [String(r.template_id), {
+      rooms: r.room_ids_json == null ? null : JSON.parse(String(r.room_ids_json)) as string[],
+      revision: Number(r.revision),
+    }]));
+  }
+
+  /**
+   * null: every chat. `expected`: the revision the user saw (0 while never set); false when it changed meanwhile.
+   * Without it (a new template) it is set as it is.
+   */
+  setWorkflowTemplateRooms(templateId: string, roomIds: string[] | null, expected?: number): boolean {
+    const revision = this.workflowTemplateRooms().get(templateId)?.revision ?? 0;
+    if (expected !== undefined && expected !== revision) return false;
+    this.db
+      .prepare('INSERT INTO workflow_template_rooms (template_id, room_ids_json, revision) VALUES (?, ?, ?) ON CONFLICT(template_id) DO UPDATE SET room_ids_json = excluded.room_ids_json, revision = excluded.revision')
+      .run(templateId, roomIds === null ? null : JSON.stringify(roomIds), revision + 1);
+    return true;
+  }
+
+  insertWorkflowRun(r: Omit<WorkflowRunRecord, 'createdAt' | 'updatedAt' | 'branches' | 'extraTurns' | 'noRoundLimit' | 'noTurnLimit' | 'startBindings' | 'bindingsAt' | 'bindingsRevision'>): void {
+    const ts = now();
+    this.db
+      .prepare(
+        `INSERT INTO workflow_runs (id, room_id, message_id, template_id, revision, def_json, bindings_json, state, hold_json, step_key, attempt_id,
+           round, turns_used, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(r.id, r.roomId, r.messageId, r.templateId, r.revision, JSON.stringify(r.def), JSON.stringify(r.bindings), r.state, r.hold ? JSON.stringify(r.hold) : null,
+        r.stepKey, r.attemptId, r.round, r.turnsUsed, ts, ts);
+  }
+
+  getWorkflowRun(id: string): WorkflowRunRecord | undefined {
+    const r = this.db.prepare('SELECT * FROM workflow_runs WHERE id = ?').get(id) as Row | undefined;
+    return r ? toWorkflowRun(r) : undefined;
+  }
+
+  /** Runs not finished or cancelled, and ended runs with a step whose turn had not ended yet (every chat). */
+  workflowRunsToRecover(): WorkflowRunRecord[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM workflow_runs r WHERE state IN ('running','paused')
+             OR EXISTS (SELECT 1 FROM workflow_attempts a WHERE a.run_id = r.id AND a.state = 'running') ORDER BY created_at, id`,
+        )
+        .all() as Row[]
+    ).map(toWorkflowRun);
+  }
+
+  workflowRunIds(): string[] {
+    return (this.db.prepare('SELECT id FROM workflow_runs ORDER BY created_at, id').all() as Row[]).map((r) => String(r.id));
+  }
+
+  lastWorkflowRun(roomId: string): WorkflowRunRecord | undefined {
+    // The run started last, or whose roles were set last (a rebind is the user's latest choice too).
+    const r = this.db
+      .prepare('SELECT * FROM workflow_runs WHERE room_id = ? ORDER BY max(created_at, coalesce(bindings_at, created_at)) DESC, rowid DESC LIMIT 1')
+      .get(roomId) as Row | undefined;
+    return r ? toWorkflowRun(r) : undefined;
+  }
+
+  updateWorkflowRun(
+    id: string,
+    patch: Partial<
+      Pick<WorkflowRunRecord, 'state' | 'hold' | 'stepKey' | 'attemptId' | 'round' | 'turnsUsed' | 'branches' | 'extraTurns' | 'noRoundLimit' | 'noTurnLimit' | 'bindings' | 'startBindings' | 'bindingsAt' | 'bindingsRevision'>
+    >,
+  ): WorkflowRunRecord {
+    const cur = this.getWorkflowRun(id);
+    if (!cur) throw new Error(`workflow run ${id} not found`);
+    const next = { ...cur, ...patch };
+    this.db
+      .prepare(
+        `UPDATE workflow_runs SET state = ?, hold_json = ?, step_key = ?, attempt_id = ?, round = ?, turns_used = ?, branches_json = ?, extra_turns = ?,
+           no_round_limit = ?, no_turn_limit = ?, bindings_json = ?, start_bindings_json = ?, bindings_at = ?, bindings_rev = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(next.state, next.hold ? JSON.stringify(next.hold) : null, next.stepKey, next.attemptId, next.round, next.turnsUsed,
+        next.branches.length ? JSON.stringify(next.branches) : null, next.extraTurns, next.noRoundLimit ? 1 : 0, next.noTurnLimit ? 1 : 0, JSON.stringify(next.bindings),
+        next.startBindings ? JSON.stringify(next.startBindings) : null, next.bindingsAt, next.bindingsRevision, now(), id);
+    return this.getWorkflowRun(id)!;
+  }
+
+  insertWorkflowAttempt(a: Pick<WorkflowAttemptRecord, 'id' | 'runId' | 'stepKey' | 'round' | 'n' | 'agentId' | 'readOnly' | 'fromAttemptId'>): WorkflowAttemptRecord {
+    this.db
+      .prepare(
+        `INSERT INTO workflow_attempts (id, run_id, step_key, round, n, agent_id, read_only, from_attempt_id, state, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(a.id, a.runId, a.stepKey, a.round, a.n, a.agentId, a.readOnly ? 1 : 0, a.fromAttemptId, now());
+    return this.getWorkflowAttempt(a.id)!;
+  }
+
+  getWorkflowAttempt(id: string): WorkflowAttemptRecord | undefined {
+    const r = this.db.prepare('SELECT * FROM workflow_attempts WHERE id = ?').get(id) as Row | undefined;
+    return r ? toWorkflowAttempt(r) : undefined;
+  }
+
+  workflowAttempts(runId: string): WorkflowAttemptRecord[] {
+    return (this.db.prepare('SELECT * FROM workflow_attempts WHERE run_id = ? ORDER BY created_at, rowid').all(runId) as Row[]).map(toWorkflowAttempt);
+  }
+
+  updateWorkflowAttempt(
+    id: string,
+    patch: Partial<
+      Pick<
+        WorkflowAttemptRecord,
+        'state' | 'messageId' | 'verdict' | 'verdictBy' | 'reported' | 'brief' | 'adopted' | 'adopt' | 'disputes' | 'ruling' | 'note' | 'waitUntil' | 'pastTurnLimit' | 'confirmed' | 'adoptFrom' | 'endedAt' | 'agentId' | 'readOnly'
+      >
+    >,
+  ): WorkflowAttemptRecord {
+    const cur = this.getWorkflowAttempt(id);
+    if (!cur) throw new Error(`workflow attempt ${id} not found`);
+    const next = { ...cur, ...patch };
+    this.db
+      .prepare('UPDATE workflow_attempts SET state = ?, message_id = ?, verdict_json = ?, verdict_by = ?, ended_at = ?, agent_id = ?, read_only = ? WHERE id = ?')
+      .run(next.state, next.messageId, verdictJson(next), next.verdictBy, next.endedAt, next.agentId, next.readOnly ? 1 : 0, id);
+    return this.getWorkflowAttempt(id)!;
+  }
+
+  /**
+   * Estimated cost of the turns that wrote these replies (as in usageSummary: the runtime's own cost, else the list
+   * price of its tokens); null when none could be priced.
+   */
+  replyCost(replyMessageIds: string[]): number | null {
+    if (!replyMessageIds.length) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT reply_message_id, runtime_kind, model, date(at, 'localtime') AS d, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+           cost_usd, unpriced FROM usage_records WHERE reply_message_id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(replyMessageIds)) as Row[];
+    const covered = new Set(rows.filter((r) => r.cost_usd != null).map((r) => String(r.reply_message_id)));
+    let cost = 0;
+    let priced = false;
+    for (const r of rows) {
+      if (r.cost_usd != null) {
+        cost += Number(r.cost_usd);
+        priced = true;
+        continue;
+      }
+      if (covered.has(String(r.reply_message_id)) || Number(r.unpriced)) continue;
+      const tokens = { input: Number(r.input_tokens ?? 0), cacheRead: Number(r.cache_read_tokens ?? 0), cacheWrite: Number(r.cache_write_tokens ?? 0), output: Number(r.output_tokens ?? 0) };
+      const c = estimateCostUsd(String(r.runtime_kind), r.model == null ? null : String(r.model), String(r.d), tokens);
+      if (c !== null) {
+        cost += c;
+        priced = true;
+      }
+    }
+    return priced ? cost : null;
+  }
+
   /** Notices of interrupted turns the user chose to continue at the next start (see `Core.resumeTurn`). */
   autoResumeNotices(): Message[] {
     return (
@@ -1279,61 +1776,6 @@ export class Store {
       )
       .all(roomId, opts.state ?? null, opts.state ?? null, opts.minSeq ?? 0, opts.beforeSeq ?? null, opts.beforeSeq ?? null) as Row[];
     return rows.map(toDelivery);
-  }
-
-  // ---- tasks ----
-  createTask(input: {
-    roomId: string;
-    title: string;
-    titleRedacted?: boolean;
-    assigneeId: string | null;
-    createdBy: string;
-    sourceMessageId?: string | null;
-    status?: TaskStatus;
-  }): Task {
-    const ts = now();
-    const res = this.db
-      .prepare(
-        `INSERT INTO tasks (room_id, title, status, assignee_agent_id, created_by, source_message_id, created_at, updated_at, title_redacted)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.roomId,
-        input.title,
-        input.status ?? 'todo',
-        input.assigneeId,
-        input.createdBy,
-        input.sourceMessageId ?? null,
-        ts,
-        ts,
-        input.titleRedacted ? 1 : 0,
-      );
-    return this.getTask(Number(res.lastInsertRowid))!;
-  }
-
-  getTask(id: number): Task | undefined {
-    const r = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as Row | undefined;
-    return r ? toTask(r) : undefined;
-  }
-
-  listTasks(roomId: string): Task[] {
-    return (this.db.prepare('SELECT * FROM tasks WHERE room_id = ? ORDER BY id').all(roomId) as Row[]).map(toTask);
-  }
-
-  updateTask(id: number, patch: { title?: string; titleRedacted?: boolean; status?: TaskStatus; assigneeId?: string | null }): Task {
-    const cur = this.getTask(id);
-    if (!cur) throw new Error(`task ${id} not found`);
-    this.db
-      .prepare('UPDATE tasks SET title = ?, status = ?, assignee_agent_id = ?, updated_at = ?, title_redacted = ? WHERE id = ?')
-      .run(
-        patch.title ?? cur.title,
-        patch.status ?? cur.status,
-        patch.assigneeId === undefined ? cur.assigneeId : patch.assigneeId,
-        now(),
-        patch.titleRedacted === undefined ? cur.titleRedacted ? 1 : cur.titleRedactionUncertain ? null : 0 : patch.titleRedacted ? 1 : 0,
-        id,
-      );
-    return this.getTask(id)!;
   }
 
   // ---- scheduled tasks ----

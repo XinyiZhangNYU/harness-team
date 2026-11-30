@@ -5,12 +5,13 @@ import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { realPath, relativeInside } from '../../path-key.ts';
-import { type AgentLanguage, type AlwaysAllowedApp, type ApprovalDecision, DEFAULT_BROWSER_SETTINGS, type BrowserChoice, type BrowserSettings } from '../../../../shared/protocol.ts';
+import { type AgentLanguage, type AlwaysAllowedApp, type ApprovalDecision, DEFAULT_BROWSER_SETTINGS, type BrowserChoice, type BrowserMode, type BrowserSettings, type BrowserSettingsUpdate } from '../../../../shared/protocol.ts';
 import { checkUrl, FetchError, privateHost } from './web-fetch.ts';
 import { JsonRpcProcess, RpcError } from '../codex/rpc.ts';
 import type { MediaCaps } from './project-tools.ts';
 import { KeyFiles, type SecretBox } from './secrets.ts';
 import type { ToolDef, ToolMedia } from './wire.ts';
+import type { EmbeddedBrowserBridge, EmbeddedBrowserTarget } from './embedded-browser.ts';
 
 /**
  * Browser tools of chat members: Playwright MCP (@playwright/mcp, Apache-2.0) over stdio, driving the system's own
@@ -111,7 +112,8 @@ export function findBrowser(choice: BrowserChoice = 'auto'): FoundBrowser | null
 }
 
 /** Why chat members cannot use the browser on this computer (null = they can). */
-export function browserUnavailable(): 'package' | 'no_browser' | null {
+export function browserUnavailable(embedded = false): 'package' | 'no_browser' | null {
+  if (embedded) return null;
   if (!browserCli()) return 'package';
   if (!findBrowser()) return 'no_browser';
   return null;
@@ -131,6 +133,11 @@ export interface BrowserProfile {
   name: string;
   /** Playwright's extension is installed in it. */
   extension: boolean;
+}
+
+export function externalBrowserProfile(settings: BrowserSettings, profiles: BrowserProfile[] = browserProfiles()): BrowserProfile | undefined {
+  const eligible = profiles.filter((p) => p.extension && !!installedBrowsers()[p.browser]);
+  return eligible.find((p) => p.browser === settings.browser) ?? eligible[0];
 }
 
 /** The user's own browser data folder for each browser. */
@@ -269,18 +276,34 @@ export function profilesText(
   return lines.join('\n');
 }
 
-/** The app's browser settings: one file in the data folder (the defaults when it is missing or unreadable). */
+type BrowserPolicy = Omit<BrowserSettings, 'browser' | 'mode' | 'alwaysApps'>;
+type StoredBrowserSettings = Pick<BrowserSettings, 'browser' | 'mode' | 'alwaysApps'> & Record<BrowserMode, BrowserPolicy>;
+
+function browserPolicy(value: unknown): BrowserPolicy {
+  const raw = value as Partial<Record<keyof BrowserPolicy, unknown>> | null;
+  const d = DEFAULT_BROWSER_SETTINGS;
+  return {
+    fileUpload: typeof raw?.fileUpload === 'boolean' ? raw.fileUpload : d.fileUpload,
+    evaluate: typeof raw?.evaluate === 'boolean' ? raw.evaluate : d.evaluate,
+    autoModes: typeof raw?.autoModes === 'boolean' ? raw.autoModes : d.autoModes,
+    blockPrivate: typeof raw?.blockPrivate === 'boolean' ? raw.blockPrivate : d.blockPrivate,
+  };
+}
+
+/** Browser choice plus a separate policy per backend, persisted together in the data folder. */
 export class BrowserSettingsFile {
   private readonly file: string;
-  private cached: BrowserSettings | null = null;
+  private readonly embedded: boolean;
+  private cached: StoredBrowserSettings | null = null;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, embedded = false) {
     this.file = join(dataDir, 'browser', 'settings.json');
+    this.embedded = embedded;
   }
 
-  get(): BrowserSettings {
+  private state(): StoredBrowserSettings {
     if (this.cached) return this.cached;
-    let raw: Partial<Record<keyof BrowserSettings, unknown>> = {};
+    let raw: Partial<Record<keyof (StoredBrowserSettings & BrowserPolicy), unknown>> = {};
     try {
       const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
       if (parsed && typeof parsed === 'object') raw = parsed;
@@ -290,10 +313,10 @@ export class BrowserSettingsFile {
     const d = DEFAULT_BROWSER_SETTINGS;
     this.cached = {
       browser: raw.browser === 'auto' || (BROWSER_CHANNELS as readonly unknown[]).includes(raw.browser) ? (raw.browser as BrowserChoice) : d.browser,
-      fileUpload: typeof raw.fileUpload === 'boolean' ? raw.fileUpload : d.fileUpload,
-      evaluate: typeof raw.evaluate === 'boolean' ? raw.evaluate : d.evaluate,
-      autoModes: typeof raw.autoModes === 'boolean' ? raw.autoModes : d.autoModes,
-      blockPrivate: typeof raw.blockPrivate === 'boolean' ? raw.blockPrivate : d.blockPrivate,
+      ...(raw.mode === 'external' || raw.mode === 'embedded' ? { mode: raw.mode } : {}),
+      // Old files used the same switches on both sides. Carry them into both profiles once.
+      embedded: browserPolicy(raw.embedded ?? raw),
+      external: browserPolicy(raw.external ?? raw),
       alwaysApps: Array.isArray(raw.alwaysApps)
         ? raw.alwaysApps
             .filter((a): a is AlwaysAllowedApp => !!a && typeof a === 'object' && typeof a.key === 'string' && !!a.key && typeof a.label === 'string')
@@ -303,23 +326,60 @@ export class BrowserSettingsFile {
     return this.cached;
   }
 
+  private selected(s: StoredBrowserSettings): BrowserMode {
+    return this.embedded ? s.mode ?? 'embedded' : 'external';
+  }
+
+  get(scope?: BrowserMode): BrowserSettings {
+    const s = this.state();
+    const mode = scope ?? this.selected(s);
+    return { browser: s.browser, ...(s.mode ? { mode: s.mode } : {}), ...s[mode], alwaysApps: mode === 'external' ? s.alwaysApps : [] };
+  }
+
   /** A Codex app approval answered with "always allow" earlier (and not removed in the settings since). */
   allowsApp(key: string): boolean {
-    return this.get().alwaysApps.some((a) => a.key === key);
+    return this.state().alwaysApps.some((a) => a.key === key);
   }
 
   allowApp(key: string, label: string): void {
-    const s = this.get();
-    if (!s.alwaysApps.some((a) => a.key === key)) this.set({ ...s, alwaysApps: [...s.alwaysApps, { key, label }] });
+    const s = this.state();
+    if (!s.alwaysApps.some((a) => a.key === key)) this.save({ ...s, alwaysApps: [...s.alwaysApps, { key, label }] });
   }
 
-  set(next: BrowserSettings): BrowserSettings {
+  set(next: BrowserSettingsUpdate): BrowserSettings {
+    const s = this.state();
+    // One switch changed in a window: the others stay as saved (also when another window changed them since).
+    if ('change' in next) {
+      const scope = next.scope ?? this.selected(s);
+      const { browser, removeAlwaysApp, ...policy } = next.change;
+      this.save({
+        ...s,
+        ...(scope === 'external' && browser ? { browser } : {}),
+        ...(scope === 'external' && removeAlwaysApp ? { alwaysApps: s.alwaysApps.filter((a) => a.key !== removeAlwaysApp) } : {}),
+        [scope]: browserPolicy({ ...s[scope], ...policy }),
+      });
+      return this.get();
+    }
+    // Older clients send the previous profile's full settings when switching modes.
+    if (!('browser' in next) || (!next.scope && next.mode && next.mode !== this.selected(s))) {
+      this.save({ ...s, mode: next.mode });
+    } else {
+      const scope = next.scope ?? this.selected(s);
+      this.save({
+        ...s,
+        ...(scope === 'external' ? { browser: next.browser, alwaysApps: next.alwaysApps.map((app) => ({ ...app })) } : {}),
+        [scope]: browserPolicy(next),
+      });
+    }
+    return this.get();
+  }
+
+  private save(next: StoredBrowserSettings): void {
     mkdirSync(dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(next, null, 2));
+    writeFileSync(tmp, JSON.stringify({ ...next[this.selected(next)], ...next }, null, 2));
     renameSync(tmp, this.file);
-    this.cached = { ...next, alwaysApps: next.alwaysApps.map((a) => ({ ...a })) };
-    return this.cached;
+    this.cached = next;
   }
 }
 
@@ -802,6 +862,7 @@ export interface BrowserProcessOptions {
   extensionToken?: (browser: FoundBrowser['channel'], dir: string) => Promise<string | null>;
   /** Whether such a token is saved (for browser_profiles), without reading it. */
   extensionTokenSaved?: (browser: FoundBrowser['channel'], dir: string) => boolean;
+  embedded?: { bridge: EmbeddedBrowserBridge; roomId: string; agentId: string; settings: () => BrowserSettings };
 }
 
 const CALL_TIMEOUT_MS = 120_000;
@@ -832,9 +893,59 @@ export class BrowserProcess {
   /** The user's own browser was just connected: the tab the user picks to share may go to the model. */
   private userPicksTab = false;
   private readonly opts: BrowserProcessOptions;
+  private explicitConnection = false;
+  private embeddedTarget: EmbeddedBrowserTarget | null = null;
+  private embeddedRevision: string | null = null;
+  private calls: Promise<unknown> = Promise.resolve();
 
   constructor(opts: BrowserProcessOptions) {
     this.opts = opts;
+  }
+
+  /** A member's overlapping MCP calls must not replace each other's approved target. */
+  serialize<T>(call: () => Promise<T>): Promise<T> {
+    const result = this.calls.then(call);
+    this.calls = result.catch(() => {});
+    return result;
+  }
+
+  private wantedConnection(): BrowserConnection {
+    const desktop = this.opts.embedded;
+    if (!desktop || this.explicitConnection) return this.connection;
+    const settings = desktop.settings();
+    const p = settings.mode === 'external' ? externalBrowserProfile(settings) : undefined;
+    return p ? { kind: 'user', browser: p.browser, dir: p.dir, name: p.name } : { kind: 'own' };
+  }
+
+  /** In tool lists use the next connection; after prepare use the backend actually selected for this call. */
+  settingsMode(prepared = false): BrowserMode {
+    const connection = prepared ? this.connection : this.wantedConnection();
+    return this.opts.embedded && connection.kind === 'own' ? 'embedded' : 'external';
+  }
+
+  async prepare(name: BrowserToolName, args: Record<string, unknown>, turn: AbortSignal, signal: AbortSignal): Promise<void> {
+    const desktop = this.opts.embedded;
+    this.embeddedTarget = null;
+    this.embeddedRevision = null;
+    if (!desktop) return;
+    if (!this.explicitConnection) {
+      await this.connect(this.wantedConnection());
+    }
+    if (name === 'browser_connect' || name === 'browser_profiles' || this.connection.kind !== 'own') return;
+    const target = desktop.bridge.target(desktop.roomId, desktop.agentId, turn);
+    const page = await desktop.bridge.prepare(target, name, browserArgs(name, args), signal);
+    this.embeddedTarget = target;
+    this.embeddedRevision = page.revision;
+    this.pageUrls = page.url ? [page.url] : null;
+  }
+
+  /** A shared tab can have been opened by someone else. Its first read asks for this member's own permission. */
+  sharedRead(plan: BrowserPlan, name: BrowserToolName, lang: AgentLanguage): BrowserPlan {
+    if (!this.embeddedTarget || plan.kind.kind !== 'observe' || !plan.host || plan.host === this.shownHost ||
+        !['browser_snapshot', 'browser_find', 'browser_wait_for', 'browser_take_screenshot'].includes(name)) return plan;
+    return { ...plan, kind: { kind: 'act' }, reason: lang === 'zh'
+      ? `允许这位成员读取共享标签页 ${plan.host}，网页内容会发给模型`
+      : `Let this member read the shared tab at ${plan.host}. The page content is sent to the model.` };
   }
 
   private start(): Promise<JsonRpcProcess> {
@@ -855,7 +966,7 @@ export class BrowserProcess {
       const args = playwrightArgs(cli, found, c.kind === 'user' ? c.dir : null, profileDir, this.opts.outDir, !!this.opts.headless);
       // In the desktop app this process is Electron: run the script as plain Node.
       const env: NodeJS.ProcessEnv = { ...this.opts.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
-      if (c.kind === 'user') {
+      if (c.kind === 'user' && !this.opts.embedded) {
         // A saved token: the extension connects without asking in the browser (Playwright reads it from here only).
         const token = await this.opts.extensionToken?.(c.browser, c.dir).catch(() => null);
         if (token) env.PLAYWRIGHT_MCP_EXTENSION_TOKEN = token;
@@ -913,6 +1024,11 @@ export class BrowserProcess {
   }
 
   async readPage(signal: AbortSignal): Promise<void> {
+    if (this.embeddedTarget && this.opts.embedded) {
+      const page = await this.opts.embedded.bridge.page(this.embeddedTarget, signal);
+      this.pageUrls = page.url ? [page.url] : null;
+      return;
+    }
     if (!this.rpc?.running) {
       this.pageUrls = null;
       return;
@@ -953,7 +1069,7 @@ export class BrowserProcess {
     }
     if (name === 'browser_profiles') return null;
     try {
-      if (name === 'browser_tabs' && !r.isError) this.pageUrls = currentTabUrls(r.raw);
+      if (!this.embeddedTarget && name === 'browser_tabs' && !r.isError) this.pageUrls = currentTabUrls(r.raw);
       else await this.readPage(signal);
     } catch (e) {
       this.shownHost = null;
@@ -972,12 +1088,13 @@ export class BrowserProcess {
   async call(name: BrowserToolName, args: Record<string, unknown>, signal: AbortSignal): Promise<BrowserResult> {
     const answer = (text: string): BrowserResult => ({ text, media: [], isError: false, raw: text });
     if (name === 'browser_profiles')
-      return answer(profilesText(browserProfiles(), this.connection, installedBrowsers(), (p) => !!this.opts.extensionTokenSaved?.(p.browser, p.dir)));
+      return answer(profilesText(browserProfiles(), this.connection, installedBrowsers(), (p) => !this.opts.embedded && !!this.opts.extensionTokenSaved?.(p.browser, p.dir)));
     if (name === 'browser_connect') {
       const next: BrowserConnection =
         args.browser === 'chrome' || args.browser === 'msedge'
           ? { kind: 'user', browser: args.browser, dir: String(args.profile), name: String(args.name ?? args.profile) }
           : { kind: 'own' };
+      this.explicitConnection = true;
       await this.connect(next);
       return answer(
         next.kind === 'own'
@@ -985,6 +1102,8 @@ export class BrowserProcess {
           : `Now using ${connectionText(next)}. On the next browser call, ${BROWSER_LABEL[next.browser]} shows Playwright’s page asking the user to pick the tab to share and allow it; ask the user to do that (the call waits up to 2 minutes).`,
       );
     }
+    if (this.embeddedTarget && this.opts.embedded)
+      return this.opts.embedded.bridge.call(this.embeddedTarget, name, args, this.embeddedRevision, signal);
     const rpc = await this.start();
     const aborted = new Promise<never>((_, reject) => {
       if (signal.aborted) reject(new RpcError('cancelled: the user stopped the turn'));

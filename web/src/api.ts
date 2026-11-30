@@ -1,12 +1,16 @@
 import { isNotice, type NoticeText } from '../../shared/notices.ts';
 import { remoteHost } from './remote-host.ts';
-import type { BrowserSettings, BrowserSettingsResponse, KimiWebbridgeResponse, UiPrefs } from '../../shared/protocol.ts';
+import type { SidebarOrderChange } from '../../shared/sidebar-order.ts';
+import { DEFAULT_ROOM_PARALLEL_IN_FOLDER, type BrowserSettingsUpdate, type BrowserSettingsResponse, type KimiWebbridgeResponse, type SidebarOrder, type TeamSettings, type UiPrefs, type UiPrefsSnapshot } from '../../shared/protocol.ts';
 import type {
   CreateScheduleRequest,
   ScheduledTask,
   UpdateScheduleRequest,
   SessionChoiceOption,
+  ShareLink,
   PlanUsage,
+  UsageFilter,
+  UsageGroup,
   UsageSummary,
   AgentCommands,
   AgentDetailResponse,
@@ -22,6 +26,16 @@ import type {
   ChatProvidersResponse,
   CreateAgentRequest,
   DirListing,
+  HandoffPreview,
+  HandoffPreviewRequest,
+  HandoffRequest,
+  SaveWorkflowTemplateRequest,
+  WorkflowActionRequest,
+  WorkflowDef,
+  WorkflowRun,
+  WorkflowStartRequest,
+  WorkflowTemplate,
+  WorkflowTemplateList,
   Message,
   RecentWorkspacesResponse,
   RemotePairing,
@@ -37,10 +51,18 @@ import type {
   SaveChatModelRequest,
   SaveChatProviderRequest,
   ServerEvent,
+  TerminalShellId,
+  TerminalShellsResponse,
+  TerminalSnapshot,
+  TerminalTab,
   SteerSkip,
   SteerQueuedResponse,
   UpdateAgentRequest,
   UpdateAgentResponse,
+  VoiceDictationStart,
+  VoiceDictationState,
+  VoiceState,
+  VoiceTranscript,
   WithdrawMessageResponse,
 } from '../../shared/protocol.ts';
 import { authHeaders, wsProtocols } from './auth.ts';
@@ -56,12 +78,13 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, {
     method,
     credentials: 'same-origin',
     headers: body !== undefined ? { ...authHeaders(), 'content-type': 'application/json' } : authHeaders(),
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   const text = await res.text();
   const json = text ? JSON.parse(text) : {};
@@ -82,10 +105,24 @@ async function workspaceFile(path: string): Promise<Blob> {
 /** Messages per page: the latest when a chat opens, and each page loaded when scrolling back. */
 export const ROOM_PAGE = 500;
 
+const terminalPath = (roomId: string, tabId?: string) =>
+  `/api/rooms/${encodeURIComponent(roomId)}/terminals${tabId ? `/${encodeURIComponent(tabId)}` : ''}`;
+
 export const api = {
+  terminalShells: (signal?: AbortSignal) => request<TerminalShellsResponse>('GET', '/api/terminal/shells', undefined, signal),
+  setTerminalShell: (shell: TerminalShellId) => request<{ selected: TerminalShellId }>('PUT', '/api/terminal/settings', { shell }),
+  terminals: (roomId: string, signal?: AbortSignal) => request<{ tabs: TerminalTab[] }>('GET', terminalPath(roomId), undefined, signal),
+  openTerminal: (roomId: string, cwd?: string) => request<{ tab: TerminalTab }>('POST', terminalPath(roomId), { cwd }),
+  terminalSnapshot: (roomId: string, tabId: string, signal: AbortSignal) =>
+    request<TerminalSnapshot>('GET', `${terminalPath(roomId, tabId)}/snapshot`, undefined, signal),
+  terminalInput: (roomId: string, tabId: string, data: string, signal: AbortSignal) =>
+    request('POST', `${terminalPath(roomId, tabId)}/input`, { data }, signal),
+  resizeTerminal: (roomId: string, tabId: string, cols: number, rows: number, signal: AbortSignal) =>
+    request('POST', `${terminalPath(roomId, tabId)}/resize`, { cols, rows }, signal),
+  closeTerminal: (roomId: string, tabId: string) => request('DELETE', terminalPath(roomId, tabId), {}),
   browserSettings: () => request<BrowserSettingsResponse>('GET', '/api/browser-settings'),
   kimiWebbridge: () => request<KimiWebbridgeResponse>('GET', '/api/kimi-webbridge'),
-  setBrowserSettings: (s: BrowserSettings) => request<BrowserSettingsResponse>('PUT', '/api/browser-settings', s),
+  setBrowserSettings: (s: BrowserSettingsUpdate) => request<BrowserSettingsResponse>('PUT', '/api/browser-settings', s),
   /** Opens the Web Store page of Playwright's extension in that profile of the user's Chrome / Edge. */
   installBrowserExtension: (browser: 'chrome' | 'msedge', dir: string) => request<{ ok: true }>('POST', '/api/browser-extension/install', { browser, dir }),
   /** Saves (null: removes) the token of Playwright's extension in that profile; the answer never includes it. */
@@ -100,6 +137,25 @@ export const api = {
   cancelPairing: () => request<RemoteState>('DELETE', '/api/remote/pairing', {}),
   decidePairing: (allow: boolean, requestId: string) => request<RemoteState>('POST', '/api/remote/pairing/decision', { allow, request: requestId }),
   renameDevice: (id: string, name: string) => request<RemoteState>('PATCH', `/api/remote/devices/${encodeURIComponent(id)}`, { name }),
+  /** Share links made on this computer for a chat (`available`: this build has a relay to put them on). */
+  shareLinks: (roomId: string, signal?: AbortSignal) =>
+    request<{ available: boolean; links: ShareLink[] }>('GET', `/api/shares?roomId=${encodeURIComponent(roomId)}`, undefined, signal),
+  /** Puts a chat's sealed page on the relay (share-export.tsx); `key` stays in the link's fragment. */
+  createShare: async (input: { roomId: string; days: number; key: string; messages: number; skipped: number; bytes: Uint8Array }, signal?: AbortSignal) => {
+    const q = new URLSearchParams({ roomId: input.roomId, days: String(input.days), messages: String(input.messages), skipped: String(input.skipped) });
+    const res = await fetch(`/api/shares?${q}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { ...authHeaders(), 'content-type': 'application/octet-stream' },
+      // The key, then the page: a paired device's requests carry the body but no headers of their own.
+      body: new Blob([input.key, input.bytes as BlobPart]),
+      signal,
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new ApiError(res.status, json.error ?? res.statusText, json.notice);
+    return (json as { link: ShareLink }).link;
+  },
+  deleteShare: (id: string) => request<{ ok: true }>('DELETE', `/api/shares/${encodeURIComponent(id)}`, {}),
   removeDevice: (id: string) => request<RemoteState>('DELETE', `/api/remote/devices/${encodeURIComponent(id)}`, {}),
   /** Connects this computer to another by the code it shows; `joining` / `joinError` in the state follow it. */
   joinComputer: (code: string) => request<RemoteState>('POST', '/api/remote/computers', { code }),
@@ -113,18 +169,34 @@ export const api = {
   refreshPlanUsage: () => request<{ usage: PlanUsage[] }>('POST', '/api/plan-usage/refresh', {}).then((r) => r.usage),
   usage: (from: string | null) =>
     request<UsageSummary>('GET', `/api/usage${from ? `?from=${encodeURIComponent(from)}` : ''}`),
+  usageDays: (from: string | null, to: string | null, filter: UsageFilter) => {
+    const query = new URLSearchParams({ group: filter.group });
+    if (from !== null) query.set('from', from);
+    if (to !== null) query.set('to', to);
+    if (filter.key !== null) query.set('key', filter.key);
+    if (filter.runtimeKind) query.set('runtimeKind', filter.runtimeKind);
+    return request<{ days: UsageGroup[] }>('GET', `/api/usage/days?${query}`);
+  },
   runtimes: () => request<{ runtimes: RuntimeDescriptor[] }>('GET', '/api/runtimes').then((r) => r.runtimes),
   /** Looks for the harness CLIs again (no model request); the result also arrives as `runtimes.updated`. */
   detectRuntimes: () => request<{ runtimes: RuntimeDescriptor[] }>('POST', '/api/runtimes/detect', {}).then((r) => r.runtimes),
+  /** The Codex app's update Harness Team keeps from installing: release it, keep using Codex without it, close the notice. */
+  codexDesktopUpdate: (action: 'release' | 'resume' | 'dismiss') =>
+    request<{ runtimes: RuntimeDescriptor[] }>('POST', '/api/runtimes/codex/desktop-update', { action }).then((r) => r.runtimes),
   rooms: () => request<{ rooms: Room[] }>('GET', '/api/rooms').then((r) => r.rooms),
-  createRoom: (name: string, projectDir: string | null = null, agentLanguage: AgentLanguage = 'zh', parallelInFolder = false) =>
-    request<{ room: Room }>('POST', '/api/rooms', { name, projectDir, agentLanguage, parallelInFolder }).then((r) => r.room),
+  createRoom: (name: string, projectDir: string | null = null, agentLanguage: AgentLanguage = 'zh', parallelInFolder = DEFAULT_ROOM_PARALLEL_IN_FOLDER, extraDirs: string[] = []) =>
+    request<{ room: Room }>('POST', '/api/rooms', { name, projectDir, agentLanguage, parallelInFolder, ...(extraDirs.length ? { extraDirs } : {}) }).then((r) => r.room),
   room: (id: string) => request<RoomSnapshot>('GET', `/api/rooms/${id}?limit=${ROOM_PAGE}`),
+  /** Messages after `afterSeq`, oldest first (a whole chat, page by page). */
+  messagesAfter: (id: string, afterSeq: number, limit: number, signal?: AbortSignal) =>
+    request<{ messages: Message[] }>('GET', `/api/rooms/${id}/messages?afterSeq=${afterSeq}&limit=${limit}`, undefined, signal).then((r) => r.messages),
   /** The page of messages before `beforeSeq` (scrolling back). */
   olderMessages: (id: string, beforeSeq: number) =>
     request<OlderMessages>('GET', `/api/rooms/${id}/messages?beforeSeq=${beforeSeq}&limit=${ROOM_PAGE}`),
   deleteRoom: (id: string) => request<{ ok: boolean }>('DELETE', `/api/rooms/${id}`, {}),
   agents: () => request<{ agents: AgentWithStatus[] }>('GET', '/api/agents').then((r) => r.agents),
+  /** The members, with the last event published before they were read (see RoomSnapshot.eventSeq). */
+  agentList: () => request<{ agents: AgentWithStatus[]; eventSeq?: number }>('GET', '/api/agents'),
   createAgent: (req: CreateAgentRequest) =>
     request<{ agent: AgentWithStatus }>('POST', '/api/agents', req).then((r) => r.agent),
   agentDetail: (id: string) => request<AgentDetailResponse>('GET', `/api/agents/${id}`),
@@ -156,9 +228,18 @@ export const api = {
   /** Billed: one short test message. Only after the user confirmed it. */
   testChatModel: (id: string, modelId: string, speed: string | null = null) =>
     request<ChatModelTest>('POST', `/api/chat-providers/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}/test`, { confirm: true, ...(speed ? { speed } : {}) }),
-  uiPrefs: () => request<{ prefs: UiPrefs | null }>('GET', '/api/ui-prefs').then((r) => r.prefs),
+  teamSettings: () => request<{ settings: TeamSettings }>('GET', '/api/team-settings').then((r) => r.settings),
+  setTeamSettings: (settings: TeamSettings) =>
+    request<{ settings: TeamSettings }>('PUT', '/api/team-settings', settings).then((r) => r.settings),
+  uiPrefs: () => request<UiPrefsSnapshot>('GET', '/api/ui-prefs'),
+  /** The order the chat list was dragged into; the result of a change also arrives as `sidebar-order.updated`. */
+  sidebarOrder: () => request<{ order: SidebarOrder }>('GET', '/api/sidebar-order').then((r) => r.order),
+  /** One drag (the groups, or one group's chats): merged over the saved order there. */
+  changeSidebarOrder: (change: SidebarOrderChange) => request<{ order: SidebarOrder }>('PATCH', '/api/sidebar-order', change).then((r) => r.order),
   /** The result also arrives as `ui-prefs.updated` (in every window and on paired devices). */
   setUiPrefs: (prefs: UiPrefs) => request<{ prefs: UiPrefs }>('PUT', '/api/ui-prefs', prefs).then((r) => r.prefs),
+  /** Only the fields changed here (the others stay as saved, also by another window). */
+  patchUiPrefs: (change: Partial<UiPrefs>) => request<{ prefs: UiPrefs; eventSeq?: number }>('PATCH', '/api/ui-prefs', change),
   avatarDefaults: () => request<{ defaults: AvatarDefaults }>('GET', '/api/avatar-defaults').then((r) => r.defaults),
   /** null removes the runtime's (or model provider's) default; the result also arrives as `avatar-defaults.updated`. */
   setAvatarDefault: (key: AvatarDefaultKey, avatar: string | null) =>
@@ -190,21 +271,46 @@ export const api = {
     request<{ ok: boolean }>('DELETE', `/api/rooms/${roomId}/members/${agentId}`, {}),
   deleteAgent: (id: string) => request<{ ok: boolean }>('DELETE', `/api/agents/${id}`, {}),
   /** `steer` (Ctrl+Enter): into the running turn of each addressed member that can take it; `queued` lists the others. */
-  postMessage: (roomId: string, body: string, clientMessageId: string, attachmentIds: string[] = [], steer = false, quotedFrom: string[] = []) =>
+  messageReceipt: (roomId: string, clientMessageId: string) =>
+    request<{ message: Message | null }>('GET', `/api/rooms/${encodeURIComponent(roomId)}/messages/receipt?${new URLSearchParams({ clientMessageId })}`, undefined, AbortSignal.timeout(5_000)),
+  postMessage: (roomId: string, body: string, clientMessageId: string, attachmentIds: string[] = [], steer = false, quotedFrom: string[] = [], handoff?: HandoffRequest, workflow?: WorkflowStartRequest) =>
     request<{ message: Message; queued?: SteerSkip[] }>('POST', `/api/rooms/${roomId}/messages`, {
       body,
       clientMessageId,
       ...(attachmentIds.length ? { attachmentIds } : {}),
       ...(steer ? { steer } : {}),
       ...(quotedFrom.length ? { quotedFrom } : {}),
+      ...(handoff ? { handoff } : {}),
+      ...(workflow ? { workflow } : {}),
     }),
+  workflowTemplates: (roomId: string) => request<WorkflowTemplateList>('GET', `/api/rooms/${roomId}/workflows/templates`),
+  globalWorkflowTemplates: (lang: AgentLanguage) => request<{ templates: WorkflowTemplate[] }>('GET', `/api/workflows/templates?lang=${lang}`),
+  saveGlobalWorkflowTemplate: (body: SaveWorkflowTemplateRequest) => request<{ template: WorkflowTemplate }>('POST', '/api/workflows/templates', body),
+  deleteWorkflowTemplate: (id: string) => request<{ ok: boolean }>('DELETE', `/api/workflows/templates/${encodeURIComponent(id)}`, {}),
+  /** An edited built-in template back as shipped. */
+  restoreWorkflowTemplate: (id: string, lang: AgentLanguage, revision: number) =>
+    request<{ template: WorkflowTemplate }>('POST', `/api/workflows/templates/${encodeURIComponent(id)}/restore?lang=${lang}`, { revision }),
+  /** Only the chats a template is offered in (its content stays as it is). */
+  setWorkflowTemplateRooms: (id: string, lang: AgentLanguage, rooms: string[] | null, revision: number) =>
+    request<{ template: WorkflowTemplate }>('POST', `/api/workflows/templates/${encodeURIComponent(id)}/rooms?lang=${lang}`, { rooms, revision }),
+  checkWorkflowTemplate: (def: unknown) => request<{ def: WorkflowDef }>('POST', '/api/workflows/check', { def }),
+  /** Dismisses a member's workflow proposal (its card then says so; nothing runs). */
+  dismissWorkflowProposal: (roomId: string, messageId: string) =>
+    request<{ message: Message }>('POST', `/api/rooms/${encodeURIComponent(roomId)}/workflow-proposals/${encodeURIComponent(messageId)}/dismiss`, {}),
+  saveWorkflowTemplate: (roomId: string, body: SaveWorkflowTemplateRequest) =>
+    request<{ template: WorkflowTemplate }>('POST', `/api/rooms/${roomId}/workflows/templates`, body),
+  workflowAction: (runId: string, body: WorkflowActionRequest) =>
+    request<{ run: WorkflowRun }>('POST', `/api/workflows/${runId}/actions`, body),
+  previewHandoff: (input: HandoffPreviewRequest) => request<HandoffPreview>('POST', '/api/handoff/preview', input),
+  releaseHandoff: (messageId: string) => request<{ message: Message }>('POST', `/api/handoff/${messageId}/release`, {}),
   /** Raw file bytes; the server decides the type from the bytes themselves. */
   uploadAttachment: async (roomId: string, file: Blob & { name?: string }): Promise<AttachmentInfo> => {
     const res = await fetch(`/api/rooms/${roomId}/attachments`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { ...authHeaders(), 'content-type': 'application/octet-stream', 'x-filename': encodeURIComponent(file.name ?? '') },
-      body: file,
+      // WebKit can send a disk-backed File as an empty body on a service-worker-controlled page.
+      body: remoteHost() ? await file.arrayBuffer() : file,
     });
     const text = await res.text();
     const json = text ? JSON.parse(text) : {};
@@ -212,6 +318,30 @@ export const api = {
     return (json as { attachment: AttachmentInfo }).attachment;
   },
   deleteAttachment: (id: string) => request<{ ok: boolean }>('DELETE', `/api/attachments/${id}`, {}),
+  /** The computer's voice input component (an older computer has none: 404). */
+  voice: () => request<VoiceState>('GET', '/api/voice'),
+  /** Install or retry (this computer only); progress arrives as `voice.updated`. */
+  downloadVoice: () => request<VoiceState>('POST', '/api/voice/download', {}),
+  removeVoice: () => request<VoiceState>('DELETE', '/api/voice', {}),
+  /** Dictation (docs/VOICE_INPUT_DESIGN.md §12): opens one on the computer. */
+  startDictation: (signal?: AbortSignal) => request<VoiceDictationStart>('POST', '/api/voice/dictations', {}, signal),
+  /** Audio recorded since the last call (16 kHz mono 16-bit PCM) from sample `offset` on → the words so far. */
+  dictationAudio: async (id: string, offset: number, pcm: Int16Array, signal?: AbortSignal): Promise<VoiceDictationState> => {
+    const res = await fetch(`/api/voice/dictations/${encodeURIComponent(id)}/audio?offset=${offset}`, {
+      method: 'POST',
+      signal,
+      credentials: 'same-origin',
+      headers: { ...authHeaders(), 'content-type': 'application/octet-stream' },
+      body: new Blob([pcm.slice().buffer as ArrayBuffer]),
+    });
+    const text = await res.text();
+    const json = text ? JSON.parse(text) : {};
+    if (!res.ok) throw new ApiError(res.status, json.error ?? res.statusText, json.notice);
+    return json as VoiceDictationState;
+  },
+  /** No more audio: waits for the last words and returns the whole text. */
+  endDictation: (id: string, signal?: AbortSignal) => request<VoiceTranscript>('POST', `/api/voice/dictations/${encodeURIComponent(id)}/end`, {}, signal),
+  cancelDictation: (id: string) => request<{ ok: boolean }>('DELETE', `/api/voice/dictations/${encodeURIComponent(id)}`, {}),
   updateRoom: (roomId: string, patch: RoomPatch) =>
     request<{ room: Room }>('POST', `/api/rooms/${roomId}/settings`, patch).then((r) => r.room),
   createSchedule: (roomId: string, body: CreateScheduleRequest) =>
@@ -230,6 +360,7 @@ export const api = {
   /** A queued message of the user's into the running turn (as Ctrl+Enter); `queued` lists the members it still waits for. */
   steerQueuedMessage: (messageId: string) => request<SteerQueuedResponse>('POST', `/api/messages/${messageId}/steer`, {}),
   resumeTurn: (messageId: string) => request<{ message: Message }>('POST', `/api/resume/${messageId}`, {}).then((r) => r.message),
+  ignoreResume: (messageId: string) => request<{ message: Message }>('POST', `/api/resume/${messageId}/ignore`, {}).then((r) => r.message),
   quotaResend: (messageId: string) => request<{ message: Message }>('POST', `/api/quota/${messageId}/resend`, {}).then((r) => r.message),
   quotaHandoff: (messageId: string, agentId: string) =>
     request<{ message: Message }>('POST', `/api/quota/${messageId}/handoff`, { agentId }).then((r) => r.message),

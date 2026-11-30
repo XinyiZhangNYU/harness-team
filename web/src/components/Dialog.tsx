@@ -50,7 +50,7 @@ export function Dialog(props: {
       (field ?? firstAction ?? root).focus();
     }
     const onKey = (e: KeyboardEvent) => {
-      if (stack[stack.length - 1] !== token) return;
+      if (e.defaultPrevented || stack[stack.length - 1] !== token) return;
       if (e.key === 'Escape' && !busyRef.current) {
         e.preventDefault();
         closeRef.current();

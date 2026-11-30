@@ -18,7 +18,9 @@ const { COMPUTER_PERMISSIONS, LOCAL_PERMISSIONS, allowOnly, guardComputerPage, p
 const { editorArgs, findEditors, looksLikeText } = require('./editors.cjs');
 const { readState, restoreBounds, writeState } = require('./window-state.cjs');
 const { keepAwakeWanted, readPrefs, writePrefs } = require('./prefs.cjs');
+const { REMOVED_NOTE, loginEnabled, openAtLoginAtStart } = require('./login-item.cjs');
 const { createUpdater, launchInstaller } = require('./updater.cjs');
+const { createEmbeddedBrowser } = require('./embedded-browser.cjs');
 /** Updates from the private repository of development builds (github-signin.cjs); a build without that file updates
  *  from public releases only. */
 const devSignIn = (() => {
@@ -131,8 +133,18 @@ function main() {
   let info = null;
   /** @type {BrowserWindow | null} */
   let win = null;
+  const embeddedBrowser = process.platform === 'win32' ? createEmbeddedBrowser({
+    dataDir: DATA_DIR, window: () => win, coreUrl: () => info?.url,
+    initialBlockPrivate: true,
+    notify: (channel, data) => { if (win && !win.isDestroyed()) win.webContents.send(channel, data); },
+  }) : null;
   let quitting = false;
   let coreExited = false;
+  const systemTheme = () => nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+  const notifySystemTheme = () => {
+    if (!coreExited && core?.pid) core.postMessage({ type: 'host-system-theme', theme: systemTheme() });
+  };
+  nativeTheme.on('updated', notifySystemTheme);
   /** The quit question being asked, if any: a second Cmd+Q / close joins it instead of opening another. */
   let confirming = null;
   /** @type {AbortController | null} closes that question's dialog. */
@@ -276,7 +288,15 @@ function main() {
         stdio: 'pipe',
         serviceName: 'Harness Team Core',
         // Language of Core's startup error, which the dialog below shows.
-        env: { ...process.env, ...(REMOTE_RELAY ? { HT_REMOTE_RELAY: REMOTE_RELAY } : {}), HT_LANG: lang() },
+        env: {
+          ...process.env,
+          ...(REMOTE_RELAY ? { HT_REMOTE_RELAY: REMOTE_RELAY } : {}),
+          HT_LANG: lang(),
+          HT_HOST_SYSTEM_THEME: systemTheme(),
+          // The Windows installer's voice input checkbox (desktop/installer.nsh), read and removed by Core at its start.
+          // Not for a separate instance's data (HT_DATA_DIR): the installer chose for the default one.
+          ...(process.env.HT_DATA_DIR ? {} : { HT_VOICE_CHOICE_FILE: path.join(app.getPath('userData'), 'voice-choice') }),
+        },
       });
       let stderr = '';
       let settled = false;
@@ -292,9 +312,22 @@ function main() {
           answerSecret(child, m);
           return;
         }
+        if (embeddedBrowser && m?.type === 'embedded-browser-request') {
+          const reply = (result) => {
+            if (child.pid) child.postMessage({ type: 'embedded-browser-result', id: m.id, ...result });
+          };
+          void embeddedBrowser.request(m).then((value) => reply({ value }), (err) => reply({ error: err?.message || 'Browser operation failed' }));
+          return;
+        }
+        if (m?.type === 'embedded-browser-release') embeddedBrowser?.release(m.turnId);
+        if (m?.type === 'embedded-browser-cancel') embeddedBrowser?.cancel(m.id);
+        if (embeddedBrowser && m?.type === 'embedded-browser-remove-room') {
+          void embeddedBrowser.removeRoom(m.roomId).catch((err) => log.write(`[shell] embedded browser cleanup: ${err?.message || err}`));
+        }
         if (m && m.type === 'ready' && !settled) {
           settled = true;
           core = child;
+          notifySystemTheme();
           resolve(m);
         }
       });
@@ -327,6 +360,33 @@ function main() {
   const windowStateFile = path.join(app.getPath('userData'), 'window-state.json');
   prefsFile = path.join(app.getPath('userData'), 'prefs.json');
   prefs = readPrefs(prefsFile);
+  /** What the system's open-at-login entry does now, remembered for an installation again (login-item.cjs). */
+  const rememberLogin = (on) => {
+    if (on === prefs.openAtLogin) return;
+    const next = { ...prefs, openAtLogin: on };
+    if (writePrefs(prefsFile, next)) prefs = next;
+  };
+  if (LOGIN_ITEM) {
+    const note = path.join(app.getPath('userData'), REMOVED_NOTE);
+    const removedByUninstall = fs.existsSync(note);
+    const r = openAtLoginAtStart({
+      read: () => app.getLoginItemSettings(),
+      set: (on) => app.setLoginItemSettings({ openAtLogin: on }),
+      platform: process.platform,
+      saved: prefs.openAtLogin,
+      removedByUninstall,
+    });
+    if (r.restored) log.write('[shell] open at login: put back after installing again');
+    if (r.error) log.write(`[shell] open at login: ${r.error} (tried again at the next start)`);
+    if (r.record !== null) rememberLogin(r.record);
+    if (removedByUninstall && r.clearNote) {
+      try {
+        fs.unlinkSync(note);
+      } catch {
+        // read again at the next start: the entry is there by then, so nothing more is done
+      }
+    }
+  }
   /** The desktop can show the tray icon (Linux: checked at start and whenever Settings asks). */
   let trayHost = process.platform !== 'linux';
   const checkTrayHost = async () => {
@@ -360,6 +420,67 @@ function main() {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Voice input's microphone (docs/VOICE_INPUT_DESIGN.md §7). Windows shows no permission prompt of its own, so the
+   * first recording in a window asks here, once per page (`local`, or `computer:<id>` for another computer's window),
+   * and the answer "Allow" is kept in prefs.json. This computer's window also needs its own voice component installed:
+   * without it no page here gets the microphone, whatever was allowed before.
+   * @param {string} key
+   * @param {() => Electron.BrowserWindow | null} parent
+   * @param {string | null} computerName another computer's name (its window), null for this computer's
+   */
+  function micGate(key, parent, computerName) {
+    /** @type {Promise<boolean> | null} */
+    let asking = null;
+    const allowed = () => !!prefs && Array.isArray(prefs.micAllowed) && prefs.micAllowed.includes(key);
+    /** This computer's window: its voice component must be ready (asked again after the question, which may take long). */
+    const componentReady = async () => {
+      if (computerName !== null) return true;
+      try {
+        const voice = await coreGet('/api/voice');
+        return !!voice && voice.status === 'ready';
+      } catch {
+        return false;
+      }
+    };
+    return {
+      granted: allowed,
+      ask: async () => {
+        if (!(await componentReady())) return false;
+        if (allowed()) return true;
+        const w = parent();
+        if (!w || w.isDestroyed()) return false;
+        asking ??= dialog
+          .showMessageBox(w, {
+            type: 'question',
+            buttons: [tr('允许', 'Allow'), tr('不允许', 'Don’t Allow')],
+            defaultId: 0,
+            cancelId: 1,
+            message: computerName === null
+              ? tr('允许 Harness Team 使用麦克风进行语音输入？', 'Allow Harness Team to use the microphone for voice input?')
+              : tr(`允许「${computerName || '另一台电脑'}」的窗口使用麦克风进行语音输入？`, `Allow the window of “${computerName || 'another computer'}” to use the microphone for voice input?`),
+            detail: computerName === null
+              ? tr('只在你点麦克风按钮时录音。录音在这台电脑上转成文字，不上传、不保存。', 'Recording happens only when you click the microphone. It is turned into text on this computer and is not uploaded or kept.')
+              : tr('只在你点麦克风按钮时录音。录音会发到那台电脑上转成文字。', 'Recording happens only when you click the microphone. The recording is sent to that computer to be turned into text.'),
+          })
+          .then(async (r) => {
+            if (r.response !== 0) return false;
+            if (prefs && !allowed()) {
+              const next = { ...prefs, micAllowed: [...(prefs.micAllowed || []), key] };
+              if (writePrefs(prefsFile, next)) prefs = next;
+            }
+            log.write(`[shell] microphone allowed for voice input: ${key}`);
+            return componentReady();
+          })
+          .catch(() => false)
+          .finally(() => {
+            asking = null;
+          });
+        return asking;
+      },
+    };
   }
 
   const computerWindows = new Map();
@@ -412,7 +533,7 @@ function main() {
           asking = false;
         });
     };
-    allowOnly(w.webContents.session, COMPUTER_PERMISSIONS);
+    allowOnly(w.webContents.session, COMPUTER_PERMISSIONS, micGate(`computer:${id}`, () => w, name || ''));
     guardComputerPage(w.webContents, pageOrigin, askOpen);
     void w.loadURL(url);
   }
@@ -430,54 +551,56 @@ function main() {
     else void shell.openExternal(url);
   }
 
-  function createWindow() {
+  /**
+   * A chat in a window of its own (the chat's menu, or its header button): the local UI on `/?chat=<id>`, showing that
+   * chat alone. One window per chat; it has the local UI's links, right-click menu and file actions (opened over it),
+   * while the application menu, the title bar, the built-in browser and the app's settings stay the main window's.
+   */
+  const chatWindows = new Map();
+  function openChatWindow(roomId) {
+    const open = chatWindows.get(roomId);
+    if (open && !open.isDestroyed()) {
+      if (open.isMinimized()) open.restore();
+      open.focus();
+      return;
+    }
     const origin = new URL(info.url).origin;
-    const saved = restoreBounds(readState(windowStateFile), screen.getAllDisplays().map((d) => d.workArea));
-    win = new BrowserWindow({
-      width: saved ? saved.width : 1320,
-      height: saved ? saved.height : 860,
+    const w = new BrowserWindow({
+      width: 980,
+      height: 820,
       minWidth: MIN_WIDTH,
       minHeight: MIN_HEIGHT,
-      ...(saved ? { x: saved.x, y: saved.y } : {}),
       title: 'Harness Team',
       icon: path.join(__dirname, '..', 'icons', 'icon-256.png'),
       show: false,
-      // Windows: the page draws the title bar (☰ opens the application menu); Windows still draws the window buttons
-      // over its right end, in the page's colors. Elsewhere the system title bar stays.
-      ...(CUSTOM_TITLE_BAR
-        ? { titleBarStyle: 'hidden', titleBarOverlay: { ...startTitleBarColors(), height: TITLE_BAR_HEIGHT } }
-        : { autoHideMenuBar: true }),
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        preload: path.join(__dirname, 'preload.cjs'),
-      },
+      autoHideMenuBar: true,
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, preload: path.join(__dirname, 'preload.cjs') },
     });
-    if (saved && saved.maximized) win.maximize();
-    win.once('ready-to-show', () => win && win.show());
-    // Size and position are remembered for the next start (written shortly after the last move or resize).
-    const saveSoon = () => {
-      clearTimeout(saveStateTimer);
-      saveStateTimer = setTimeout(saveWindowState, 500);
-    };
-    for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, saveSoon);
-    // Links in chat open in the user's browser; the window itself never leaves the local UI.
-    allowOnly(win.webContents.session, LOCAL_PERMISSIONS);
-    win.webContents.setWindowOpenHandler(({ url }) => {
+    chatWindows.set(roomId, w);
+    w.once('ready-to-show', () => !w.isDestroyed() && w.show());
+    w.on('closed', () => {
+      if (chatWindows.get(roomId) === w) chatWindows.delete(roomId);
+    });
+    guardLocalPage(w, origin);
+    void w.loadURL(`${origin}/?chat=${encodeURIComponent(roomId)}`);
+  }
+
+  /** Links open in the user's browser, the page never leaves the local UI, and right-click gets the usual items. */
+  function guardLocalPage(w, origin) {
+    w.webContents.setWindowOpenHandler(({ url }) => {
       if (isComputerPage(url)) void openComputerIfPaired(url);
       else if (/^https?:\/\//i.test(url) && !url.startsWith(origin + '/')) void shell.openExternal(url);
       return { action: 'deny' };
     });
     // The UI is one page: a link in a message that points back at the server (`/api/…`) must not replace it either.
-    win.webContents.on('will-navigate', (e, url) => {
+    w.webContents.on('will-navigate', (e, url) => {
       e.preventDefault();
       if (/^https?:\/\//i.test(url) && !url.startsWith(origin + '/')) void shell.openExternal(url);
     });
     // Right-click: Electron shows no menu of its own. An image gets "Copy Image", selected text "Copy", a text field the
     // usual edit items. Places with their own menu (a cited file) stop the event in the page, so it does not come here.
-    win.webContents.on('context-menu', (_e, params) => {
-      const wc = win && win.webContents;
+    w.webContents.on('context-menu', (_e, params) => {
+      const wc = !w.isDestroyed() && w.webContents;
       if (!wc) return;
       const f = params.editFlags;
       /** @type {Electron.MenuItemConstructorOptions[]} */
@@ -515,8 +638,46 @@ function main() {
         }
         if (params.selectionText.trim()) items.push({ label: tr('复制', 'Copy'), click: () => wc.copy() });
       }
-      if (items.length) Menu.buildFromTemplate(items).popup({ window: win });
+      if (items.length) Menu.buildFromTemplate(items).popup({ window: w });
     });
+  }
+
+  function createWindow() {
+    const origin = new URL(info.url).origin;
+    const saved = restoreBounds(readState(windowStateFile), screen.getAllDisplays().map((d) => d.workArea));
+    win = new BrowserWindow({
+      width: saved ? saved.width : 1320,
+      height: saved ? saved.height : 860,
+      minWidth: MIN_WIDTH,
+      minHeight: MIN_HEIGHT,
+      ...(saved ? { x: saved.x, y: saved.y } : {}),
+      title: 'Harness Team',
+      icon: path.join(__dirname, '..', 'icons', 'icon-256.png'),
+      show: false,
+      // Windows: the page draws the title bar (☰ opens the application menu); Windows still draws the window buttons
+      // over its right end, in the page's colors. Elsewhere the system title bar stays.
+      ...(CUSTOM_TITLE_BAR
+        ? { titleBarStyle: 'hidden', titleBarOverlay: { ...startTitleBarColors(), height: TITLE_BAR_HEIGHT } }
+        : { autoHideMenuBar: true }),
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        preload: path.join(__dirname, 'preload.cjs'),
+      },
+    });
+    if (saved && saved.maximized) win.maximize();
+    win.once('ready-to-show', () => win && win.show());
+    win.on('closed', () => embeddedBrowser?.setLayout(null));
+    // Size and position are remembered for the next start (written shortly after the last move or resize).
+    const saveSoon = () => {
+      clearTimeout(saveStateTimer);
+      saveStateTimer = setTimeout(saveWindowState, 500);
+    };
+    for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, saveSoon);
+    // Links in chat open in the user's browser; the window itself never leaves the local UI.
+    allowOnly(win.webContents.session, LOCAL_PERMISSIONS, micGate('local', () => win, null));
+    guardLocalPage(win, origin);
     // Ctrl+, opens Settings on Windows / Linux, where the menu item cannot show that shortcut (menu.cjs).
     if (process.platform !== 'darwin') {
       win.webContents.on('before-input-event', (e, input) => {
@@ -527,13 +688,21 @@ function main() {
     }
     // Native "choose folder" dialog for the member's working directory. Only the local UI's own page may ask, and it
     // only gets back the path the user picked (the dialog itself is the user's choice; nothing is read here).
+    /** The local UI's window that sent it (the main one or a chat's own), for file actions and their dialogs. */
+    const localWindowOf = (event) => {
+      const from = event.senderFrame && event.senderFrame.url;
+      if (!from || !from.startsWith(origin + '/')) return null;
+      if (win && event.sender === win.webContents) return win;
+      for (const w of chatWindows.values()) if (!w.isDestroyed() && event.sender === w.webContents) return w;
+      return null;
+    };
     ipcMain.removeHandler('ht:pick-folder');
     ipcMain.handle('ht:pick-folder', async (event, defaultPath) => {
-      const from = event.senderFrame && event.senderFrame.url;
-      if (!win || event.sender !== win.webContents || !from || !from.startsWith(origin + '/')) return null;
+      const owner = localWindowOf(event);
+      if (!owner) return null;
       const start = typeof defaultPath === 'string' && path.isAbsolute(defaultPath) && fs.existsSync(defaultPath) ? defaultPath : undefined;
       await syncPageLang();
-      const r = await dialog.showOpenDialog(win, {
+      const r = await dialog.showOpenDialog(owner, {
         title: tr('选择文件夹', 'Choose a folder'),
         buttonLabel: tr('选择此文件夹', 'Choose this folder'),
         defaultPath: start,
@@ -545,8 +714,7 @@ function main() {
     // directory and must be an existing file there. Programs, scripts and pages are only shown in their folder.
     ipcMain.removeHandler('ht:attachment');
     ipcMain.handle('ht:attachment', async (event, action, ref) => {
-      const from = event.senderFrame && event.senderFrame.url;
-      if (!win || event.sender !== win.webContents || !from || !from.startsWith(origin + '/')) return { ok: false, error: 'denied' };
+      if (!localWindowOf(event)) return { ok: false, error: 'denied' };
       if (action !== 'open' && action !== 'reveal') return { ok: false, error: 'denied' };
       const p = attachmentPath(dataDir, ref);
       if (!p) return { ok: false, error: 'missing' };
@@ -562,8 +730,7 @@ function main() {
     // A folder opens in the file manager.
     ipcMain.removeHandler('ht:local-file');
     ipcMain.handle('ht:local-file', async (event, action, raw) => {
-      const from = event.senderFrame && event.senderFrame.url;
-      if (!win || event.sender !== win.webContents || !from || !from.startsWith(origin + '/')) return { ok: false, error: 'denied' };
+      if (!localWindowOf(event)) return { ok: false, error: 'denied' };
       if (action !== 'open' && action !== 'reveal') return { ok: false, error: 'denied' };
       const p = localFilePath(raw);
       if (!p) return { ok: false, error: 'missing' };
@@ -589,9 +756,23 @@ function main() {
     // (same rules as a click), open in an installed code editor (at the cited line) or, on Windows, another app the
     // user picks, show it in its folder, copy its path or text, save a copy, attach it to the message being written.
     // The path is checked as for ht:local-file; programs and scripts are never handed to "another app".
+    ipcMain.removeHandler('ht:open-chat-window');
+    ipcMain.handle('ht:open-chat-window', (event, roomId) => {
+      if (!localWindowOf(event) || typeof roomId !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(roomId)) return false;
+      openChatWindow(roomId);
+      return true;
+    });
+    ipcMain.removeAllListeners('ht:browser-layout');
+    ipcMain.on('ht:browser-layout', (event, layout) => { if (fromPage(event)) embeddedBrowser?.setLayout(layout); });
+    ipcMain.removeHandler('ht:browser-ui');
+    ipcMain.handle('ht:browser-ui', (event, roomId, action, value) => {
+      if (!embeddedBrowser || !fromPage(event) || typeof roomId !== 'string' || typeof action !== 'string') throw new Error('Browser is unavailable');
+      return embeddedBrowser.ui(roomId, action, typeof value === 'string' ? value.slice(0, 8192) : undefined);
+    });
     ipcMain.removeHandler('ht:local-file-menu');
     ipcMain.handle('ht:local-file-menu', async (event, raw, rawLine) => {
-      if (!fromPage(event)) return { ok: false, error: 'denied' };
+      const owner = localWindowOf(event);
+      if (!owner) return { ok: false, error: 'denied' };
       const p = localFilePath(raw);
       if (!p) return { ok: false, error: 'missing' };
       let st;
@@ -687,7 +868,7 @@ function main() {
               {
                 label: tr('另存为…', 'Save As…'),
                 run: async () => {
-                  const r = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('downloads'), path.basename(p)) });
+                  const r = await dialog.showSaveDialog(owner, { defaultPath: path.join(app.getPath('downloads'), path.basename(p)) });
                   if (r.canceled || !r.filePath || samePath(path.resolve(r.filePath), p)) return { ok: true };
                   await fs.promises.copyFile(p, r.filePath);
                   return { ok: true };
@@ -723,7 +904,7 @@ function main() {
             };
           });
         // On some systems the menu reports closing before the click: a pick within half a second still counts.
-        Menu.buildFromTemplate(toMenu(items)).popup({ window: win, callback: () => setTimeout(() => !picked && resolve({ ok: true }), 500) });
+        Menu.buildFromTemplate(toMenu(items)).popup({ window: owner, callback: () => setTimeout(() => !picked && resolve({ ok: true }), 500) });
       });
     });
     // The page reports what the application menu lists: its chats in sidebar order, the open one, that chat's project
@@ -859,7 +1040,7 @@ function main() {
     });
     // Settings → open at login: kept by the system (Windows: the user's Run key; macOS: Login Items).
     ipcMain.removeHandler('ht:open-at-login-get');
-    ipcMain.handle('ht:open-at-login-get', (event) => (fromPage(event) && LOGIN_ITEM ? app.getLoginItemSettings().openAtLogin === true : null));
+    ipcMain.handle('ht:open-at-login-get', (event) => (fromPage(event) && LOGIN_ITEM ? loginEnabled(app.getLoginItemSettings(), process.platform) : null));
     ipcMain.removeHandler('ht:open-at-login-set');
     ipcMain.handle('ht:open-at-login-set', (event, on) => {
       if (!fromPage(event) || !LOGIN_ITEM || typeof on !== 'boolean') return null;
@@ -868,8 +1049,9 @@ function main() {
       } catch (e) {
         log.write(`[shell] open at login failed: ${e && e.message}`);
       }
-      const now = app.getLoginItemSettings().openAtLogin === true;
+      const now = loginEnabled(app.getLoginItemSettings(), process.platform);
       log.write(`[shell] open at login: ${now ? 'on' : 'off'}`);
+      rememberLogin(now);
       return now;
     });
     ipcMain.removeHandler('ht:update-get');
@@ -935,13 +1117,17 @@ function main() {
     }
   }
 
-  /** The pairing outlives the Remote window: a device asking shows the window (which opens Remote) without taking focus. */
+  /**
+   * The pairing outlives the Remote window: a device asking brings the app to the front with the window (which opens
+   * Remote), also when it was hidden or minimized. Where the system keeps another app in front (Windows), the taskbar
+   * button flashes instead.
+   */
   function showPairingRequest(on) {
     const w = win && !win.isDestroyed() ? win : null;
     if (on && !lastPairingRequest && w && !(w.isVisible() && w.isFocused())) {
-      if (!w.isVisible()) w.showInactive();
-      if (process.platform === 'darwin') app.dock?.bounce('informational');
-      else w.flashFrame(true);
+      showWindow();
+      if (process.platform === 'darwin') app.focus({ steal: true });
+      else if (!w.isFocused()) w.flashFrame(true);
     }
     lastPairingRequest = on;
   }

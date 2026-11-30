@@ -1,6 +1,7 @@
 import { createContext, useContext, type ReactNode } from 'react';
 import { avatarDefaultKey, type Agent, type AgentWithStatus, type AvatarDefaultKey, type AvatarDefaults, type RuntimeBilling } from '../../../shared/protocol.ts';
 import { useT } from '../i18n.tsx';
+import { isOpenCodeFreeModel } from '../model-groups.ts';
 
 export const RUNTIME_NAME: Record<AgentWithStatus['runtimeKind'], string> = {
   mock: 'Mock',
@@ -13,6 +14,7 @@ export const RUNTIME_NAME: Record<AgentWithStatus['runtimeKind'], string> = {
   grok: 'Grok',
   kimi: 'Kimi Code',
   copilot: 'GitHub Copilot',
+  codebuddy: 'CodeBuddy Code',
   chat: 'API',
 };
 
@@ -30,6 +32,7 @@ export function avatarText(runtimeKind: AgentWithStatus['runtimeKind'], displayN
   if (runtimeKind === 'grok') return 'Gk';
   if (runtimeKind === 'kimi') return 'Ki';
   if (runtimeKind === 'copilot') return 'GH';
+  if (runtimeKind === 'codebuddy') return 'CB';
   return displayName.slice(0, 1).toUpperCase();
 }
 
@@ -72,14 +75,15 @@ export function RuntimeBadge({ agent, billing, children }: { agent: AgentWithSta
   // A member of the removed model-provider route no longer runs.
   const legacy = !!agent.providerId && agent.runtimeKind !== 'chat';
   // On a message: how the member was billed when it wrote it (older messages did not record it).
-  const metered = (billing !== undefined ? billing : agent.billing) === 'metered_api';
+  const free = billing === undefined && isOpenCodeFreeModel(agent.runtimeKind, agent.model ?? agent.effective?.model);
+  const metered = !free && (billing !== undefined ? billing : agent.billing) === 'metered_api';
   const name = RUNTIME_NAME[agent.runtimeKind];
   // API members are named "API", which is also the English metered tag: not said twice.
   const meteredTag = metered && t('billing.metered') !== name ? t('billing.metered') : null;
   return (
     <span className={`badge badge-${agent.runtimeKind}${legacy ? ' badge-off' : ''}`} title={agent.workspace ?? undefined}>
       {name}
-      {legacy ? ` · ${t('agent.unavailable')}` : meteredTag ? ` · ${meteredTag}` : ''}
+      {legacy ? ` · ${t('agent.unavailable')}` : free ? ` · ${t('billing.free')}` : meteredTag ? ` · ${meteredTag}` : ''}
       {children}
     </span>
   );

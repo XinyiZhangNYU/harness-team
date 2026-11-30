@@ -6,7 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { FileChange, PermissionMode } from '../../../../shared/protocol.ts';
 import { foldName } from '../../path-key.ts';
 import { redactText } from '../../redact.ts';
-import { inside, isBinary, ProjectToolError } from './project-tools.ts';
+import { inside, isBinary, type ProjectRoots, ProjectToolError } from './project-tools.ts';
 import type { ToolDef } from './wire.ts';
 
 /**
@@ -36,7 +36,7 @@ export function isCodingTool(name: string): name is CodingToolName {
 }
 
 /** Folders and files whose contents other tools run on their own (hooks, MCP servers, tasks, git hooks). */
-const AGENT_CONFIG_DIRS = new Set(['.claude', '.codex', '.gemini', '.cursor', '.vscode', '.idea', '.zed', '.opencode', '.kimi', '.grok', '.copilot', '.trae', '.agents', '.husky']);
+const AGENT_CONFIG_DIRS = new Set(['.claude', '.codex', '.gemini', '.cursor', '.vscode', '.idea', '.zed', '.opencode', '.kimi', '.grok', '.copilot', '.codebuddy', '.trae', '.agents', '.husky']);
 const AGENT_CONFIG_FILES = new Set(['.mcp.json', 'opencode.json', 'opencode.jsonc']);
 
 /**
@@ -185,7 +185,8 @@ const OUTPUT_TAIL = 40_000;
 const DIFF_MAX_CHARS = 20_000;
 const DIFF_CONTEXT = 3;
 
-export function codingToolDefs(): ToolDef[] {
+/** `shellName`: the shell run_command uses (the global terminal shell), named in its description. */
+export function codingToolDefs(shellName?: string): ToolDef[] {
   return [
     {
       name: 'write_file',
@@ -220,7 +221,7 @@ export function codingToolDefs(): ToolDef[] {
     {
       name: 'run_command',
       description:
-        `Run a command in the chat’s project folder (${process.platform === 'win32' ? 'Windows PowerShell' : '/bin/sh'}, non-interactive, no input). ` +
+        `Run a command in the chat’s project folder (${shellName ?? (process.platform === 'win32' ? 'Windows PowerShell' : '/bin/sh')}, non-interactive, no input). ` +
         `Returns the exit code and the output. Stopped after timeout_seconds (default ${TIMEOUT_DEFAULT_S}, at most ${TIMEOUT_MAX_S}).`,
       parameters: {
         type: 'object',
@@ -245,7 +246,7 @@ const str = (v: unknown) => (typeof v === 'string' ? v : null);
  * Checks a call and works out what it would do, without changing anything (what the approval card shows). Throws a
  * ProjectToolError the model can read when the call is not allowed or cannot work.
  */
-export function prepareCodingCall(root: string, dataDir: string, name: CodingToolName, args: Record<string, unknown>): PreparedCall {
+export function prepareCodingCall(root: ProjectRoots, dataDir: string, name: CodingToolName, args: Record<string, unknown>): PreparedCall {
   if (name === 'run_command') {
     const command = str(args.command)?.trim() ?? '';
     if (!command) throw new ProjectToolError('empty command');
@@ -302,7 +303,7 @@ function readText(abs: string, rel: string, mustExist: boolean): string | null {
  * Writes a prepared change. The path is checked again and the file must still hold what the approval showed: a file
  * changed in between is not overwritten.
  */
-export async function applyFileChange(root: string, dataDir: string, p: Extract<PreparedCall, { kind: 'file' }>): Promise<string> {
+export async function applyFileChange(root: ProjectRoots, dataDir: string, p: Extract<PreparedCall, { kind: 'file' }>): Promise<string> {
   const again = inside(root, dataDir, p.rel);
   if (again.abs !== p.abs) throw new ProjectToolError(`the path ${p.rel} changed meanwhile; nothing was written`);
   const now = readText(p.abs, p.rel, false);
@@ -428,8 +429,19 @@ export function commandEnv(base: NodeJS.ProcessEnv, keyNames: readonly string[])
 
 const systemRoot = () => process.env.SystemRoot || process.env.windir || 'C:\\Windows';
 
+/** The global terminal shell (docs/TERMINAL_DESIGN.md §2) as run_command uses it: PowerShell (7 or 5.1) or Git Bash. */
+export interface CommandShell {
+  file: string;
+  kind: 'powershell' | 'bash';
+  /** Git for Windows' bash (it wants the MSYS environment). */
+  git?: boolean;
+}
+
 /** The shell, by absolute path (a program of the same name in the project folder is never started instead). */
-function shellFor(command: string): { file: string; args: string[] } {
+function shellFor(command: string, chosen?: CommandShell | null): { file: string; args: string[]; env?: Record<string, string> } {
+  if (chosen?.kind === 'bash') {
+    return { file: chosen.file, args: ['-c', command], ...(chosen.git ? { env: { CHERE_INVOKING: '1', MSYSTEM: process.env.MSYSTEM || 'MINGW64' } } : {}) };
+  }
   if (process.platform === 'win32') {
     const script =
       "$ProgressPreference = 'SilentlyContinue'\n" +
@@ -438,7 +450,7 @@ function shellFor(command: string): { file: string; args: string[] } {
       `${command}\n` +
       '$__htOk = $?; $__htCode = $LASTEXITCODE; if ($__htCode) { exit $__htCode }; if (-not $__htOk) { exit 1 }\n';
     return {
-      file: join(systemRoot(), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      file: chosen?.kind === 'powershell' ? chosen.file : join(systemRoot(), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
     };
   }
@@ -485,9 +497,10 @@ class Capped {
 }
 
 /** Runs a command in `cwd`; the whole process tree is stopped on timeout or when the turn is stopped. Never throws. */
-export function runCommand(cwd: string, command: string, timeoutS: number, signal: AbortSignal, env: NodeJS.ProcessEnv): Promise<CommandOutcome> {
+export function runCommand(cwd: string, command: string, timeoutS: number, signal: AbortSignal, baseEnv: NodeJS.ProcessEnv, shell?: CommandShell | null): Promise<CommandOutcome> {
   return new Promise((resolve) => {
-    const { file, args } = shellFor(command);
+    const { file, args, env: extra } = shellFor(command, shell);
+    const env = extra ? { ...baseEnv, ...extra } : baseEnv;
     const out = new Capped();
     let timedOut = false;
     let stopped = false;

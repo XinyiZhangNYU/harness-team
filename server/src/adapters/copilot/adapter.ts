@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { L, type Localized, type NoticeText } from '../../../../shared/notices.ts';
-import type { PermissionMode, PlanUsage, RuntimeBilling } from '../../../../shared/protocol.ts';
+import type { Agent, PermissionMode, PlanUsage, RuntimeBilling } from '../../../../shared/protocol.ts';
 import { copilotPlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
 import { contentLengthRequest } from '../plan-probes.ts';
 import { PERMISSION_MODES } from '../../../../shared/protocol.ts';
@@ -52,7 +52,7 @@ function installDirs(env: NodeJS.ProcessEnv): string[] {
 /** VS Code's `copilot` shim (…\bin\copilot-shim): it only forwards to an installed CLI, and fails without one. */
 const isShimDir = (d: string) => /[\\/]copilot-shim[\\/]?$/i.test(d);
 
-/** The flag that keeps a process Harness Team starts from updating the user's Copilot install. */
+/** Keeps a process Harness Team starts for a few seconds and ends (version check, quota read, probe) from updating Copilot. */
 const NO_UPDATE = { COPILOT_AUTO_UPDATE: 'false' };
 
 /** Finds `copilot` (or HT_COPILOT_PATH) without touching its credentials; the real CLI wins over VS Code's shim. */
@@ -169,16 +169,20 @@ export class CopilotAdapter extends AcpAdapter<CopilotAdapterOptions> {
     if (this.opts.problem || !this.opts.command) return null;
     if (this.billing() === 'metered_api') return meteredPlanUsage('copilot');
     const args = [...(this.opts.argsPrefix ?? []), '--headless', '--no-auto-update', '--stdio'];
-    return copilotPlanUsage(await contentLengthRequest(this.opts.command, args, this.childEnv(), 'account.getQuota', {}, 60_000), 'subscription');
+    return copilotPlanUsage(await contentLengthRequest(this.opts.command, args, { ...this.childEnv(), ...NO_UPDATE }, 'account.getQuota', {}, 60_000), 'subscription');
   }
 
   protected defaultArgs(): string[] {
     return ['--acp', '--stdio', `--allow-tool=${BROWSER_MCP_SERVER}`];
   }
 
-  /** A process Harness Team starts must not update the user's Copilot install or plugins on its own. */
-  override childEnv(): NodeJS.ProcessEnv {
-    return { ...super.childEnv(), ...NO_UPDATE };
+  /** The member's context tier: `--context` (Copilot: "overrides persisted setting"). */
+  override contextLaunch(agent: Agent): { args: string[] } | null {
+    return agent.contextTier ? { args: ['--context', agent.contextTier] } : null;
+  }
+
+  override shortLivedEnv(): Record<string, string> {
+    return NO_UPDATE;
   }
 
   override memberModeId(native: string): string {

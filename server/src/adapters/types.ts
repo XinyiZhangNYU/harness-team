@@ -63,6 +63,15 @@ export interface RuntimeAdapter {
   readPlanUsage?(): Promise<PlanUsage | null>;
   /** Set by the registry: plan usage the adapter learned on its own (after a turn, pushed by the harness). */
   onPlanUsage?: (usage: PlanUsage) => void;
+  /**
+   * True while no new turn may start for members of this runtime (Codex: its old app is being released for an update);
+   * their messages stay queued and go out once it is false again (the adapter then calls onStateChange).
+   */
+  held?(): boolean;
+  /** Keep the runtime available from dispatch through opening the session and finishing the turn. */
+  reserveDelivery?(): () => void;
+  /** Set by the app: what describe() shows changed on its own, or held messages may go out again. */
+  onStateChange?: () => void;
 }
 
 /**
@@ -147,6 +156,17 @@ export interface OpenSessionArgs {
    */
   readableDirs?: string[];
   /**
+   * The chat's other project folders, besides the one the member works in (#18451): a runtime that can add folders to
+   * a session gives them to it (Claude Code: `--add-dir`; Codex: writable roots where it may write); every member is
+   * also told about them in its turns.
+   */
+  extraDirs?: string[];
+  /**
+   * Folders the previous session of this member in this chat was given (extraDirs) and the chat no longer has: a
+   * runtime that keeps added folders in its native session (Codex writable roots) takes them out again (#18858).
+   */
+  retiredDirs?: string[];
+  /**
    * How the member is shown as billed on the own login (what the runtime last reported, else the detection), read at
    * every check. A runtime that reports per-token billing for a member shown on the subscription is stopped.
    */
@@ -170,12 +190,20 @@ export interface ModelConfig {
   chrome?: boolean;
   /** Codex service tier / Claude Code fast mode (Agent.speed); null/absent = the runtime's own configuration. */
   speed?: string | null;
+  /** Codex model_context_window (Agent.contextWindow); absent = the model's own window. */
+  contextWindow?: number | null;
+  /** Codex model_auto_compact_token_limit / Claude Code autoCompactWindow (Agent.autoCompact); absent = the runtime's own. */
+  autoCompact?: number | null;
+  /** Copilot `--context` tier (Agent.contextTier); absent = the runtime's own. */
+  contextTier?: string | null;
 }
 
 /** The permission mode the runtime itself reported (AgentPermissionReport without the timestamp). */
 export interface EffectivePermission {
   native: string;
   mode: PermissionMode | null;
+  /** A native read-only sandbox, even when its approval policy does not match an HT mode. */
+  nativeReadOnly?: boolean;
   source: Localized;
   mismatch?: Localized | null;
   risky?: Localized | null;

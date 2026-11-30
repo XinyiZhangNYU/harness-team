@@ -30,6 +30,8 @@ export const SEARCH_LIMITS = { regexMs: 10_000 };
 /** Office and zip files larger than this are not unpacked. */
 const DOC_MAX_BYTES = 64 * 1024 * 1024;
 const DOC_MAX_CHARS = 2_000_000;
+/** Text saved as UTF-16 (with its byte-order mark) is decoded whole, up to this size. */
+const UTF16_MAX_BYTES = 16 * 1024 * 1024;
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.hg', '.svn', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'target', '.gradle']);
 
 /** Names that usually hold secrets: never listed as readable, never read, never searched. */
@@ -57,7 +59,7 @@ export function projectToolDefs(caps: MediaCaps = { image: false, pdf: false }):
   return [
     {
       name: 'list_dir',
-      description: 'List a folder of the chat’s project (read-only). Paths are relative to the project folder.',
+      description: 'List a folder of the chat’s project (read-only). Paths are relative to the project folder; absolute paths into the chat’s other project folders (when it has some) work too.',
       parameters: {
         type: 'object',
         properties: { path: { type: 'string', description: 'Folder relative to the project folder; "." or empty for the project folder itself.' } },
@@ -91,6 +93,7 @@ export function projectToolDefs(caps: MediaCaps = { image: false, pdf: false }):
           path: { type: 'string', description: 'File relative to the project folder.' },
           start_line: { type: 'integer', minimum: 1, description: 'First line to read (default 1).' },
           max_lines: { type: 'integer', minimum: 1, maximum: READ_MAX_LINES, description: `Lines to read (default and at most ${READ_MAX_LINES}).` },
+          start_column: { type: 'integer', minimum: 1, description: 'Character of start_line to start from, for a very long line (default 1).' },
         },
         required: ['path'],
         additionalProperties: false,
@@ -117,19 +120,40 @@ export function projectToolDefs(caps: MediaCaps = { image: false, pdf: false }):
 
 export class ProjectToolError extends Error {}
 
-/** A path inside the project, resolved; throws a ProjectToolError the model can read when it is not allowed. */
-export function inside(root: string, dataDir: string, p: unknown): { abs: string; rel: string } {
+/**
+ * The folder project tools work in, and the chat's other project folders (#18451): a path relative to the main one, or
+ * an absolute path inside any of them.
+ */
+export type ProjectRoots = string | { main: string; others: readonly string[] };
+
+const within = (base: string, real: string) => relativeInside(realPath(base), real) ?? (real === realPath(base) ? '' : null);
+
+/**
+ * A path inside the project, resolved; throws a ProjectToolError the model can read when it is not allowed. One in
+ * another project folder of the chat is shown as its absolute path (`rel`), so the model can use it again.
+ */
+export function inside(roots: ProjectRoots, dataDir: string, p: unknown): { abs: string; rel: string } {
+  const main = typeof roots === 'string' ? roots : roots.main;
+  const others = typeof roots === 'string' ? [] : roots.others;
   const raw = typeof p === 'string' ? p.trim() : '';
-  const abs = resolve(root, raw || '.');
+  const abs = resolve(main, raw || '.');
   const real = realPath(abs);
-  const rel = relativeInside(realPath(root), real) ?? (real === realPath(root) ? '' : null);
-  if (rel === null) throw new ProjectToolError(`not inside the project folder: ${raw}`);
+  let rel = within(main, real);
+  let shown: string | null = null;
+  for (const other of rel === null ? others : []) {
+    rel = within(other, real);
+    if (rel !== null) {
+      shown = real.replace(/\\/g, '/');
+      break;
+    }
+  }
+  if (rel === null) throw new ProjectToolError(`not inside the project folder${others.length ? 's' : ''}: ${raw}`);
   if (relativeInside(realPath(dataDir), real) !== null || real === realPath(dataDir)) throw new ProjectToolError('this folder is not available');
   for (const part of rel.split('/')) {
     if (part && isSecretName(part)) throw new ProjectToolError(`not available (may hold secrets): ${rel}`);
     if (foldName(part) === '.git') throw new ProjectToolError('the .git folder is not available');
   }
-  return { abs: real, rel: rel || '.' };
+  return { abs: real, rel: shown ?? (rel || '.') };
 }
 
 export const isBinary = (buf: Buffer) => buf.subarray(0, 8000).includes(0);
@@ -244,7 +268,7 @@ async function walkFiles(base: string, dataDir: string, signal: AbortSignal | un
   return capped;
 }
 
-function folder(root: string, dataDir: string, p: unknown) {
+function folder(root: ProjectRoots, dataDir: string, p: unknown) {
   const at = inside(root, dataDir, p);
   let st;
   try {
@@ -307,6 +331,23 @@ function pageLines(text: string, start: number, count: number): { lines: string[
   return { lines, more: i < all.length };
 }
 
+/**
+ * A read_file result from a column of its first line: the text is redacted whole first (a secret split by the column
+ * would otherwise escape it), then that line starts at the column, counted in the redacted text (where the adapter's
+ * note on a cut result also counts).
+ */
+function fromColumn(redacted: string, column: number): string {
+  if (column <= 1) return redacted;
+  const header = redacted.indexOf('\n');
+  if (header < 0) return redacted;
+  const m = /^(\d+\t)/.exec(redacted.slice(header + 1));
+  if (!m) return redacted;
+  const textStart = header + 1 + m[1]!.length;
+  const lineEnd = redacted.indexOf('\n', textStart);
+  const line = redacted.slice(textStart, lineEnd < 0 ? undefined : lineEnd);
+  return redacted.slice(0, textStart) + line.slice(column - 1) + (lineEnd < 0 ? '' : redacted.slice(lineEnd));
+}
+
 async function readHead(abs: string, size: number): Promise<Buffer> {
   const fh = await open(abs, 'r');
   try {
@@ -321,7 +362,7 @@ async function readHead(abs: string, size: number): Promise<Buffer> {
 const mb = (n: number) => `${Math.round(n / 1024 / 1024)} MB`;
 
 export async function runProjectTool(
-  root: string,
+  root: ProjectRoots,
   dataDir: string,
   name: string,
   args: Record<string, unknown>,
@@ -381,6 +422,9 @@ export async function runProjectTool(
     if (!st.isFile()) throw new ProjectToolError(`not a file: ${rel}`);
     const start = Math.max(1, Math.floor(Number(args.start_line) || 1));
     const count = Math.min(READ_MAX_LINES, Math.max(1, Math.floor(Number(args.max_lines) || READ_MAX_LINES)));
+    // A very long line is read on from a column (the adapter's note says where a cut result goes on).
+    const column = Math.max(1, Math.floor(Number(args.start_column) || 1));
+    const from = column > 1 ? `; line ${start} from column ${column}` : '';
     const head = await readHead(abs, st.size);
     const file = basename(abs);
 
@@ -409,7 +453,21 @@ export async function runProjectTool(
       }
       const page = pageLines(text, start, count);
       const tail = page.more ? `\n… more lines follow (next: start_line ${start + page.lines.length})` : '';
-      return { content: redactText(`${rel} (${st.size} bytes; text of the ${DOC_LABEL[kind].en}):\n${page.lines.join('\n') || '(no text)'}${tail}`) };
+      return { content: fromColumn(redactText(`${rel} (${st.size} bytes; text of the ${DOC_LABEL[kind].en}${from}):\n${page.lines.join('\n') || '(no text)'}${tail}`), column) };
+    }
+    // Text saved as UTF-16 (Windows tools often do): its zero bytes are not binary. Read like a document's text.
+    if (head.length >= 2 && ((head[0] === 0xff && head[1] === 0xfe) || (head[0] === 0xfe && head[1] === 0xff))) {
+      if (st.size > UTF16_MAX_BYTES) throw new ProjectToolError(`${rel} is too large to read (${st.size} bytes; UTF-16 text up to ${mb(UTF16_MAX_BYTES)})`);
+      let text: string;
+      try {
+        text = new TextDecoder(head[0] === 0xff ? 'utf-16le' : 'utf-16be', { fatal: true }).decode((await readFile(abs)).subarray(2));
+      } catch {
+        throw new ProjectToolError(`cannot read ${rel}: not valid UTF-16 text`);
+      }
+      if (text.includes('\u0000')) throw new ProjectToolError(`not a text file: ${rel}`);
+      const page = pageLines(text, start, count);
+      const tail = page.more ? `\n… more lines follow (next: start_line ${start + page.lines.length})` : '';
+      return { content: fromColumn(redactText(`${rel} (${st.size} bytes; UTF-16 text${from}):\n${page.lines.join('\n') || '(empty)'}${tail}`), column) };
     }
     const legacy = legacyOffice(file, '');
     if (legacy && isBinary(head)) throw new ProjectToolError(`${rel} is an old Office file, which cannot be read; it can be read once saved as ${legacy}`);
@@ -444,7 +502,7 @@ export async function runProjectTool(
       stream.destroy();
     }
     const tail = more ? `\n… more lines follow (next: start_line ${start + lines.length})` : '';
-    return { content: redactText(`${rel} (${st.size} bytes):\n${lines.join('\n')}${tail}`) };
+    return { content: fromColumn(redactText(`${rel} (${st.size} bytes${from}):\n${lines.join('\n')}${tail}`), column) };
   }
 
   if (name === 'search') {

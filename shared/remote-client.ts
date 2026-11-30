@@ -42,6 +42,19 @@ export interface PairedComputer {
   addedAt: string;
 }
 
+/** Same-name computers keep their original names, with a public ID suffix where a list needs to tell them apart. */
+export function computerDisplayNames(computers: readonly { desktopId: string; name: string }[]): Map<string, string> {
+  const counts = new Map<string, number>();
+  const nameKey = (name: string) => name.trim().toLowerCase();
+  for (const { name } of computers) {
+    const key = nameKey(name);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return new Map(computers.map(({ desktopId, name }) => [
+    desktopId, (counts.get(nameKey(name)) ?? 0) > 1 ? `${name} · ${desktopId.slice(0, 6)}` : name,
+  ]));
+}
+
 const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
 /** A computer's DNS label: its id (case-sensitive base64url) as lowercase base32, 36 characters. */
 export function computerLabel(desktopId: string): string {

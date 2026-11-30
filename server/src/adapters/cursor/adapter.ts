@@ -147,6 +147,15 @@ export class CursorAdapter extends AcpAdapter<CursorAdapterOptions> {
     return 'subscription';
   }
 
+  /** Cursor answers a used-up plan with this one line as its reply (no error, `end_turn`). */
+  override planLimit(reply: string): NoticeText | null {
+    if (!/^upgrade your plan to continue\.?$/i.test(reply)) return null;
+    return L(
+      'Cursor 套餐的用量已用完（Cursor 回复「Upgrade your plan to continue」）：请在 Cursor 里查看或升级套餐后重试',
+      'Your Cursor plan’s usage is used up (Cursor answered “Upgrade your plan to continue”): check or upgrade the plan in Cursor, then try again',
+    );
+  }
+
   protected availableNote(version: string | null): Localized {
     return L(
       '{version} · Cursor 官方 ACP 运行时，使用你在 Cursor CLI 中的登录；用量计入你的 Cursor 套餐（只有你在 Cursor 中开启了按需用量才会额外收费）。需要确认的请求和要开始执行的计划显示在群聊中，只有你在群内点选才会批准。',

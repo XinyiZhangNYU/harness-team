@@ -40,24 +40,6 @@ export function tokenEquals(a: string | undefined, b: string): boolean {
   return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
-export function parseCookies(header: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!header) return out;
-  for (const part of header.split(';')) {
-    const i = part.indexOf('=');
-    if (i < 0) continue;
-    const k = part.slice(0, i).trim();
-    const v = part.slice(i + 1).trim();
-    if (!k) continue;
-    try {
-      out[k] = decodeURIComponent(v);
-    } catch {
-      out[k] = v; // a cookie another site set with a bare "%": keep it as it is
-    }
-  }
-  return out;
-}
-
 export interface AccessPolicy {
   /** Host header values we accept, e.g. "127.0.0.1:4317" and "localhost:4317" (DNS-rebinding defence). */
   allowedHosts: Set<string>;

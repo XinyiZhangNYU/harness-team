@@ -883,6 +883,183 @@ export const MIGRATIONS: Migration[] = [
     // after a restart. Cleared when the binding moves to another session.
     sql: `ALTER TABLE native_session_bindings ADD COLUMN context_json TEXT;`,
   },
+  {
+    version: 40,
+    name: 'workflows',
+    // DETAILED_DESIGN §17. Templates saved in a chat (the built-in ones live in code); runs keep the template as it was
+    // when they started; an attempt is one step sent to one member (a retry is a new attempt).
+    sql: `
+      CREATE TABLE workflow_templates (
+        id          TEXT PRIMARY KEY,
+        room_id     TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        revision    INTEGER NOT NULL,
+        def_json    TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+      );
+      CREATE TABLE workflow_runs (
+        id             TEXT PRIMARY KEY,
+        room_id        TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        message_id     TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+        template_id    TEXT NOT NULL,
+        revision       INTEGER NOT NULL,
+        def_json       TEXT NOT NULL,
+        bindings_json  TEXT NOT NULL,
+        state          TEXT NOT NULL CHECK (state IN ('running','paused','finished','cancelled')),
+        hold_json      TEXT,
+        step_key       TEXT NOT NULL,
+        attempt_id     TEXT,
+        round          INTEGER NOT NULL DEFAULT 0,
+        turns_used     INTEGER NOT NULL DEFAULT 0,
+        created_at     TEXT NOT NULL,
+        updated_at     TEXT NOT NULL
+      );
+      CREATE INDEX workflow_runs_room ON workflow_runs(room_id, created_at);
+      CREATE TABLE workflow_attempts (
+        id               TEXT PRIMARY KEY,
+        run_id           TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+        step_key         TEXT NOT NULL,
+        round            INTEGER NOT NULL,
+        n                INTEGER NOT NULL,
+        agent_id         TEXT NOT NULL,
+        read_only        INTEGER NOT NULL DEFAULT 0,
+        from_attempt_id  TEXT,
+        message_id       TEXT,
+        state            TEXT NOT NULL CHECK (state IN ('pending','running','completed','interrupted','failed','unknown','skipped')),
+        verdict_json     TEXT,
+        verdict_by       TEXT CHECK (verdict_by IN ('agent','user')),
+        created_at       TEXT NOT NULL,
+        ended_at         TEXT
+      );
+      CREATE INDEX workflow_attempts_run ON workflow_attempts(run_id, created_at);
+      CREATE INDEX workflow_attempts_message ON workflow_attempts(message_id);
+    `,
+  },
+  {
+    version: 41,
+    name: 'workflow templates for every chat',
+    // A saved template is usable in every chat (the members are bound when a run starts); deleting the chat it was
+    // saved in no longer deletes it. Nothing references this table.
+    sql: `
+      CREATE TABLE workflow_templates_new (
+        id          TEXT PRIMARY KEY,
+        revision    INTEGER NOT NULL,
+        def_json    TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+      );
+      INSERT INTO workflow_templates_new (id, revision, def_json, updated_at) SELECT id, revision, def_json, updated_at FROM workflow_templates;
+      DROP TABLE workflow_templates;
+      ALTER TABLE workflow_templates_new RENAME TO workflow_templates;
+    `,
+  },
+  {
+    version: 42,
+    name: 'workflow branches',
+    // The branches of the parallel step a run is at (WorkflowCursor[] JSON); the main line stays in step_key / attempt_id.
+    sql: `ALTER TABLE workflow_runs ADD COLUMN branches_json TEXT;`,
+  },
+  {
+    version: 43,
+    name: 'workflow extra turns',
+    // Turns the user let a run take past its template's maxTurns (approving a turn limit with "N more"). Runs from before
+    // start with the steps the user let past the limit one by one (`pastTurnLimit`), each one turn more.
+    sql: `
+      ALTER TABLE workflow_runs ADD COLUMN extra_turns INTEGER NOT NULL DEFAULT 0;
+      UPDATE workflow_runs SET extra_turns = (
+        SELECT count(*) FROM workflow_attempts a
+         WHERE a.run_id = workflow_runs.id AND json_valid(a.verdict_json) AND json_extract(a.verdict_json, '$.pastTurnLimit') = 1
+      );
+    `,
+  },
+  {
+    version: 44,
+    name: 'workflow rebinding',
+    // The roles as the run started (a retried start compares them; null = never rebound), when the roles were last set
+    // (the chat's default for the next run), and a count of rebinds (a stale rebind is refused).
+    sql: `
+      ALTER TABLE workflow_runs ADD COLUMN start_bindings_json TEXT;
+      ALTER TABLE workflow_runs ADD COLUMN bindings_at TEXT;
+      ALTER TABLE workflow_runs ADD COLUMN bindings_rev INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  {
+    version: 45,
+    name: 'codebuddy runtime',
+    rebuildsReferencedTable: true,
+    sql: `
+      CREATE TABLE agents_v45 (
+        id TEXT PRIMARY KEY,
+        handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        display_name TEXT NOT NULL,
+        runtime_kind TEXT NOT NULL CHECK (runtime_kind IN ('mock','codex','claude','antigravity','dsh','opencode','cursor','grok','kimi','copilot','codebuddy','chat')),
+        is_mock INTEGER NOT NULL CHECK (is_mock IN (0,1)),
+        config_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        provider_id TEXT,
+        collab_mode TEXT CHECK (collab_mode IN ('restricted','full')),
+        collab_confirmed_at TEXT,
+        collab_warning_version TEXT,
+        CHECK ((runtime_kind = 'antigravity') = (collab_mode IS NOT NULL))
+      );
+      INSERT INTO agents_v45 (id, handle, display_name, runtime_kind, is_mock, config_json, created_at, deleted_at, provider_id, collab_mode, collab_confirmed_at, collab_warning_version)
+        SELECT id, handle, display_name, runtime_kind, is_mock, config_json, created_at, deleted_at, provider_id, collab_mode, collab_confirmed_at, collab_warning_version FROM agents;
+      DROP TABLE agents;
+      ALTER TABLE agents_v45 RENAME TO agents;
+      CREATE TABLE avatar_defaults_v45 (
+        runtime_kind TEXT PRIMARY KEY CHECK (runtime_kind IN ('codex','claude','antigravity','dsh','opencode','cursor','grok','kimi','copilot','codebuddy') OR runtime_kind LIKE 'chat:%'),
+        avatar TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO avatar_defaults_v45 SELECT runtime_kind, avatar, updated_at FROM avatar_defaults;
+      DROP TABLE avatar_defaults;
+      ALTER TABLE avatar_defaults_v45 RENAME TO avatar_defaults;
+    `,
+  },
+  {
+    version: 46,
+    name: 'workflow template edits and chats',
+    // A built-in template the user edited (def_json null once restored to the default: the revision goes on, so an editor
+    // opened before cannot save over a later edit), and the chats a template is offered in (no row or null: every chat; their
+    // revision goes up on each change, so an editor opened before cannot set them back). Keyed by template id, built-in
+    // ("builtin:…") or saved; unknown chat ids are ignored.
+    sql: `
+      CREATE TABLE workflow_builtin_edits (
+        id          TEXT PRIMARY KEY,
+        revision    INTEGER NOT NULL,
+        def_json    TEXT,
+        updated_at  TEXT NOT NULL
+      );
+      CREATE TABLE workflow_template_rooms (
+        template_id    TEXT PRIMARY KEY,
+        room_ids_json  TEXT,
+        revision       INTEGER NOT NULL
+      );
+    `,
+  },
+  {
+    version: 47,
+    name: 'workflow runs without a limit',
+    // "No limit this time" on a run's card: that run goes past the repair round limit / the turn limit from then on. The
+    // template's limits stay as they are.
+    sql: `
+      ALTER TABLE workflow_runs ADD COLUMN no_round_limit INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE workflow_runs ADD COLUMN no_turn_limit INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  {
+    version: 48,
+    name: 'more project folders of a chat',
+    // The chat's project folders after the main one (project_dir), as a JSON array of absolute paths; null: none.
+    sql: `ALTER TABLE rooms ADD COLUMN extra_dirs_json TEXT;`,
+  },
+  {
+    version: 49,
+    name: 'folders a member was given in a chat',
+    // Every other project folder of the chat a member's sessions there were given (JSON array): one the chat no longer
+    // has is taken back from a runtime that keeps it (Codex writable roots), also after the session was closed or the
+    // app restarted; and a member that had some keeps the main one after the last other folder became it (#18976).
+    sql: `ALTER TABLE room_members ADD COLUMN given_dirs_json TEXT;`,
+  },
 ];
 
 /**

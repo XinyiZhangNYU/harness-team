@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { computerOrigin, PairError, pairDevice, parsePairLink, RemoteSession, type PairedComputer, type PairTarget, type SessionState } from '../../shared/remote-client.ts';
+import { computerDisplayNames, computerOrigin, PairError, pairDevice, parsePairLink, RemoteSession, type PairedComputer, type PairTarget, type SessionState } from '../../shared/remote-client.ts';
 import { CODE_ALPHABET, normalizeCode } from '../../shared/remote-crypto.ts';
 import { t } from './i18n.ts';
 import { canScan, scan } from './scan.ts';
-import { addComputer, defaultRelay, deviceName, encodeComputer, forgetComputer, loadComputers, markReopen, platform, standalone } from './store.ts';
+import { addComputer, computerStorageUnavailable, defaultRelay, deviceName, encodeComputer, forgetComputer, loadComputers, markReopen, platform, standalone } from './store.ts';
 
 type Screen = { k: 'list' } | { k: 'add' } | { k: 'scan' } | { k: 'pair'; target: PairTarget };
 
@@ -118,7 +118,8 @@ function ComputerFrame({ computer, onClose, onRemoved }: { computer: PairedCompu
     addEventListener('message', on);
     return () => removeEventListener('message', on);
   }, [computer, origin, src, onClose, onRemoved]);
-  return <iframe ref={frame} className="rs-frame" src={src} title={computer.desktopName} allow="clipboard-read; clipboard-write; fullscreen" />;
+  // microphone: the computer's voice input records here (the browser still asks the user the first time).
+  return <iframe ref={frame} className="rs-frame" src={src} title={computer.desktopName} allow="clipboard-read; clipboard-write; fullscreen; microphone" />;
 }
 
 function useInstallPrompt(): InstallPrompt | null {
@@ -169,6 +170,7 @@ function useStates(computers: PairedComputer[]): Record<string, SessionState> {
 
 function ListScreen({ computers, onOpen, onAdd, onForget }: { computers: PairedComputer[]; onOpen: (id: string) => void; onAdd: () => void; onForget: (id: string) => void }) {
   const states = useStates(computers);
+  const names = computerDisplayNames(computers.map(({ desktopId, desktopName }) => ({ desktopId, name: desktopName })));
   const install = useInstallPrompt();
   const [menu, setMenu] = useState<PairedComputer | null>(null);
   const showIosLine = platform() === 'ios' && !standalone();
@@ -208,7 +210,7 @@ function ListScreen({ computers, onOpen, onAdd, onForget }: { computers: PairedC
                     </svg>
                   </span>
                   <span className="rs-row-text">
-                    <span className="rs-name">{c.desktopName}</span>
+                    <span className="rs-name">{names.get(c.desktopId)}</span>
                     <span className={`rs-status rs-${st}`}>
                       <i />
                       {st === 'online' ? t.online : st === 'offline' ? t.offline : st === 'removed' ? t.removed : t.connecting}
@@ -229,13 +231,14 @@ function ListScreen({ computers, onOpen, onAdd, onForget }: { computers: PairedC
         <button className="rs-primary rs-add" onClick={onAdd}>
           {t.addComputer}
         </button>
+        {computerStorageUnavailable() && <p className="rs-ios" role="status">{t.computerStorageUnavailable}</p>}
         {showIosLine && <p className="rs-ios">{t.iosAdd}</p>}
       </main>
       {menu && (
         <div className="rs-sheet-back" onClick={() => setMenu(null)}>
           <div className="rs-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="rs-sheet-title">{t.forgetTitle}</div>
-            <div className="rs-sheet-sub">{menu.desktopName}</div>
+            <div className="rs-sheet-sub">{names.get(menu.desktopId)}</div>
             <button
               className="rs-danger"
               onClick={() => {

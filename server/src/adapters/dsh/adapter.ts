@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { L, type Localized, type NoticeText } from '../../../../shared/notices.ts';
-import type { PermissionMode, RuntimeBilling } from '../../../../shared/protocol.ts';
+import type { Agent, PermissionMode, RuntimeBilling } from '../../../../shared/protocol.ts';
 import { PERMISSION_MODES, RISKY_PERMISSION_MODES } from '../../../../shared/protocol.ts';
 import { AcpAdapter, type AcpAdapterOptions } from '../acp/adapter.ts';
 import type { EffectivePermission } from '../types.ts';
@@ -176,4 +176,25 @@ export class DshAdapter extends AcpAdapter<DshAdapterOptions> {
   override isNotLoggedIn(e: unknown): boolean {
     return super.isNotLoggedIn(e) || NO_KEY.test((e as Error)?.message ?? '');
   }
+
+  /** This adapter's private folder for the patch files below (mkdtemp: unique, the user's own). */
+  private patchDir: string | null = null;
+
+  /**
+   * The member's compaction threshold: a patch file passed with `--patch`, which dsh applies after the bundles and the
+   * user's own patch layers, for this process only. It sets dsh-compaction-basic's thresholdRatio (checked with dsh
+   * `--dump-config`: the composed tree then has the entry's config).
+   */
+  override contextLaunch(agent: Agent): { args: string[] } | null {
+    if (!agent.autoCompact) return null;
+    this.patchDir ??= mkdtempSync(join(tmpdir(), 'ht-dsh-'));
+    const file = join(this.patchDir, `compact-${agent.autoCompact}.patch.yml`);
+    writeFileSync(file, dshCompactPatch(agent.autoCompact));
+    return { args: ['--patch', file] };
+  }
+}
+
+/** The dsh patch that makes compaction start at `percent`% of the window. */
+export function dshCompactPatch(percent: number): string {
+  return `- id: compaction-basic\n  config:\n    thresholdRatio: ${percent / 100}\n`;
 }

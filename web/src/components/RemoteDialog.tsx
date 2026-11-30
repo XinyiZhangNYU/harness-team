@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { renderSVG } from 'uqr';
 import type { RemoteComputer, RemoteDevice, RemotePairing, RemoteState } from '../../../shared/protocol.ts';
+import { computerDisplayNames } from '../../../shared/remote-client.ts';
 import { api } from '../api.ts';
 import { formatTime } from '../format.ts';
 import { usePrefs } from '../i18n.tsx';
@@ -294,6 +295,7 @@ function computerState(c: RemoteComputer): 'online' | 'connecting' | 'offline' {
 function Computers(props: { remote: RemoteState; onState: (r: RemoteState) => void }) {
   const { t, lang } = usePrefs();
   const { remote } = props;
+  const names = computerDisplayNames(remote.computers);
   const [adding, setAdding] = useState(false);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -424,7 +426,7 @@ function Computers(props: { remote: RemoteState; onState: (r: RemoteState) => vo
                   <button type="button" className="remote-computer-open" disabled={busy} title={t('remote.open')} onClick={() => void open(c)}>
                     <Icon name="monitor" />
                     <div className="remote-device-text">
-                      <div className="remote-device-name">{c.name}</div>
+                      <div className="remote-device-name">{names.get(c.desktopId)}</div>
                       <div className={`remote-device-state${s === 'online' ? ' online' : ''}`}>
                         <i />
                         {s === 'online' ? t('remote.online') : s === 'offline' ? t('remote.neverSeen') : t('remote.connecting')}
@@ -442,7 +444,7 @@ function Computers(props: { remote: RemoteState; onState: (r: RemoteState) => vo
       </section>
       {removing && (
         <Dialog
-          title={t('remote.removeTitle', { name: removing.name })}
+          title={t('remote.removeTitle', { name: names.get(removing.desktopId) ?? removing.name })}
           alert
           busy={busy}
           onClose={() => setRemoving(null)}

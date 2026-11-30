@@ -3,8 +3,9 @@
 
 const fs = require('node:fs');
 
-const MIN_WIDTH = 480;
-const MIN_HEIGHT = 360;
+// The same as the main window's minimum size (main.cjs): a window the user made that small opens that small again.
+const MIN_WIDTH = 360;
+const MIN_HEIGHT = 320;
 /** How much of the saved window must still be on a display (so its title bar can be reached). */
 const MIN_VISIBLE = 80;
 
@@ -50,8 +51,10 @@ function readState(file) {
 
 /** @param {string} file @param {{ x: number, y: number, width: number, height: number }} bounds @param {boolean} maximized */
 function writeState(file, bounds, maximized) {
+  // Whole to a temporary file, then moved into place: a full disk or a crash keeps the last good record.
   try {
-    fs.writeFileSync(file, JSON.stringify({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, maximized }));
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, maximized }));
+    fs.renameSync(`${file}.tmp`, file);
   } catch {
     // not remembered this time
   }

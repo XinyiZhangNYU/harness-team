@@ -1,7 +1,7 @@
 {
   "name": "harness-team",
   "productName": "Harness Team",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "private": true,
   "description": "Chat-first, harness-native, local-first multi-agent coding workspace",
   "license": "Apache-2.0",
@@ -27,10 +27,18 @@
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
     "@playwright/mcp": "0.0.84",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-serialize": "^0.14.0",
+    "@xterm/headless": "^6.0.0",
+    "@xterm/xterm": "^6.0.0",
+    "node-pty": "^1.1.0",
+    "sherpa-onnx-node": "2.0.3",
+    "smol-toml": "1.9.1",
     "ws": "8.22.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@types/js-yaml": "4.0.9",
     "@types/node": "24.19.2",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
@@ -38,6 +46,7 @@
     "@vitejs/plugin-react": "6.2.1",
     "electron": "44.9.3",
     "electron-builder": "26.18.0",
+    "js-yaml": "4.3.2",
     "jsqr": "1.4.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
@@ -64,6 +73,7 @@
       "server/src/**",
       "shared/**",
       "web/dist/**",
+      "docs/licenses/**",
       "package.json",
       "LICENSE",
       "NOTICE"
@@ -137,6 +147,11 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "deleteAppDataOnUninstall": false,
+      "installerLanguages": [
+        "en_US",
+        "zh_CN"
+      ],
+      "displayLanguageSelector": true,
       "include": "desktop/installer.nsh",
       "artifactName": "Harness-Team-Setup-${version}.${ext}"
     },

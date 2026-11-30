@@ -2,7 +2,6 @@ import type { ChatProvider } from '../../../../../shared/protocol.ts';
 import type { Json } from '../body.ts';
 import {
   argsObject,
-  type AssistantAnswer,
   ChatHttpError,
   finishBody,
   finishHeaders,
@@ -201,7 +200,7 @@ export const anthropic: WireFormat = {
       } else if (type === 'error') {
         const e = (j.error ?? {}) as { type?: string; message?: string };
         const status = e.type === 'overloaded_error' ? 529 : e.type === 'rate_limit_error' ? 429 : e.type === 'api_error' ? 500 : 0;
-        throw new ChatHttpError(status, `${e.type ?? 'error'}: ${e.message ?? ''}`.trim(), { beforeOutput: !blocks.length });
+        throw new ChatHttpError(status, `${e.type ?? 'error'}: ${e.message ?? ''}`.trim(), { beforeOutput: !blocks.length, providerError: e });
       }
     }
     const content = blocks.filter(Boolean);

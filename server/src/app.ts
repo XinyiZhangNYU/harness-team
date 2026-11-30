@@ -1,12 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { closeSync, createReadStream, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { errorNotice, L, NoticeError, type NoticeText, zhText } from '../../shared/notices.ts';
-import { AGENT_AVATAR_MAX, AGENT_AVATAR_RE, ATTACHMENT_LIMITS, CHAT_API_FORMATS, CHAT_MODEL_FIELD_NAMES, IMAGE_MIME_TYPES } from '../../shared/protocol.ts';
+import { AGENT_AVATAR_MAX, AGENT_AVATAR_RE, ATTACHMENT_LIMITS, SIDEBAR_ORDER_LIMITS, CHAT_API_FORMATS, CHAT_MODEL_FIELD_NAMES, DEFAULT_CHAT_MEMBER, IMAGE_MIME_TYPES, USAGE_GROUPS } from '../../shared/protocol.ts';
+import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
-import type { BrowserSettingsResponse, KimiWebbridgeResponse, KimiWebbridgeState, OlderMessages, PostMessageResponse, ServerEvent } from '../../shared/protocol.ts';
+import type { BrowserSettingsResponse, HandoffPreview, KimiWebbridgeResponse, KimiWebbridgeState, OlderMessages, PostMessageResponse, SaveWorkflowTemplateRequest, ServerEvent, UiPrefsSnapshot, VoiceState, WorkflowStartRequest, WorkflowTemplateList } from '../../shared/protocol.ts';
 import { AntigravityAdapter, type AntigravityAdapterOptions } from './adapters/antigravity/adapter.ts';
 import { DshAdapter, type DshAdapterOptions } from './adapters/dsh/adapter.ts';
 import { OpenCodeAdapter, type OpenCodeAdapterOptions } from './adapters/opencode/adapter.ts';
@@ -14,8 +15,11 @@ import { CursorAdapter, type CursorAdapterOptions } from './adapters/cursor/adap
 import { GrokAdapter, type GrokAdapterOptions } from './adapters/grok/adapter.ts';
 import { KimiAdapter, type KimiAdapterOptions, kimiWebbridgeState } from './adapters/kimi/adapter.ts';
 import { CopilotAdapter, type CopilotAdapterOptions } from './adapters/copilot/adapter.ts';
+import { CodeBuddyAdapter } from './adapters/codebuddy/adapter.ts';
+import type { AcpAdapterOptions } from './adapters/acp/adapter.ts';
 import { ClaudeAdapter, type ClaudeAdapterOptions } from './adapters/claude/adapter.ts';
-import { CodexAdapter, type CodexAdapterOptions } from './adapters/codex/adapter.ts';
+import { CodexAdapter, type CodexAdapterOptions, readHold } from './adapters/codex/adapter.ts';
+import { codexHome } from './adapters/codex/desktop-update.ts';
 import { MockAdapter } from './adapters/mock.ts';
 import { AdapterRegistry } from './adapters/registry.ts';
 import { Core, CoreError } from './core.ts';
@@ -38,24 +42,37 @@ import type { DetectedRuntimes } from './harnesses.ts';
 import { claudeProjectsDir, claudeRecentWorkspaces, DirListError, listDirectories, recentWorkspaces } from './workspaces.ts';
 import { realPath, relativeInside } from './path-key.ts';
 import { TEAM_MCP_PATH, createTeamMcpHandler, runTeamTool, teamToolsFor } from './team/mcp.ts';
+import { runTerminalTool } from './team/terminal-tools.ts';
+import { ShareError, Shares, SHARE_KEY_CHARS, SHARE_MAX_BYTES } from './shares.ts';
 import { BROWSER_MCP_PATH, createBrowserMcpHandler } from './team/browser-mcp.ts';
 import { commandEnv } from './adapters/chat/coding-tools.ts';
 import { isSecretName } from './adapters/chat/project-tools.ts';
 import { ChatAdapter, type ChatHost } from './adapters/chat/adapter.ts';
-import { parseUiPrefs, UiPrefsFile } from './ui-prefs.ts';
-import { BrowserSettingsFile, browserProfiles, browserUnavailable, ExtensionTokens, findBrowser, installedBrowsers, openExtensionStore, type LaunchBrowser } from './adapters/chat/browser.ts';
+import { mergeUiPrefs, parseUiPrefs, UiPrefsFile } from './ui-prefs.ts';
+import { parseSidebarOrderChange, SidebarOrderFile } from './sidebar-order.ts';
+import { mergeSidebarOrder } from '../../shared/sidebar-order.ts';
+import { parseTeamSettings, TeamSettingsFile } from './team-settings.ts';
+import { BrowserSettingsFile, browserProfiles, browserUnavailable, ExtensionTokens, externalBrowserProfile, findBrowser, installedBrowsers, openExtensionStore, type LaunchBrowser } from './adapters/chat/browser.ts';
+import type { EmbeddedBrowserBridge } from './adapters/chat/embedded-browser.ts';
 import { checkConnection, testModel } from './adapters/chat/call.ts';
 import { ChatConfigError, ChatProviders } from './adapters/chat/providers.ts';
 import { KeyFiles, KeyStoreUnavailableError, type SecretBox } from './adapters/chat/secrets.ts';
 import { PlanUsageService } from './plan-usage.ts';
+import { CliUpdates } from './cli-updates.ts';
+import { listRate, localDate } from './pricing.ts';
 import { ChildProcessFile } from './child-processes.ts';
 import { RemoteError, RemoteService } from './remote/service.ts';
+import { DICTATION_UPLOAD_MAX, VOICE_UPLOAD_MAX, VoiceError, VoiceService, type VoiceServiceOptions } from './voice.ts';
+import { TerminalError, Terminals } from './terminal/terminals.ts';
 
 export const SERVER_VERSION: string = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 export interface AppOptions {
   /** 0 = pick a free port (tests). */
   port: number;
+  embeddedBrowser?: EmbeddedBrowserBridge;
+  /** OS appearance as reported by the desktop shell (not by paired devices). */
+  systemTheme?: UiPrefsSnapshot['systemTheme'];
   dataDir: string;
   /** Directory with the built web UI (production). */
   webDistDir?: string;
@@ -96,10 +113,14 @@ export interface AppOptions {
   kimi?: KimiAdapterOptions | null;
   /** Register GitHub Copilot CLI through its official ACP runtime (`copilot --acp --stdio`). Omitted = unavailable. */
   copilot?: CopilotAdapterOptions | null;
+  /** Register Tencent?s official CodeBuddy Code ACP server. */
+  codebuddy?: AcpAdapterOptions | null;
   /** Why a real runtime has no adapter at start (shown on its card in the add-member form). */
-  missingRuntimes?: { codex?: NoticeText; claude?: NoticeText; antigravity?: NoticeText; dsh?: NoticeText; opencode?: NoticeText; cursor?: NoticeText; grok?: NoticeText; kimi?: NoticeText; copilot?: NoticeText };
+  missingRuntimes?: { codex?: NoticeText; claude?: NoticeText; antigravity?: NoticeText; dsh?: NoticeText; opencode?: NoticeText; cursor?: NoticeText; grok?: NoticeText; kimi?: NoticeText; copilot?: NoticeText; codebuddy?: NoticeText };
   /** Detects the CLIs again (POST /api/runtimes/detect), so installing or logging in needs no restart. */
   detectRuntimes?: () => Promise<DetectedRuntimes>;
+  /** Tests only: how npm's newest version of a CLI is read (default: registry.npmjs.org). */
+  npmLatest?: (name: string) => Promise<string | null>;
   /** Serve the built-in Team MCP to real runtimes (default true). */
   teamMcp?: boolean;
   /** Append a JSONL audit line per Team MCP tool call (no tokens). */
@@ -115,6 +136,8 @@ export interface AppOptions {
   secrets?: SecretBox | null;
   /** Remote access: relay and phone page addresses (null or missing = not available). */
   remote?: { relayUrl: string | null; appUrl: string | null; desktopName?: string; pairingMs?: number } | null;
+  /** Voice input: the installer's choice file (desktop) and, in tests, the model, network and recognizer. */
+  voice?: Omit<VoiceServiceOptions, 'dataDir' | 'bus'>;
 }
 
 export interface RunningApp {
@@ -126,6 +149,9 @@ export interface RunningApp {
   store: Store;
   /** What happened to the database at start (backup taken before use / migration). */
   startup: { backupFile: string | null; fromVersion: number; migrated: number[] };
+  /** The voice input component now. */
+  readonly voice: VoiceState;
+  setSystemTheme(theme: NonNullable<UiPrefsSnapshot['systemTheme']>): void;
   /** `resume`: continue the running turns at the next start (the user chose that when quitting). */
   close(opts?: { resume?: boolean }): Promise<void>;
 }
@@ -145,10 +171,11 @@ const AgentLanguageSchema = z.enum(['zh', 'en']);
 const CreateRoom = z.object({
   name: z.string(),
   projectDir: z.string().max(1000).nullable().optional(),
+  extraDirs: z.array(z.string().max(1000)).max(20).optional(),
   agentLanguage: AgentLanguageSchema.optional(),
   parallelInFolder: z.boolean().optional(),
 });
-const RuntimeKindSchema = z.enum(['mock', 'codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'chat']);
+const RuntimeKindSchema = z.enum(['mock', 'codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy', 'chat']);
 /** Any mode a runtime offers (PERMISSION_MODES); the Core checks it belongs to the member's runtime. */
 const PermissionModeSchema = z.enum([
   'manual',
@@ -180,6 +207,9 @@ const CreateAgent = z.object({
   model: z.string().max(200).nullable().optional(),
   effort: z.string().max(40).nullable().optional(),
   speed: z.string().max(40).nullable().optional(),
+  contextWindow: z.number().nullable().optional(),
+  autoCompact: z.number().nullable().optional(),
+  contextTier: z.string().max(40).nullable().optional(),
   permissionMode: PermissionModeSchema.nullable().optional(),
   acknowledgePermissionRisk: z.string().max(100).optional(),
   collabMode: z.enum(['restricted', 'full']).optional(),
@@ -188,15 +218,18 @@ const CreateAgent = z.object({
   chrome: z.boolean().optional(),
   browser: z.boolean().optional(),
   providerId: z.string().max(100).nullable().optional(),
-  chat: z.lazy(() => ChatMemberSchema).optional(),
+  chat: z.lazy(() => NewChatMemberSchema).optional(),
 });
-/** Only display name / model / effort / speed / permission mode / avatar / language / Claude in Chrome are editable. Strict: handle, runtime or workspace in the body is refused. */
+/** Only display name / model / effort / speed / context settings / permission mode / avatar / language / Claude in Chrome are editable. Strict: handle, runtime or workspace in the body is refused. */
 const UpdateAgent = z
   .object({
     displayName: z.string().max(200).optional(),
     model: z.string().max(200).nullable().optional(),
     effort: z.string().max(40).nullable().optional(),
     speed: z.string().max(40).nullable().optional(),
+    contextWindow: z.number().nullable().optional(),
+    autoCompact: z.number().nullable().optional(),
+    contextTier: z.string().max(40).nullable().optional(),
     permissionMode: PermissionModeSchema.nullable().optional(),
     acknowledgePermissionRisk: z.string().max(100).optional(),
     avatar: z.string().max(AGENT_AVATAR_MAX).regex(AGENT_AVATAR_RE).nullable().optional(),
@@ -205,17 +238,31 @@ const UpdateAgent = z
     language: AgentLanguageSchema.nullable().optional(),
     chrome: z.boolean().optional(),
     browser: z.boolean().optional(),
-    chat: z.lazy(() => ChatMemberSchema).optional(),
+    // Only the settings changed (merged over the member's): another window's change to another one stays.
+    chat: z.lazy(() => ChatMemberPatchSchema).optional(),
   })
   .strict();
-const BrowserSettingsSchema = z.object({
+const BrowserModeSchema = z.enum(['embedded', 'external']);
+const BrowserSettingsSchema = z.union([z.object({ mode: BrowserModeSchema }).strict(), z.object({
+  scope: BrowserModeSchema.optional(),
+  change: z.object({
+    browser: z.enum(['auto', 'chrome', 'msedge']).optional(),
+    fileUpload: z.boolean().optional(),
+    evaluate: z.boolean().optional(),
+    autoModes: z.boolean().optional(),
+    blockPrivate: z.boolean().optional(),
+    removeAlwaysApp: z.string().min(1).max(4000).optional(),
+  }).strict(),
+}).strict(), z.object({
   browser: z.enum(['auto', 'chrome', 'msedge']),
+  mode: BrowserModeSchema.optional(),
+  scope: BrowserModeSchema.optional(),
   fileUpload: z.boolean(),
   evaluate: z.boolean(),
   autoModes: z.boolean(),
   blockPrivate: z.boolean(),
   alwaysApps: z.array(z.object({ key: z.string().min(1).max(4000), label: z.string().max(400) })).max(200),
-});
+})]);
 const BrowserExtensionInstall = z.object({ browser: z.enum(['chrome', 'msedge']), dir: z.string().min(1).max(200) });
 const BrowserExtensionToken = BrowserExtensionInstall.extend({ token: z.string().max(1000).nullable() });
 
@@ -227,8 +274,24 @@ const ChatMemberSchema = z
     browser: z.boolean().default(false),
     dailyTokenLimit: z.number().int().min(0).max(1_000_000_000),
     maxToolRounds: z.number().int().min(0).max(200),
+    pro: z.boolean().default(false),
   })
   .strict();
+const ChatMemberPatchSchema = z
+  .object({
+    projectTools: z.boolean().optional(),
+    webSearch: z.boolean().optional(),
+    webFetch: z.boolean().optional(),
+    browser: z.boolean().optional(),
+    dailyTokenLimit: ChatMemberSchema.shape.dailyTokenLimit.optional(),
+    maxToolRounds: ChatMemberSchema.shape.maxToolRounds.optional(),
+    pro: z.boolean().optional(),
+  })
+  .strict();
+const NewChatMemberSchema = ChatMemberSchema.extend({
+  dailyTokenLimit: ChatMemberSchema.shape.dailyTokenLimit.default(DEFAULT_CHAT_MEMBER.dailyTokenLimit),
+  maxToolRounds: ChatMemberSchema.shape.maxToolRounds.default(DEFAULT_CHAT_MEMBER.maxToolRounds),
+});
 const ChatKey = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('none') }).strict(),
   z.object({ kind: z.literal('env'), name: z.string().max(128) }).strict(),
@@ -271,12 +334,65 @@ const PostMessage = z.object({
   attachmentIds: z.array(z.string().max(100)).max(ATTACHMENT_LIMITS.perMessage).optional(),
   steer: z.boolean().optional(),
   quotedFrom: z.array(z.string().max(100)).max(50).optional(),
+  handoff: z
+    .object({
+      sourceMessageId: z.string().max(100),
+      toAgentId: z.string().max(100),
+      mode: z.enum(['takeover', 'review']),
+      whenBusy: z.enum(['wait', 'stop']).optional(),
+      readOnly: z.boolean().optional(),
+      snapshot: z.string().max(100).optional(),
+    })
+    .optional(),
+  // The template is checked by the Core (workflow.ts checkDef).
+  workflow: z
+    .object({
+      templateId: z.string().max(100),
+      def: z.unknown().optional(),
+      bindings: z.record(z.string().max(40), z.string().max(100)),
+      proposalMessageId: z.string().max(100).optional(),
+    })
+    .optional(),
+});
+/** A path segment as sent (encoded by the client); one that does not decode is kept as it is (and matches nothing). */
+const pathPart = (s: string | undefined): string | undefined => {
+  if (s === undefined) return undefined;
+  try { return decodeURIComponent(s); } catch { return s; }
+};
+const SaveWorkflowTemplate = z.object({
+  def: z.unknown(),
+  id: z.string().max(100).optional(),
+  revision: z.number().int().optional(),
+  rooms: z.array(z.string().max(100)).max(1000).nullable().optional(),
+  roomsRevision: z.number().int().optional(),
+});
+const WorkflowActionBody = z.object({
+  action: z.enum(['approve', 'accept', 'retry', 'pause', 'resume', 'cancel', 'adopt', 'rebind']),
+  attemptId: z.string().max(100).optional(),
+  reason: z.enum(['approval', 'roundLimit', 'turnLimit', 'outcome', 'noVerdict', 'blocked', 'member', 'user', 'dispute', 'wait', 'needsFix']).optional(),
+  verdict: z.enum(['pass', 'needs_fix']).optional(),
+  suggestions: z.array(z.number().int().min(0).max(19)).max(20).optional(),
+  fix: z.array(z.number().int().min(1).max(400)).max(400).optional(),
+  turns: z.number().int().min(1).max(50).optional(),
+  expectedTurnsAllowed: z.number().int().min(0).max(10_000).optional(),
+  unlimited: z.boolean().optional(),
+  role: z.string().max(40).optional(),
+  agentId: z.string().max(100).optional(),
+  bindingsRevision: z.number().int().min(0).optional(),
+});
+const HandoffPreviewBody = z.object({
+  sourceMessageId: z.string().max(100),
+  toAgentId: z.string().max(100),
+  mode: z.enum(['takeover', 'review']),
+  readOnly: z.boolean().optional(),
 });
 const UpdateRoom = z.object({
   name: z.string().max(200).optional(),
   autoPaused: z.boolean().optional(),
   autoHopLimit: z.number().int().nullable().optional(),
   projectDir: z.string().max(1000).nullable().optional(),
+  extraDirs: z.array(z.string().max(1000)).max(20).optional(),
+  extraDirsBase: z.array(z.string().max(1000)).max(20).optional(),
   pinned: z.boolean().optional(),
   archived: z.boolean().optional(),
   agentLanguage: AgentLanguageSchema.optional(),
@@ -329,16 +445,37 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   const db = prepared.db;
   const store = new Store(db);
   const bus = new EventBus();
+  // Chat terminals (docs/TERMINAL_DESIGN.md).
+  // Members' tabs get run_command's environment: no provider or API keys, nothing of Harness Team's own.
+  const terminals = new Terminals({ dataDir: opts.dataDir, publish: (e) => bus.publish(e), memberEnv: () => commandEnv(process.env, chatProviders.keyEnvNames()) });
   const registry = new AdapterRegistry();
   registry.register(new MockAdapter({ chunkDelayMs: opts.mockChunkDelayMs }));
-  const browserSettings = new BrowserSettingsFile(opts.dataDir);
+  const browserSettings = new BrowserSettingsFile(opts.dataDir, !!opts.embeddedBrowser);
+  try {
+    await opts.embeddedBrowser?.setBlockPrivate(browserSettings.get('embedded').blockPrivate);
+  } catch (error) {
+    db.close();
+    lock.release();
+    throw error;
+  }
   const uiPrefs = new UiPrefsFile(opts.dataDir);
+  const sidebarOrder = new SidebarOrderFile(opts.dataDir);
+  let systemTheme = opts.systemTheme;
+  const uiPrefsSnapshot = (): UiPrefsSnapshot => ({ prefs: uiPrefs.get(), systemTheme });
+  const teamSettings = new TeamSettingsFile(opts.dataDir);
   const extensionTokens = new ExtensionTokens(opts.dataDir, opts.secrets ?? null);
   const codexAlways = { allows: (key: string) => browserSettings.allowsApp(key), allow: (key: string, label: string) => browserSettings.allowApp(key, label) };
   // App-servers a previous run left running (it crashed or was ended) still hold the members' threads open: ended first.
   const children = new ChildProcessFile(opts.dataDir);
   await children.cleanup().catch(() => 0);
-  if (opts.codex) registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, processes: children, ...opts.codex }));
+  const codexHold = join(opts.dataDir, 'codex-update-hold.json');
+  const initialCodex = opts.codex ?? (readHold(codexHold) ? {
+    command: '',
+    problem: opts.missingRuntimes?.codex ?? L('未找到 Codex CLI', 'Codex CLI not found'),
+    desktopUpdates: { codexHome: codexHome() },
+    restoreLaunch: () => redetect(),
+  } : null);
+  if (initialCodex) registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, processes: children, holdFile: codexHold, ...initialCodex }));
   if (opts.claude) registry.register(new ClaudeAdapter(opts.claude));
   if (opts.antigravity) registry.register(new AntigravityAdapter(opts.antigravity));
   if (opts.dsh) registry.register(new DshAdapter(opts.dsh));
@@ -347,6 +484,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   if (opts.grok) registry.register(new GrokAdapter(opts.grok));
   if (opts.kimi) registry.register(new KimiAdapter(opts.kimi));
   if (opts.copilot) registry.register(new CopilotAdapter(opts.copilot));
+  if (opts.codebuddy) registry.register(new CodeBuddyAdapter(opts.codebuddy));
   const chatProviders = new ChatProviders(db, new KeyFiles(opts.dataDir, opts.secrets ?? null));
   let chatHost: ChatHost | null = null;
   registry.register(
@@ -358,6 +496,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       idleMs: opts.chatIdleMs,
       fetchAllowPrivate: opts.chatFetchAllowPrivate,
       browserSettings,
+      embeddedBrowser: opts.embeddedBrowser,
       browserHeadless: opts.chatBrowserHeadless,
       browserProtocolLog: opts.browserProtocolLog,
       extensionTokens,
@@ -366,22 +505,43 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   const browserSettingsResponse = (): BrowserSettingsResponse => {
     const settings = browserSettings.get();
     const have = installedBrowsers();
+    const profiles = (opts.browserProfiles ?? browserProfiles)().filter((p) => !!have[p.browser]);
+    const embedded = !!opts.embeddedBrowser;
+    const external = embedded && settings.mode === 'external' ? externalBrowserProfile(settings, profiles) : undefined;
     return {
       settings,
       installed: { chrome: !!have.chrome, msedge: !!have.msedge },
-      using: findBrowser(settings.browser)?.channel ?? null,
-      unavailable: browserUnavailable(),
-      profiles: (opts.browserProfiles ?? browserProfiles)()
-        .filter((p) => !!have[p.browser])
-        .map((p) => ({ ...p, token: extensionTokens.has(p.browser, p.dir) })),
-      tokenStore: extensionTokens.available,
+      using: embedded ? external?.browser ?? null : findBrowser(settings.browser)?.channel ?? null,
+      ...(embedded && { embedded, mode: external ? 'external' as const : 'embedded' as const }),
+      unavailable: browserUnavailable(embedded),
+      profiles: profiles.map((p) => ({ ...p, token: extensionTokens.has(p.browser, p.dir) })),
+      tokenStore: !embedded && extensionTokens.available,
     };
   };
-  for (const kind of ['codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot'] as const) {
+  for (const kind of ['codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy'] as const) {
     const why = opts.missingRuntimes?.[kind];
     if (why && !registry.get(kind)) registry.setMissing(kind, why);
   }
   const planUsage = new PlanUsageService(registry, bus);
+  // Newer releases of the CLIs in use (npm installs only), shown on the runtimes; never installed by Harness Team.
+  const cliUpdates = new CliUpdates({
+    dataDir: opts.dataDir,
+    ...(opts.npmLatest ? { latest: opts.npmLatest } : {}),
+    onChange: () => bus.publish({ type: 'runtimes.updated', runtimes: registry.describeAll() }),
+    // Updated outside Harness Team (with the command shown): the version shown is read again.
+    onInstalled: () => void redetect().catch(() => {}),
+  });
+  registry.updateOf = (kind) => cliUpdates.update(kind);
+  // Codex's desktop update changed, or messages it held back may go out again.
+  let coreRef: Core | null = null;
+  registry.onStateChange = () => {
+    bus.publish({ type: 'runtimes.updated', runtimes: registry.describeAll() });
+    coreRef?.resumeQueues();
+  };
+  const launchOf = (o: { command: string; argsPrefix?: string[] } | null | undefined) => (o ? { command: o.command, argsPrefix: o.argsPrefix ?? [] } : null);
+  cliUpdates.setLaunch('codex', launchOf(opts.codex));
+  cliUpdates.setLaunch('claude', launchOf(opts.claude));
+  const voice = new VoiceService({ dataDir: opts.dataDir, bus, ...opts.voice });
   let core: Core;
   try {
     core = new Core(store, bus, registry, {
@@ -390,16 +550,28 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       browserDir: join(opts.dataDir, 'browser'),
       chatModels: chatProviders,
       planUsage: (k) => planUsage.get(k),
+      relayDelivery: () => teamSettings.get().relayDelivery,
+      onBrowserTurnEnd: (signal) => opts.embeddedBrowser?.release(signal),
+      onBrowserRoomDeleted: (roomId) => opts.embeddedBrowser?.removeRoom(roomId),
       ...(opts.busyRetryMs ? { busyRetryMs: opts.busyRetryMs } : {}),
     });
     const c = core;
+    coreRef = c;
     chatHost = {
       agent: (id) => store.getAgent(id),
       projectDir: (roomId) => store.getRoom(roomId)?.projectDir ?? null,
+      extraDirs: (roomId) => store.getRoom(roomId)?.extraDirs ?? [],
       tokensToday: (agentId) => store.agentTokensOnDay(agentId),
       teamTools: (id) => teamToolsFor(c, id),
       runTeamTool: (id, name, args) => runTeamTool(c, id, name, args),
+      runTerminalTool: (id, name, args, signal) => runTerminalTool(c, id, name, args, signal),
+      commandShell: async () => {
+        // Until the user chooses a shell, run_command keeps Windows PowerShell (or sh).
+        const s = await terminals.chosenForAgents();
+        return s?.file && (s.kind === 'powershell' || s.kind === 'bash') ? { file: s.file, kind: s.kind, git: s.id === 'gitbash' } : null;
+      },
     };
+    c.terminals = terminals;
     core.recover();
   } catch (e) {
     for (const a of registry.all()) await a.dispose?.().catch(() => {});
@@ -412,8 +584,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   function applyRuntimes(found: DetectedRuntimes) {
     const codex = registry.get('codex');
     if (found.codex.options) {
-      if (codex instanceof CodexAdapter) codex.update(found.codex.options);
-      else registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, processes: children, ...found.codex.options }));
+      if (codex instanceof CodexAdapter) codex.update({ problem: null, ...found.codex.options });
+      else registry.register(new CodexAdapter({ clientVersion: SERVER_VERSION, alwaysApps: codexAlways, processes: children, holdFile: codexHold, ...found.codex.options }));
       registry.setMissing('codex', null);
     } else if (codex instanceof CodexAdapter) codex.update({ problem: found.codex.missing });
     else registry.setMissing('codex', found.codex.missing);
@@ -473,6 +645,15 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       registry.setMissing('copilot', null);
     } else if (cp instanceof CopilotAdapter) cp.update({ problem: found.copilot.missing });
     else registry.setMissing('copilot', found.copilot.missing);
+    const cb = registry.get('codebuddy');
+    if (found.codebuddy.options) {
+      if (cb instanceof CodeBuddyAdapter) cb.update(found.codebuddy.options);
+      else registry.register(new CodeBuddyAdapter(found.codebuddy.options));
+      registry.setMissing('codebuddy', null);
+    } else if (cb instanceof CodeBuddyAdapter) cb.update({ problem: found.codebuddy.missing });
+    else registry.setMissing('codebuddy', found.codebuddy.missing);
+    cliUpdates.setLaunch('codex', launchOf(found.codex.options));
+    cliUpdates.setLaunch('claude', launchOf(found.claude.options));
     core.runtimesChanged();
     bus.publish({ type: 'runtimes.updated', runtimes: registry.describeAll() });
   }
@@ -498,6 +679,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     local: () => ({ url: localUrl, token }),
     serverVersion: SERVER_VERSION,
   });
+  const shares = new Shares(opts.dataDir, { site: () => remote.shareSite(), sign: (m) => remote.signShare(m) });
 
   const server: Server = createServer();
   const teamMcp = createTeamMcpHandler({
@@ -519,6 +701,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     protocolLog: opts.browserProtocolLog,
     auditLog: opts.teamMcpAuditLog,
     extensionTokens,
+    embeddedBrowser: opts.embeddedBrowser,
   });
   const wss = new WebSocketServer({
     noServer: true,
@@ -542,6 +725,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     handleRequest(req, res).catch((err) => {
       if (err instanceof ChatConfigError) err = new HttpError(err.status, err.notice);
       if (err instanceof KeyStoreUnavailableError) err = new HttpError(503, err.notice);
+      if (err instanceof VoiceError) err = new HttpError(err.status, err.notice);
+      if (err instanceof TerminalError) err = new HttpError(err.status, L(err.zh, err.message));
       let status = err instanceof HttpError || err instanceof CoreError ? err.status : 500;
       let message = status === 500 ? 'internal error' : (err as Error).message;
       if (err instanceof z.ZodError) {
@@ -576,7 +761,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
 
     if (url.pathname.startsWith('/api/')) {
       const check = checkApi(req, policy, {
-        binary: UPLOAD_PATH.test(url.pathname),
+        binary: UPLOAD_PATH.test(url.pathname) || url.pathname === VOICE_TRANSCRIBE_PATH || DICTATION_AUDIO_PATH.test(url.pathname) || (req.method === 'POST' && url.pathname === '/api/shares'),
         viewKey: RAW_ATTACHMENT_PATH.test(url.pathname) ? url.searchParams.get('k') : null,
       });
       if (!check.ok) return sendJson(res, check.status, { error: check.reason });
@@ -617,6 +802,13 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     if (a === 'usage' && !b && method === 'GET') {
       return sendJson(res, 200, core.usageSummary(isoParam(url, 'from'), isoParam(url, 'to')));
     }
+    if (a === 'usage' && b === 'days' && !c && method === 'GET') {
+      const { group, key, runtimeKind } = z.object({
+        group: z.enum(USAGE_GROUPS), key: z.string().nullable(), runtimeKind: z.string().min(1).optional(),
+      }).parse({ group: url.searchParams.get('group'), key: url.searchParams.get('key'), runtimeKind: url.searchParams.get('runtimeKind') ?? undefined });
+      if (group === 'model' && !runtimeKind) throw new HttpError(400, 'model usage requires a runtime kind');
+      return sendJson(res, 200, { days: store.usageDays(isoParam(url, 'from'), isoParam(url, 'to'), { group, key, runtimeKind }) });
+    }
     if (a === 'runtimes' && !b && method === 'GET') {
       return sendJson(res, 200, { runtimes: registry.describeAll() });
     }
@@ -624,11 +816,27 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       await redetect();
       return sendJson(res, 200, { runtimes: registry.describeAll() });
     }
+    // The Codex app's update that Harness Team's Codex process keeps from installing: release it, keep using Codex without
+    // waiting for the update, or close the notice.
+    if (a === 'runtimes' && b === 'codex' && c === 'desktop-update' && !d && method === 'POST') {
+      const { action } = z.object({ action: z.enum(['release', 'resume', 'dismiss']) }).parse(await readJson(req));
+      const codex = registry.get('codex');
+      if (!(codex instanceof CodexAdapter)) throw new HttpError(404, 'codex is not available');
+      try {
+        if (action === 'release' && !codex.startRelease()) throw new HttpError(409, 'nothing to release');
+        if (action === 'resume') await codex.endHold();
+        if (action === 'dismiss') codex.dismissDesktopUpdate();
+      } catch (e) {
+        if (e instanceof NoticeError) throw new HttpError(503, e.notice);
+        throw e;
+      }
+      return sendJson(res, 200, { runtimes: registry.describeAll() });
+    }
     if (a === 'rooms' && !b) {
       if (method === 'GET') return sendJson(res, 200, { rooms: core.listRooms() });
       if (method === 'POST') {
         const body = CreateRoom.parse(await readJson(req));
-        return sendJson(res, 201, { room: core.createRoom(body.name, body.projectDir, body.agentLanguage, body.parallelInFolder === true) });
+        return sendJson(res, 201, { room: core.createRoom(body.name, body.projectDir, body.agentLanguage, body.parallelInFolder, body.extraDirs) });
       }
     }
     if (a === 'rooms' && b && !c && method === 'GET') {
@@ -636,6 +844,9 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     if (a === 'rooms' && b && !c && method === 'DELETE') {
       await core.deleteRoom(b);
+      terminals.closeRoom(b);
+      // Its share links go with it (removed from the relay now, or as soon as it can be reached).
+      void shares.removeRoom(b);
       return sendJson(res, 200, { ok: true });
     }
     if (a === 'rooms' && b && c === 'settings' && !d && method === 'POST') {
@@ -672,6 +883,12 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       await core.removeMember(b, d);
       return sendJson(res, 200, { ok: true });
     }
+    if (a === 'rooms' && b && c === 'messages' && d === 'receipt' && parts.length === 4 && method === 'GET') {
+      const clientMessageId = url.searchParams.get('clientMessageId');
+      if (!clientMessageId || clientMessageId.length > 100) throw new HttpError(400, 'invalid clientMessageId');
+      const message = store.findByClientMessageId(b, clientMessageId);
+      return sendJson(res, 200, { message: message?.senderKind === 'user' ? message : null });
+    }
     if (a === 'rooms' && b && c === 'messages' && !d) {
       if (method === 'GET') {
         const after = intParam(url, 'afterSeq');
@@ -682,7 +899,18 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
         return sendJson(res, 200, { messages });
       }
       if (method === 'POST') {
-        const body = PostMessage.parse(await readJson(req));
+        const body = PostMessage.parse(await readJson(req, WORKFLOW_BODY_MAX));
+        if (body.workflow) {
+          // The body is the task; the message is the run card and goes to no member itself (DETAILED_DESIGN §17).
+          if (body.handoff || body.steer) throw new HttpError(400, 'a workflow is started on its own');
+          const message = core.startWorkflow(b, body.body, body.clientMessageId, body.attachmentIds ?? [], body.workflow as WorkflowStartRequest);
+          return sendJson(res, 201, { message } satisfies PostMessageResponse);
+        }
+        if (body.handoff) {
+          // A handoff goes only to the member picked for it, never as steer or a slash command (DETAILED_DESIGN §16).
+          const message = await core.sendHandoff(b, body.body, body.clientMessageId, body.attachmentIds ?? [], body.handoff);
+          return sendJson(res, 201, { message } satisfies PostMessageResponse);
+        }
         await core.prepareMessage(b, body.body);
         const sent = core.sendUserMessage(b, body.body, body.clientMessageId, body.attachmentIds ?? [], body.steer ?? false, undefined, body.quotedFrom ?? []);
         return sendJson(res, 201, { message: sent.message, ...(body.steer ? { queued: sent.queued } : {}) } satisfies PostMessageResponse);
@@ -702,11 +930,23 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       const bytes = await readRaw(req, Math.max(ATTACHMENT_LIMITS.imageBytes, ATTACHMENT_LIMITS.fileBytes));
       return sendJson(res, 201, { attachment: core.uploadAttachment(b, name, bytes) });
     }
+    if (a === 'rooms' && b && c === 'attachments' && d && e === 'draft' && parts.length === 5 && method === 'HEAD') {
+      res.setHeader('Cache-Control', 'no-store');
+      const { path, info } = core.attachmentFile(d);
+      if (info.roomId !== b || !existsSync(path)) throw new HttpError(404, 'attachment not found');
+      const clientMessageId = url.searchParams.get('clientMessageId');
+      // A lost response can be retried with the same files. A different message needs its own upload.
+      if (info.messageId !== null && (!clientMessageId || store.findByClientMessageId(b, clientMessageId)?.id !== info.messageId)) {
+        throw new HttpError(409, 'attachment already sent');
+      }
+      res.statusCode = 204;
+      return res.end();
+    }
     if (a === 'attachments' && b && !c && method === 'DELETE') {
       core.deleteAttachment(b);
       return sendJson(res, 200, { ok: true });
     }
-    if (a === 'attachments' && b && c === 'raw' && !d && method === 'GET') {
+    if (a === 'attachments' && b && c === 'raw' && !d && (method === 'GET' || method === 'HEAD')) {
       const { path, info } = core.attachmentFile(b);
       if (!existsSync(path)) throw new HttpError(404, 'attachment file missing');
       res.statusCode = 200;
@@ -717,7 +957,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       res.setHeader('Content-Disposition', `${image ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(info.name)}`);
       res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
       res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-      createReadStream(path).pipe(res);
+      if (method === 'HEAD') res.end();
+      else createReadStream(path).pipe(res);
       return;
     }
     if (a === 'files' && !b && method === 'GET') {
@@ -726,7 +967,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       // they are, text as plain text.
       const rooms = core.listRooms();
       const f = workspaceFile(url.searchParams.get('path'), [
-        ...rooms.flatMap((r) => [r.projectDir, ...Object.values(r.memberWorkspaces ?? {})]),
+        ...rooms.flatMap((r) => [r.projectDir, ...(r.extraDirs ?? []), ...Object.values(r.memberWorkspaces ?? {})]),
         ...core.listAgents().map((m) => m.workspace),
       ]);
       res.statusCode = 200;
@@ -740,6 +981,46 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       return;
     }
     if (a === 'attention' && !b && method === 'GET') return sendJson(res, 200, { ...core.attention(), remoteOnline: remote.onlineCount(), pairingRequest: remote.state().pairing?.request != null });
+    // ---- Share links (docs/DETAILED_DESIGN.md): a chat's page, encrypted in the browser, on the relay ----
+    if (a === 'shares') {
+      try {
+        if (!b && method === 'GET') {
+          const roomId = url.searchParams.get('roomId') ?? undefined;
+          return sendJson(res, 200, { available: shares.available, links: shares.links(roomId) });
+        }
+        if (!b && method === 'POST') {
+          const roomId = url.searchParams.get('roomId') ?? '';
+          if (!store.getRoom(roomId)) throw new HttpError(404, 'room not found');
+          const ct = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+          if (ct !== 'application/octet-stream') throw new HttpError(415, 'content-type must be application/octet-stream');
+          // The link's key (43 characters) and then the sealed page: one body, so it comes through any way the request
+          // does (a paired device's requests carry no headers of their own).
+          const raw = await readRaw(req, SHARE_KEY_CHARS + SHARE_MAX_BYTES);
+          const count = (name: string) => Math.max(0, Math.min(1e7, Math.floor(Number(url.searchParams.get(name)) || 0)));
+          // Read again after the body: the chat may have been deleted meanwhile. From here to the upload starting nothing
+          // waits, so a deletion now finds the upload (shares.removeRoom) and takes its page back.
+          const current = store.getRoom(roomId);
+          if (!current) throw new HttpError(404, 'room not found');
+          const link = await shares.create({
+            roomId,
+            roomName: current.name,
+            days: Number(url.searchParams.get('days')),
+            key: raw.subarray(0, SHARE_KEY_CHARS).toString('latin1'),
+            messages: count('messages'),
+            skipped: count('skipped'),
+            body: raw.subarray(SHARE_KEY_CHARS),
+          });
+          return sendJson(res, 201, { link });
+        }
+        if (b && !c && method === 'DELETE') {
+          await shares.remove(b);
+          return sendJson(res, 200, { ok: true });
+        }
+      } catch (err) {
+        if (err instanceof ShareError) throw new HttpError(err.status, err.message);
+        throw err;
+      }
+    }
     if (a === 'remote') {
       try {
         if (!b && method === 'GET') return sendJson(res, 200, remote.state());
@@ -763,7 +1044,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       }
     }
     if (a === 'agents' && !b) {
-      if (method === 'GET') return sendJson(res, 200, { agents: core.listAgents() });
+      // The last event published before the list was read: a client keeps a member's later change (RoomSnapshot.eventSeq).
+      if (method === 'GET') return sendJson(res, 200, { eventSeq: bus.currentSeq, agents: core.listAgents() });
       if (method === 'POST') {
         const body = CreateAgent.parse(await readJson(req));
         return sendJson(res, 201, { agent: await core.createAgent(body) });
@@ -826,20 +1108,111 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       }
       return sendJson(res, 200, browserSettingsResponse());
     }
+    if (a === 'sidebar-order' && !b) {
+      if (method === 'GET') return sendJson(res, 200, { order: sidebarOrder.get() });
+      // One drag: merged over the saved order, so an older window's drag keeps what it did not touch.
+      if (method === 'PATCH') {
+        const change = parseSidebarOrderChange(await readJson(req));
+        if (!change) throw new HttpError(400, 'invalid order');
+        const merged = mergeSidebarOrder(sidebarOrder.get(), change);
+        if (merged.groups.length > SIDEBAR_ORDER_LIMITS.groups || merged.rooms.length > SIDEBAR_ORDER_LIMITS.rooms) throw new HttpError(400, 'invalid order');
+        const order = sidebarOrder.set(merged);
+        bus.publish({ type: 'sidebar-order.updated', order });
+        return sendJson(res, 200, { order });
+      }
+    }
     if (a === 'ui-prefs' && !b) {
-      if (method === 'GET') return sendJson(res, 200, { prefs: uiPrefs.get() });
+      if (method === 'GET') return sendJson(res, 200, { ...uiPrefsSnapshot(), eventSeq: bus.currentSeq });
       if (method === 'PUT') {
         const next = parseUiPrefs(await readJson(req));
         if (!next) throw new HttpError(400, 'invalid preferences');
-        uiPrefs.set(next);
-        bus.publish({ type: 'ui-prefs.updated', prefs: next });
-        return sendJson(res, 200, { prefs: next });
+        const saved = uiPrefs.set(next);
+        const { eventSeq } = bus.publish({ type: 'ui-prefs.updated', ...uiPrefsSnapshot() });
+        return sendJson(res, 200, { prefs: saved, eventSeq });
+      }
+      // Only the fields changed in a window: the others stay as another window saved them.
+      if (method === 'PATCH') {
+        // The body first: what is saved is read after it, so a window's change saved meanwhile stays.
+        const change = await readJson(req);
+        const next = mergeUiPrefs(uiPrefs.get(), change);
+        if (!next) throw new HttpError(400, 'invalid preferences');
+        const saved = uiPrefs.set(next);
+        const { eventSeq } = bus.publish({ type: 'ui-prefs.updated', ...uiPrefsSnapshot() });
+        return sendJson(res, 200, { prefs: saved, eventSeq });
+      }
+    }
+    if (a === 'voice') {
+      if (!b && method === 'GET') return sendJson(res, 200, voice.state());
+      if (!b && method === 'DELETE') return sendJson(res, 200, await voice.remove());
+      if (b === 'download' && !c && method === 'POST') return sendJson(res, 200, voice.download());
+      if (b === 'transcribe' && !c && method === 'POST') {
+        // 16 kHz mono 16-bit PCM (VOICE_SAMPLE_RATE), recorded and converted by the page.
+        const ct = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+        if (ct !== 'application/octet-stream') throw new HttpError(415, 'content-type must be application/octet-stream');
+        return sendJson(res, 200, await voice.transcribe(await readRaw(req, VOICE_UPLOAD_MAX)));
+      }
+      // Dictation: the words appear while the user speaks (docs/VOICE_INPUT_DESIGN.md §12).
+      if (b === 'dictations') {
+        if (!c && method === 'POST') return sendJson(res, 201, await voice.startDictation());
+        if (c && !d && method === 'DELETE') {
+          voice.cancelDictation(c);
+          return sendJson(res, 200, { ok: true });
+        }
+        if (c && d === 'audio' && !e && method === 'POST') {
+          const ct = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+          if (ct !== 'application/octet-stream') throw new HttpError(415, 'content-type must be application/octet-stream');
+          const offset = Number(url.searchParams.get('offset') ?? 'x');
+          return sendJson(res, 200, voice.dictationAudio(c, offset, await readRaw(req, DICTATION_UPLOAD_MAX)));
+        }
+        if (c && d === 'end' && !e && method === 'POST') return sendJson(res, 200, await voice.endDictation(c));
+      }
+    }
+    // ---- Chat terminals (docs/TERMINAL_DESIGN.md) ----
+    if (a === 'terminal' && b === 'shells' && !c && method === 'GET') return sendJson(res, 200, await terminals.describe());
+    if (a === 'terminal' && b === 'settings' && !c && method === 'PUT') {
+      const body = z.object({ shell: z.string().min(1).max(200) }).parse(await readJson(req));
+      return sendJson(res, 200, { selected: await terminals.choose(body.shell) });
+    }
+    if (a === 'rooms' && b && c === 'terminals') {
+      if (!store.getRoom(b)) throw new HttpError(404, 'room not found');
+      if (!d && method === 'GET') return sendJson(res, 200, { tabs: terminals.list(b) });
+      if (!d && method === 'POST') {
+        const body = z.object({ title: z.string().max(200).optional(), cwd: z.string().max(1000).optional() }).parse(await readJson(req));
+        // The chat's project folder, else the user's home folder.
+        const cwd = body.cwd || store.getRoom(b)?.projectDir || homedir();
+        return sendJson(res, 201, { tab: await terminals.open(b, { cwd, ...(body.title ? { title: body.title } : {}), owner: { kind: 'user' } }) });
+      }
+      if (d && !e && method === 'DELETE') {
+        terminals.close(b, d);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (d && e === 'snapshot' && method === 'GET') return sendJson(res, 200, await terminals.snapshot(b, d));
+      if (d && e === 'input' && method === 'POST') {
+        const body = z.object({ data: z.string().max(64 * 1024) }).parse(await readJson(req));
+        terminals.input(b, d, body.data);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (d && e === 'resize' && method === 'POST') {
+        const body = z.object({ cols: z.number().int().min(1).max(1000), rows: z.number().int().min(1).max(500) }).parse(await readJson(req));
+        terminals.resize(b, d, body.cols, body.rows);
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+    if (a === 'team-settings' && !b) {
+      if (method === 'GET') return sendJson(res, 200, { settings: teamSettings.get() });
+      if (method === 'PUT') {
+        const next = parseTeamSettings(await readJson(req));
+        if (!next) throw new HttpError(400, 'invalid team settings');
+        teamSettings.set(next);
+        bus.publish({ type: 'team-settings.updated', settings: next });
+        return sendJson(res, 200, { settings: next });
       }
     }
     if (a === 'browser-settings' && !b) {
       if (method === 'GET') return sendJson(res, 200, browserSettingsResponse());
       if (method === 'PUT') {
         browserSettings.set(BrowserSettingsSchema.parse(await readJson(req)));
+        await opts.embeddedBrowser?.setBlockPrivate(browserSettings.get('embedded').blockPrivate);
         return sendJson(res, 200, browserSettingsResponse());
       }
     }
@@ -852,7 +1225,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
         }
       };
       const [id, sub, modelId] = [dec(b), c, dec(d)];
-      if (!id && method === 'GET') return sendJson(res, 200, chatProviders.response());
+      if (!id && method === 'GET') return sendJson(res, 200, { ...chatProviders.response(), browserUnavailable: browserUnavailable(!!opts.embeddedBrowser) });
       if (!id && method === 'POST') {
         const p = await chatProviders.create(SaveChatProvider.parse(await readJson(req)) as Parameters<ChatProviders['create']>[0]);
         return sendJson(res, 201, { provider: p });
@@ -880,7 +1253,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       if (id && sub === 'check' && parts.length === 3 && method === 'POST') {
         const p = chatProviders.get(id);
         if (!p) throw new HttpError(404, 'provider not found');
-        return sendJson(res, 200, await checkConnection(p, await chatProviders.key(id)));
+        return sendJson(res, 200, await checkConnection(p, await chatProviders.key(id), (catalog) => chatProviders.saveOpenRouterCatalog(p, catalog)));
       }
       if (id && sub === 'models' && modelId && e === 'test' && parts.length === 5 && method === 'POST') {
         // A billed request: only with an explicit confirmation from the user.
@@ -911,7 +1284,13 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     if (a === 'runtimes' && b && c === 'models' && !d && method === 'POST') {
       const kind = RuntimeKindSchema.parse(b);
       const { refresh, cwd } = ModelCatalogQuery.parse(await readJson(req));
-      return sendJson(res, 200, { catalog: await core.modelCatalog(kind, { refresh: refresh === true, cwd: cwd || null }) });
+      const catalog = await core.modelCatalog(kind, { refresh: refresh === true, cwd: cwd || null });
+      const date = localDate();
+      const models = catalog.models.map((model) => {
+        const rate = listRate(kind, model.resolvedModel ?? null, date) ?? listRate(kind, model.id, date);
+        return rate ? { ...model, rates: { input: rate.input, output: rate.output } } : model;
+      });
+      return sendJson(res, 200, { catalog: { ...catalog, models } });
     }
     if (a === 'workspaces' && b === 'recent' && !c && method === 'GET') {
       // Project directories the user already worked in with Codex / Claude Code (and existing members), for the
@@ -963,12 +1342,78 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     if (a === 'quota' && b && c === 'handoff' && !d && method === 'POST') {
       const body = QuotaHandoff.parse(await readJson(req));
-      return sendJson(res, 200, { message: core.quotaHandoff(b, body.agentId) });
+      return sendJson(res, 200, { message: await core.quotaHandoff(b, body.agentId) });
+    }
+    // A member's workflow proposal dismissed by the user (started ones go through the workflow start of a message).
+    if (a === 'rooms' && b && c === 'workflow-proposals' && d && e === 'dismiss' && parts.length === 5 && method === 'POST') {
+      return sendJson(res, 200, { message: core.dismissWorkflowProposal(b, d) });
+    }
+    if (a === 'rooms' && b && c === 'workflows' && d === 'templates') {
+      const id = pathPart(parts[4]);
+      if (!id && parts.length === 4 && method === 'GET') return sendJson(res, 200, core.workflowTemplates(b) satisfies WorkflowTemplateList);
+      if (!id && parts.length === 4 && method === 'POST') {
+        const body = SaveWorkflowTemplate.parse(await readJson(req, WORKFLOW_BODY_MAX));
+        return sendJson(res, 200, { template: core.saveWorkflowTemplate(b, body as SaveWorkflowTemplateRequest) });
+      }
+      if (id && parts.length === 5 && method === 'DELETE') {
+        core.deleteWorkflowTemplate(b, id);
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+    // Templates outside a chat (settings): saved ones are shared by all chats; built-in ones in `?lang=`.
+    if (a === 'workflows' && b === 'templates') {
+      // Built-in ids ("builtin:…") arrive encoded.
+      const id = pathPart(parts[2]);
+      if (!id && parts.length === 2 && method === 'GET') {
+        const lang = url.searchParams.get('lang') === 'en' ? 'en' : 'zh';
+        return sendJson(res, 200, { templates: core.allWorkflowTemplates(lang) });
+      }
+      if (!id && parts.length === 2 && method === 'POST') {
+        const body = SaveWorkflowTemplate.parse(await readJson(req, WORKFLOW_BODY_MAX));
+        return sendJson(res, 200, { template: core.saveWorkflowTemplate(null, body as SaveWorkflowTemplateRequest) });
+      }
+      if (id && parts.length === 3 && method === 'DELETE') {
+        core.deleteWorkflowTemplate(null, id);
+        return sendJson(res, 200, { ok: true });
+      }
+      // A built-in template back as shipped, from the version the user saw (the chats it is offered in stay).
+      if (id && parts[3] === 'restore' && parts.length === 4 && method === 'POST') {
+        const lang = url.searchParams.get('lang') === 'en' ? 'en' : 'zh';
+        const body = z.object({ revision: z.number().int() }).parse(await readJson(req));
+        return sendJson(res, 200, { template: core.restoreWorkflowTemplate(id, lang, body.revision) });
+      }
+      // Only the chats a template is offered in.
+      if (id && parts[3] === 'rooms' && parts.length === 4 && method === 'POST') {
+        const lang = url.searchParams.get('lang') === 'en' ? 'en' : 'zh';
+        const body = z.object({ rooms: z.array(z.string().max(100)).max(1000).nullable(), revision: z.number().int().optional() }).parse(await readJson(req));
+        return sendJson(res, 200, { template: core.setWorkflowTemplateRooms(id, lang, body.rooms, body.revision) });
+      }
+    }
+    if (a === 'workflows' && b === 'check' && !c && method === 'POST') {
+      const body = z.object({ def: z.unknown() }).parse(await readJson(req, WORKFLOW_BODY_MAX));
+      return sendJson(res, 200, { def: core.checkWorkflowTemplate(body.def) });
+    }
+    if (a === 'workflows' && b && c === 'actions' && !d && method === 'POST') {
+      const body = WorkflowActionBody.parse(await readJson(req));
+      return sendJson(res, 200, { run: core.workflowAction(b, body) });
+    }
+    if (a === 'handoff' && b === 'preview' && !c && method === 'POST') {
+      const body = HandoffPreviewBody.parse(await readJson(req));
+      return sendJson(res, 200, (await core.handoffPreview(body)) satisfies HandoffPreview);
+    }
+    if (a === 'handoff' && b && c === 'release' && !d && method === 'POST') {
+      // "Send anyway" on a handoff whose source turn's outcome is unknown.
+      await readJson(req);
+      return sendJson(res, 200, { message: await core.releaseHandoff(b) });
     }
     if (a === 'resume' && b && !c && method === 'POST') {
       // "Continue" on a turn cut off when the app quit or stopped.
       await readJson(req);
       return sendJson(res, 200, { message: core.resumeTurn(b) });
+    }
+    if (a === 'resume' && b && c === 'ignore' && !d && method === 'POST') {
+      await readJson(req);
+      return sendJson(res, 200, { message: core.ignoreResume(b) });
     }
     if (a === 'session-choices' && b && !c && method === 'POST') {
       // The user's answer to "a member's session could not be resumed" (restore / retry / new session).
@@ -1072,6 +1517,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   localUrl = url;
   remote.start();
   updateLockUrl(lock, url);
+  voice.start();
+  cliUpdates.start();
   core.start(opts.teamMcp === false ? null : `${url}${TEAM_MCP_PATH}`, opts.teamMcp === false ? null : `${url}${BROWSER_MCP_PATH}`);
 
   return {
@@ -1082,8 +1529,20 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     core,
     store,
     startup: { backupFile: prepared.backupFile, fromVersion: prepared.fromVersion, migrated: prepared.migrated },
+    get voice() {
+      return voice.state();
+    },
+    setSystemTheme(theme) {
+      if (theme === systemTheme) return;
+      systemTheme = theme;
+      bus.publish({ type: 'ui-prefs.updated', ...uiPrefsSnapshot() });
+    },
     async close(opts: { resume?: boolean } = {}) {
+      cliUpdates.stop();
       remote.close();
+      shares.close();
+      await terminals.closeAll();
+      await voice.close();
       await core.shutdown(opts);
       await browserMcp.close();
       for (const a of registry.all()) await a.dispose?.().catch(() => {});
@@ -1153,6 +1612,8 @@ const JoinComputer = z.object({ code: z.string().min(1).max(32) });
 
 const UPLOAD_PATH = /^\/api\/rooms\/[^/]+\/attachments$/;
 const RAW_ATTACHMENT_PATH = /^\/api\/attachments\/[^/]+\/raw$/;
+const VOICE_TRANSCRIBE_PATH = '/api/voice/transcribe';
+const DICTATION_AUDIO_PATH = /^\/api\/voice\/dictations\/[\w-]+\/audio$/;
 const IMAGE_TYPES = new Set<string>(IMAGE_MIME_TYPES);
 
 const WORKSPACE_FILE_MAX = 20 * 1024 * 1024;
@@ -1215,12 +1676,15 @@ async function readRaw(req: IncomingMessage, max: number): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+/** Bodies that carry a workflow template (its prompts can fill a few MB once escaped). */
+const WORKFLOW_BODY_MAX = 4 * 1024 * 1024;
+
+async function readJson(req: IncomingMessage, max = 256 * 1024): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > 256 * 1024) throw new HttpError(413, 'request body too large');
+    if (size > max) throw new HttpError(413, 'request body too large');
     chunks.push(chunk as Buffer);
   }
   const raw = Buffer.concat(chunks).toString('utf8');

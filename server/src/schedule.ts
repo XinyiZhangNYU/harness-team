@@ -28,8 +28,9 @@ export function normalizeRepeat(r: ScheduleRepeat): { repeat: ScheduleRepeat } |
       return { repeat: { kind: 'daily', time: r.time } };
     case 'weekly': {
       if (!TIME.test(r.time)) return { error: ['时间应为 HH:MM', 'Time must be HH:MM'] };
-      const days = [...new Set(r.days)].filter((d) => Number.isInteger(d) && d >= 0 && d <= 6).sort((a, b) => a - b);
-      if (!days.length || days.length !== new Set(r.days).size) return { error: ['请选择星期几', 'Choose the days of the week'] };
+      const unique = new Set(r.days);
+      const days = [...unique].filter((d) => Number.isInteger(d) && d >= 0 && d <= 6).sort((a, b) => a - b);
+      if (!days.length || days.length !== unique.size) return { error: ['请选择星期几', 'Choose the days of the week'] };
       return { repeat: { kind: 'weekly', time: r.time, days } };
     }
     case 'interval': {

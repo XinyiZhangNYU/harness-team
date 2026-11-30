@@ -73,7 +73,7 @@ export function PlanRing({ usage }: { usage: PlanUsage }) {
 
 /** How close the context is to being compacted (or to its window when the harness compacts nothing): 75 / 90 %. */
 export function contextLevel(usage: ContextUsage): 'ok' | 'warn' | 'high' {
-  const share = usage.compactAt ? (usage.usedTokens / usage.compactAt) * 100 : usage.percent;
+  const share = usage.compactAt ? (usage.usedTokens / Math.min(usage.compactAt, usage.maxTokens)) * 100 : usage.percent;
   return share > 90 ? 'high' : share >= 75 ? 'warn' : 'ok';
 }
 
@@ -85,7 +85,9 @@ export function ContextLabel({ usage }: { usage: ContextUsage }) {
   const { t, locale } = usePrefs();
   const n = (v: number) => v.toLocaleString(locale);
   const pct = Math.round(usage.percent);
-  const tip = [t('context.tokens', { used: n(usage.usedTokens), max: n(usage.maxTokens) }), ...(usage.compactAt ? [t('context.compactAt', { n: n(usage.compactAt) })] : [])];
+  const tip = [t(usage.estimated ? 'context.estimatedTokens' : 'context.tokens', { used: n(usage.usedTokens), max: n(usage.maxTokens) })];
+  const threshold = usage.compactAtSource === 'estimate' ? 'context.estimatedCompactAt' : usage.compactAtSource === 'setting' ? 'context.configuredCompactAt' : 'context.compactAt';
+  if (usage.compactAt) tip.push(t(threshold, { n: n(usage.compactAt) }));
   const mark = usage.compactAt && usage.maxTokens > 0 ? Math.min(100, (usage.compactAt / usage.maxTokens) * 100) : null;
   const fill = `${Math.min(100, Math.max(0, usage.percent))}%`;
   return (
@@ -129,7 +131,9 @@ export function PlanUsagePanel(props: { runtimes: RuntimeDescriptor[]; usage: Pa
                 </span>
               )}
             </header>
-            {u?.error && <div className="error-text">{u.error}</div>}
+            {u?.error && <div className="error-text" title={u.error}>
+              {k === 'copilot' && /not authenticated|not logged in|login required/i.test(u.error) ? t('plan.copilotSignIn') : u.error}
+            </div>}
             {!u && <div className="hint">{props.loading ? t('usage.loading') : '—'}</div>}
             {u && !metered && !u.windows.length && !u.error && <div className="hint">—</div>}
             {!metered &&

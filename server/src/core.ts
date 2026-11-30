@@ -2,10 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { chatWriteMode } from './adapters/chat/coding-tools.ts';
+import type { Terminals } from './terminal/terminals.ts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type {
   ContextUsage,
   PlanUsage,
+  RelayDelivery,
   QuotaChoice,
   ResumeChoice,
   Agent,
@@ -50,9 +53,32 @@ import type {
   RuntimeBilling,
   SteerSkip,
   SteerQueuedResponse,
+  HandoffMeta,
+  HandoffMode,
+  HandoffPreview,
+  HandoffPreviewRequest,
+  HandoffRequest,
+  HandoffWhenBusy,
+  SaveWorkflowTemplateRequest,
+  WorkflowActionRequest,
+  WorkflowAttemptState,
+  WorkflowDef,
+  WorkflowHoldReason,
+  WorkflowProposal,
+  WorkflowRun,
+  WorkflowStartRequest,
+  WorkflowStepDef,
+  WorkflowStepMeta,
+  WorkflowTemplate,
+  WorkflowTemplateList,
+  WorkflowVerdict,
+  WorkflowBrief,
+  WorkflowCursor,
+  WorkflowResponse,
+  WorkflowDispute,
 } from '../../shared/protocol.ts';
-import { errorNotice, L, type Localized, N, type NoticeCode, type NoticeText, permissionLabel, renderNotice, zhOf, zhText } from '../../shared/notices.ts';
-import { ALL_HANDLE, ATTACHMENT_LIMITS, SCHEDULE_MEMBER_MAX_PER_ROOM, SCHEDULE_MEMBER_MIN_INTERVAL_MINUTES, type ScheduleRepeat, SPEED_RUNTIMES, STANDARD_SPEED, type ChatMemberSettings, DEFAULT_CHAT_MEMBER, COLLAB_WARNING_VERSION, PERMISSION_WARNING_VERSION, RISKY_PERMISSION_MODES, browserApprovalMode, type BrowserApprovalMode, HANDLE_MAX, HANDLE_PATTERN, isAgentAvatar, isAvatarDefaultKey, PERMISSION_MODES, type AvatarDefaults, RESERVED_HANDLES, handleKey, handleLength, parseMentions, parseSlashCommand, unquotePath } from '../../shared/protocol.ts';
+import { errorNotice, L, type Localized, N, type NoticeText, permissionLabel, renderNotice, zhOf, zhText } from '../../shared/notices.ts';
+import { AUTO_COMPACT_PERCENT, AUTO_COMPACT_RANGE, CONTEXT_TIERS, CONTEXT_WINDOW_RANGES, LONG_CONTEXT_TOKENS, ALL_HANDLE, ATTACHMENT_LIMITS, SCHEDULE_MEMBER_MAX_PER_ROOM, SCHEDULE_MEMBER_MIN_INTERVAL_MINUTES, type ScheduleRepeat, SPEED_RUNTIMES, STANDARD_SPEED, type ChatMemberSettings, DEFAULT_CHAT_MEMBER, COLLAB_WARNING_VERSION, PERMISSION_WARNING_VERSION, RISKY_PERMISSION_MODES, browserApprovalMode, type BrowserApprovalMode, HANDLE_MAX, HANDLE_PATTERN, isAgentAvatar, isAvatarDefaultKey, PERMISSION_MODES, type AvatarDefaults, RESERVED_HANDLES, handleKey, handleLength, parseMentions, parseSlashCommand, unquotePath } from '../../shared/protocol.ts';
 import type { AdapterRegistry } from './adapters/registry.ts';
 import { answersSummary, checkAnswers } from './adapters/forms.ts';
 import type { ChatProviders } from './adapters/chat/providers.ts';
@@ -72,21 +98,40 @@ import {
 } from './adapters/types.ts';
 import { AttachmentFiles, safeAttachmentName, detectType } from './attachments.ts';
 import type { EventBus } from './events.ts';
-import { AttachmentBindError, type DeliveryStamp, type Store, type StoredAttachment } from './store.ts';
+import { AttachmentBindError, type Store, type StoredAttachment, type WorkflowAttemptRecord, type WorkflowRunRecord } from './store.ts';
 import { BROWSER_MCP_SERVER, TEAM_MCP_SERVER, type FolderPeer, buildEnvelope, buildSteerText, buildTeamInstructions, instructionsVersion, messageText, senderLabel } from './team/envelope.ts';
+import { commonRuntimeCommands, DEFAULT_ROOM_PARALLEL_IN_FOLDER, parseAddressedSlashCommand, ROOM_EXTRA_DIRS_MAX } from '../../shared/protocol.ts';
 import { projectDirOf } from './workspaces.ts';
 import { redactStrings, redactText, StreamRedactor } from './redact.ts';
+import { workspaceDiff } from './git-diff.ts';
 import { redactLocalized } from './message-copy.ts';
 import { pathKey, pathsOverlap, realPath, relativeInside } from './path-key.ts';
 import { nextRunAfter, normalizeRepeat } from './schedule.ts';
 import { isPlanRuntime } from './plan-usage.ts';
+import { blindReason, buildHandoffPackage, gitSnapshot, type HandoffSource, packageSnapshot, READ_ONLY_MODES, readOnlyReason, sameFolder, turnOutcome } from './handoff.ts';
+import { independentReviewRoles } from '../../shared/protocol.ts';
+import { allSteps, auditLoop, buildStepPackage, builtInTemplates, checkDef, checkDefV2, cleanBrief, cleanVerdict, fillVariables, stepOf, WorkflowDefError } from './workflow.ts';
 
 /** A scheduled run found more than this late (the app was closed, the computer slept) is recorded as missed, not sent. */
 export const SCHEDULE_GRACE_MS = 5 * 60_000;
 /** Longest prompt a scheduled task may carry (it is sent as `@handle prompt`). */
 const SCHEDULE_PROMPT_MAX = 10_000;
+/** Workflow proposals a member can have waiting for the user in one chat. */
+const WORKFLOW_PROPOSALS_PENDING_MAX = 3;
 
 /** An error for the HTTP caller. `notice` (when given) is the same text in both languages; `message` is Chinese. */
+const saidVerdict = (v: WorkflowVerdict['verdict'], lang: AgentLanguage) =>
+  (lang === 'zh' ? { pass: '通过', needs_fix: '需要修复', blocked: '无法完成复核' } : { pass: 'pass', needs_fix: 'needs a fix', blocked: 'could not finish the review' })[v];
+
+/**
+ * Whether a permission mode lets a member run commands in the chat's terminal: not the read-only ones (read-only,
+ * plan, and Cursor's ask), and for API members only the modes that write (chatWriteMode).
+ */
+export function terminalModeRuns(kind: string, mode: PermissionMode | null | undefined): boolean {
+  if (mode === 'read-only' || mode === 'plan' || mode === 'ask') return false;
+  return kind !== 'chat' || chatWriteMode(mode) !== null;
+}
+
 export class CoreError extends Error {
   readonly status: number;
   readonly notice: NoticeText | null;
@@ -96,6 +141,13 @@ export class CoreError extends Error {
     this.notice = typeof message === 'string' ? null : message;
   }
 }
+
+/** A workflow step that was paused, cancelled or answered while its message was being prepared: nothing is stored. */
+class WorkflowSendSkipped extends Error {}
+/** A step message not sent because the run has used its turns meanwhile (parallel branches sending at once). */
+class WorkflowTurnLimit extends Error {}
+/** A step message not sent because its role was given to another member while it was being built (sent again to them). */
+class WorkflowRebound extends Error {}
 
 /**
  * One member in one chat: its own session, queue and turn. A member runs one turn at a time per chat; its chats run at
@@ -107,6 +159,8 @@ interface MemberLane {
   status: 'idle' | 'working' | 'waiting';
   /** Queued deliveries of this member in this chat (persisted as `queued`). */
   queue: DeliveryInfo[];
+  /** The wait for the shared folder is ended because nothing is left to send (not the user cancelling it). */
+  quietCancel?: boolean;
   current: AbortController | null;
   draining: boolean;
   kick: NodeJS.Immediate | null;
@@ -132,6 +186,9 @@ interface MemberLane {
 }
 
 /** The turn an agent is running now, as far as user messages added to it (steer) are concerned. */
+/** The clientMessageId of a plan-limit card's handoff (idempotent; a withdrawn one moves to the next attempt). */
+const quotaKey = (noticeId: string, attempt = 0) => (attempt ? `quota:${noticeId}:${attempt}` : `quota:${noticeId}`);
+
 interface LiveTurn {
   /** The turn's current reply placeholder. */
   slotId: () => string;
@@ -141,6 +198,16 @@ interface LiveTurn {
   unreplied: DeliveryInfo[];
   /** Set when the turn ended (how, for a message the runtime took just before). */
   ended: { state: DeliveryState; error: string | null } | null;
+  /** A read-only review: nothing is steered into it. */
+  readOnly?: boolean;
+  /** The runtime accepted the turn (turn.started): Steer is offered from then on, not while the adapter prepares it. */
+  started?: boolean;
+  /** A slash command run natively on its own (e.g. Codex /compact, /mcp-login): no Steer is offered for it. */
+  command?: boolean;
+  /** A blind review (in a session of its own): nothing is steered into it. */
+  blind?: boolean;
+  /** The folder the turn runs in. */
+  cwd: string | null;
 }
 
 /** A native approval request that is still pending inside a running turn (only these can be answered). */
@@ -197,7 +264,7 @@ const AGENT_BODY_MAX = 8_000;
  * Collaboration Core: rooms, membership, messages, deliveries and cross-agent routing.
  *
  * Routing (Phase 4):
- * - A user message wakes the agents it @mentions (`@all` = every agent member). Hop 0. Without any @mention it goes to
+ * - A user message wakes the agents it @mentions (`@all` = every agent member; an agent's `@all` wakes no one). Hop 0. Without any @mention it goes to
  *   the room's default responders, else to the member that last posted a chat message, else to nobody.
  * - An agent's complete chat output (turn reply or Team MCP `send_message`) wakes the agents it @mentions,
  *   with hop = (lowest hop of the batch that produced it) + 1. Text without an @mention wakes nobody.
@@ -208,6 +275,8 @@ const AGENT_BODY_MAX = 8_000;
  *   it joins the turn the agent is running in that room when its session can take it, and is answered by that turn.
  */
 export class Core {
+  private readonly onBrowserTurnEnd?: (signal: AbortSignal) => void;
+  private readonly onBrowserRoomDeleted?: (roomId: string) => void;
   private readonly store: Store;
   private readonly bus: EventBus;
   private readonly registry: AdapterRegistry;
@@ -230,11 +299,15 @@ export class Core {
   private browserBaseUrl: string | null = null;
   private readonly teamTokens = new Map<string, TeamIdentity>();
   /** "agent:room" -> the turn running there: questions Harness Team itself asks during it (the browser) go into it. */
-  private readonly turnSinks = new Map<string, { emit: (ev: TurnEvent) => void; signal: AbortSignal }>();
+  private readonly turnSinks = new Map<string, { emit: (ev: TurnEvent) => void; signal: AbortSignal; permissionMode: PermissionMode | null }>();
   /** Request id -> a question Harness Team asked in a running turn (askInTurn), answered by decideApproval. */
   private readonly ownApprovals = new Map<string, { key: string; settle: (d: ApprovalDecision | 'cancelled') => void }>();
   /** Whether a session was opened with Harness Team's browser (Agent.browser at that time). */
   private readonly sessionBrowser = new WeakMap<AgentSession, boolean>();
+  /** Codex: the context window / auto-compact threshold a session's thread was opened with (thread config, not per turn). */
+  private readonly sessionContext = new WeakMap<AgentSession, string>();
+  /** The chat's other project folders a session was opened with (a change reopens it on the same native session). */
+  private readonly sessionDirs = new WeakMap<AgentSession, string>();
   /** Told when a member's live handles in a room go away (room null: every room), e.g. to close its browser. */
   private readonly releaseListeners = new Set<(agentId: string | null, roomId: string | null) => void | Promise<void>>();
   /** What release listeners are still closing (a member's browser): its profile is deleted once they are done. */
@@ -305,12 +378,19 @@ export class Core {
       planUsage?: (kind: PlanUsage['runtime']) => PlanUsage | null;
       idleSessionMs?: number;
       busyRetryMs?: number;
+      /** The global relay setting (TeamSettings.relayDelivery); queue when absent. */
+      relayDelivery?: () => RelayDelivery;
+      onBrowserTurnEnd?: (signal: AbortSignal) => void;
+      onBrowserRoomDeleted?: (roomId: string) => void;
     } = {},
   ) {
+    this.onBrowserTurnEnd = opts.onBrowserTurnEnd;
+    this.onBrowserRoomDeleted = opts.onBrowserRoomDeleted;
     this.busyRetryMs = opts.busyRetryMs ?? BUSY_RETRY_MS;
     this.browserDir = opts.browserDir ?? null;
     this.chatModels = opts.chatModels ?? null;
     this.planUsage = opts.planUsage ?? (() => null);
+    this.relayDelivery = opts.relayDelivery ?? (() => 'queue');
     this.idleSessionMs = opts.idleSessionMs ?? IDLE_SESSION_MS;
     this.store = store;
     this.bus = bus;
@@ -398,11 +478,35 @@ export class Core {
     return n;
   }
 
+  /** The turn's messages plus, for a handoff to this member, the requests of the handed-off turn (their attachments). */
+  private withHandoffRequests(sources: Message[], agentId: string): Message[] {
+    const out = [...sources];
+    for (const m of sources) {
+      // A workflow step carries the run's task (its attachments).
+      if (m.meta?.type === 'workflowStep' && m.meta.toAgentId === agentId) {
+        const run = this.store.getWorkflowRun(m.meta.runId);
+        const task = run && this.store.getMessage(run.messageId);
+        if (task && !out.some((x) => x.id === task.id)) out.push(task);
+        continue;
+      }
+      if (m.meta?.type !== 'handoff' || m.meta.toAgentId !== agentId) continue;
+      try {
+        for (const r of this.handoffRequests(m.roomId, m.meta.sourceMessageId, 0)) if (!out.some((x) => x.id === r.id)) out.push(r);
+      } catch {
+        // The source reply is gone: only the handoff message's own attachments.
+      }
+    }
+    return out;
+  }
+
   private turnAttachments(sources: Message[]): TurnAttachment[] {
     if (!this.files) return [];
     const out: TurnAttachment[] = [];
+    const seen = new Set<string>();
     for (const m of sources) {
       for (const a of this.store.messageAttachments(m)) {
+        if (seen.has(a.id)) continue;
+        seen.add(a.id);
         out.push({ kind: a.kind, name: a.name, mime: a.mime, path: this.files.pathFor(a.roomId, a.id, a.name) });
       }
     }
@@ -443,7 +547,8 @@ export class Core {
         'When the app last stopped, this message had already been sent to {handles}, but the outcome is unknown (files may have changed). It is not sent again automatically; check the working folder before deciding whether to send it again.',
         { handles },
       );
-      const agentIds = resumeOnce(list[0]!.roomId, [...new Set(list.map((d) => d.agentId))]);
+      // A workflow step is taken up again from its card (the run holds there), not by a "continue" outside the run.
+      const agentIds = this.workflowStepBehind(messageId) ? [] : resumeOnce(list[0]!.roomId, [...new Set(list.map((d) => d.agentId))]);
       this.store.insertMessage({
         roomId: list[0]!.roomId,
         kind: 'system',
@@ -473,7 +578,7 @@ export class Core {
         meta: {
           type: 'notice',
           notice: CUT_OFF_NOTICE,
-          ...(m.senderKind === 'agent' && this.store.getAgent(m.senderId) && resumeOnce(m.roomId, [m.senderId]).length
+          ...(m.senderKind === 'agent' && this.store.getAgent(m.senderId) && !this.workflowStepBehind(m.replyTo) && resumeOnce(m.roomId, [m.senderId]).length
             ? { resume: { agentIds: [m.senderId], state: 'pending' as const } }
             : {}),
         },
@@ -482,6 +587,14 @@ export class Core {
       });
     }
     for (const d of res.requeue) this.lane(d.agentId, d.roomId).queue.push(d);
+    // Handoffs waiting for a source turn the app stopped during: whether it changed files is unknown, so the user decides.
+    for (const m of this.store.heldHandoffs()) {
+      if (m.meta?.type !== 'handoff' || m.meta.state !== 'waiting') continue;
+      const from = m.meta.fromAgentId;
+      if (res.unknown.some((d) => d.agentId === from && d.roomId === m.roomId)) {
+        this.store.updateMessage(m.id, { meta: { ...m.meta, state: 'confirm' } });
+      }
+    }
   }
 
   /**
@@ -510,6 +623,10 @@ export class Core {
       this.idleTimer.unref();
     }
     for (const ln of this.lanes.values()) if (ln.queue.length) this.kick(ln);
+    // Handoffs whose source turn ended when the app stopped (nothing runs yet).
+    void this.releaseHandoffs(null, null);
+    // Workflow steps whose turn ended while the app was down (an unknown outcome holds the run for the user).
+    this.recoverWorkflows();
     this.runDueSchedules();
     // Turns the user chose to continue when quitting.
     for (const m of this.store.autoResumeNotices()) {
@@ -563,14 +680,22 @@ export class Core {
       const handle = a ? a.handle.replace(/~[^~]*$/, '') : null;
       return { ...g, label: handle ? `@${handle}` : undefined, ...(a ? { runtimeKind: a.runtimeKind } : {}) };
     });
-    return { from, to, ...s, byAgent };
+    const roomNames = new Map(this.store.listRooms().map((room) => [room.id, room.name]));
+    const byRoom = s.byRoom.map((g) => ({ ...g, label: roomNames.get(g.key ?? '') }));
+    return { from, to, ...s, byAgent, byRoom };
   }
 
   /** Stores what the runtime reported for one turn. Never fails the turn: usage is informational. */
   private recordUsage(room: Room, agent: Agent, replyMessageId: string, result: TurnResult, at?: string | null): void {
-    if (!result.usage?.length) return;
+    // A runtime that reports no usage (DeepSeek Harness, Grok) still has its turn on the usage page, with no counts.
+    const reported = result.usage?.length
+      ? result.usage
+      : agent.runtimeKind === 'mock'
+        ? []
+        : [{ model: agent.model ?? null, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, costUsd: null, tokensUnknown: true as const }];
+    if (!reported.length) return;
     try {
-      for (const usage of result.usage) {
+      for (const usage of reported) {
         this.store.insertUsage({
           roomId: room.id,
           agentId: agent.id,
@@ -586,6 +711,13 @@ export class Core {
       }
     } catch (err) {
       console.warn(`usage not recorded: ${errorText(err)}`);
+    }
+    // A step's usage arrives after its delivery ended (and may come late): the card shows its cost again.
+    try {
+      const runs = new Set(this.store.deliveriesAnsweredBy(replyMessageId).flatMap((d) => this.workflowStepOf(d)?.runId ?? []));
+      for (const runId of runs) if (this.store.getWorkflowRun(runId)) this.publishWorkflow(runId);
+    } catch (err) {
+      console.warn(`workflow cost not updated: ${errorText(err)}`);
     }
   }
 
@@ -607,12 +739,16 @@ export class Core {
   roomSnapshot(roomId: string, limit?: number): RoomSnapshot {
     const room = this.store.getRoom(roomId);
     if (!room) throw new CoreError(404, 'room not found');
-    const messages = this.store.listMessages(roomId, { limit });
+    const messages = this.store.listMessages(roomId, { limit }).map((message) => this.quotaMessageView(message));
+    const queued = this.store.queuedMessagesBefore(roomId, messages[0]?.seq ?? 0);
+    const eventSeq = this.bus.currentSeq;
     return {
+      eventSeq,
       room,
       members: this.store.listMembers(roomId).map((a) => this.withStatus(a)),
       messages,
       deliveries: this.store.listRoomDeliveries(roomId, { minSeq: messages[0]?.seq ?? 0 }),
+      queuedBeforePage: { messages: queued, deliveries: queued.flatMap((m) => this.store.messageDeliveries(m.id)) },
       schedules: this.store.listSchedules(roomId),
       context: this.contextOf(roomId),
     };
@@ -655,14 +791,14 @@ export class Core {
   /** The page of messages before `beforeSeq` (scrolling back in a chat), with their deliveries. */
   messagesBefore(roomId: string, beforeSeq: number, limit?: number): OlderMessages {
     if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
-    const messages = this.store.listMessages(roomId, { beforeSeq, limit });
+    const messages = this.store.listMessages(roomId, { beforeSeq, limit }).map((message) => this.quotaMessageView(message));
     const deliveries = messages.length ? this.store.listRoomDeliveries(roomId, { minSeq: messages[0]!.seq, beforeSeq }) : [];
     return { messages, deliveries };
   }
 
   messagesAfter(roomId: string, afterSeq: number, limit?: number): Message[] {
     if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
-    return this.store.listMessages(roomId, { afterSeq, limit });
+    return this.store.listMessages(roomId, { afterSeq, limit }).map((message) => this.quotaMessageView(message));
   }
 
   /** The protected data folder that `p` is, contains or lies inside, if any. */
@@ -714,11 +850,31 @@ export class Core {
     return p;
   }
 
+  /** A chat's other project folders: each checked like the main one, once, without the main one; none without it. */
+  private checkExtraDirs(main: string | null, dirs: string[]): string[] {
+    if (!main) {
+      if (dirs.some((d) => d.trim())) throw new CoreError(400, L('先选主项目目录，再添加其他目录', 'Choose the main project folder before adding others'));
+      return [];
+    }
+    const seen = new Set([pathKey(main)]);
+    const out: string[] = [];
+    for (const raw of dirs) {
+      if (!raw.trim()) continue;
+      const dir = this.checkProjectDir(raw);
+      if (seen.has(pathKey(dir))) continue;
+      seen.add(pathKey(dir));
+      out.push(dir);
+    }
+    if (out.length > ROOM_EXTRA_DIRS_MAX) throw new CoreError(400, L('一个群聊最多 {n} 个其他项目目录', 'A chat can have at most {n} other project folders', { n: ROOM_EXTRA_DIRS_MAX }));
+    return out;
+  }
+
   // ---- commands ----
-  createRoom(name: string, projectDir?: string | null, agentLanguage: AgentLanguage = 'zh', parallelInFolder = false): Room {
+  createRoom(name: string, projectDir?: string | null, agentLanguage: AgentLanguage = 'zh', parallelInFolder = DEFAULT_ROOM_PARALLEL_IN_FOLDER, extraDirs: string[] = []): Room {
     const trimmed = name.trim();
     if (!trimmed || trimmed.length > 80) throw new CoreError(400, 'room name must be 1-80 characters');
-    const room = this.store.createRoom(trimmed, projectDir ? this.checkProjectDir(projectDir) : null, agentLanguage, parallelInFolder);
+    const main = projectDir ? this.checkProjectDir(projectDir) : null;
+    const room = this.store.createRoom(trimmed, main, agentLanguage, parallelInFolder, this.checkExtraDirs(main, extraDirs));
     this.bus.publish({ type: 'room.created', room });
     return room;
   }
@@ -738,6 +894,25 @@ export class Core {
     // An archived chat leaves the pinned spot (it moves to the Archived section anyway).
     if (patch.archived === true && patch.pinned === undefined) patch.pinned = false;
     if (typeof patch.projectDir === 'string') patch.projectDir = this.checkProjectDir(patch.projectDir);
+    // A change against the list a window showed: what it added and took out, over what is saved now (another window's
+    // change since stays).
+    if (patch.extraDirs !== undefined && patch.extraDirsBase !== undefined) {
+      const key = (d: string) => pathKey(resolve(unquotePath(d) || '.'));
+      const base = new Set(patch.extraDirsBase.map(key));
+      const now = new Set(cur.extraDirs.map(pathKey));
+      // In this window's order (a folder replaced in place stays in its place, #18976), without one another window took
+      // out meanwhile; then the ones another window added meanwhile.
+      const mine = patch.extraDirs.filter((d) => d.trim() && !(base.has(key(d)) && !now.has(key(d))));
+      const theirs = cur.extraDirs.filter((d) => !base.has(pathKey(d)) && !mine.some((m) => key(m) === pathKey(d)));
+      patch.extraDirs = [...mine, ...theirs];
+    }
+    delete patch.extraDirsBase;
+    // The other folders go with the main one: no main one (also from a page without them), none; a new main one keeps
+    // them (without itself).
+    const main = patch.projectDir === undefined ? cur.projectDir : patch.projectDir;
+    if (main === null && patch.extraDirs === undefined) {
+      if (cur.extraDirs.length) patch.extraDirs = [];
+    } else if (patch.extraDirs !== undefined || patch.projectDir !== undefined) patch.extraDirs = this.checkExtraDirs(main, patch.extraDirs ?? cur.extraDirs);
     if (patch.autoHopLimit !== undefined && patch.autoHopLimit !== null) {
       if (!Number.isInteger(patch.autoHopLimit) || patch.autoHopLimit < 0 || patch.autoHopLimit > MAX_HOP_LIMIT) {
         throw new CoreError(400, `autoHopLimit must be an integer 0-${MAX_HOP_LIMIT}`);
@@ -759,7 +934,9 @@ export class Core {
       }
       this.systemNotice(roomId, N('room.paused', { held: held ? N('room.pausedHeld', { n: held }) : null }));
     } else if (cur.autoPaused && !room.autoPaused) {
-      const held = this.store.listRoomDeliveries(roomId, { state: 'held' });
+      // Handoffs wait for their source member, not for the pause.
+      const handoffs = new Set(this.store.heldHandoffs(roomId).map((m) => m.id));
+      const held = this.store.listRoomDeliveries(roomId, { state: 'held' }).filter((d) => !handoffs.has(d.messageId));
       this.systemNotice(roomId, N('room.resumed', { released: held.length ? N('room.resumedReleased', { n: held.length }) : null }));
       for (const d of held) this.enqueue(this.store.updateDelivery(d.id, { state: 'queued' }));
     }
@@ -803,6 +980,7 @@ export class Core {
       sessions.push(s);
     }
     this.store.deleteRoom(roomId);
+    this.onBrowserRoomDeleted?.(roomId);
     this.release(null, roomId);
     try {
       this.files?.removeRoom(roomId);
@@ -830,6 +1008,9 @@ export class Core {
     model?: string | null;
     effort?: string | null;
     speed?: string | null;
+    contextWindow?: number | null;
+    autoCompact?: number | null;
+    contextTier?: string | null;
     permissionMode?: PermissionMode | null;
     acknowledgePermissionRisk?: string;
     collabMode?: CollabMode;
@@ -872,8 +1053,9 @@ export class Core {
     const speedIn = normalizeOption(input.speed);
     // API members: standard is no faster tier, stored as null (nothing is sent).
     const speed = isChat && speedIn === STANDARD_SPEED ? null : speedIn;
+    const ctx = checkContextSettings(input.runtimeKind, desc.label, input.contextWindow, input.autoCompact, input.contextTier, model);
     if (isChat) {
-      this.validateChatConfig(input.providerId ?? null, model, effort, speed);
+      this.validateChatConfig(input.providerId ?? null, model, effort, speed, ctx);
     } else await this.validateModelConfig(input.runtimeKind, model, effort, workspace ?? null, speed);
     await this.checkModeAvailable(input.runtimeKind, permissionMode, workspace ?? null);
 
@@ -900,6 +1082,7 @@ export class Core {
         model,
         effort,
         speed,
+        ...ctx,
         permissionMode,
         language: input.language ?? null,
         ...(input.runtimeKind === 'claude' ? { chrome: input.chrome === true } : {}),
@@ -974,7 +1157,7 @@ export class Core {
     // Standard speed is always accepted: it only keeps a faster tier from the runtime's own configuration off.
     if (speed === STANDARD_SPEED) speed = null;
     if (model === null && effort === null && speed === null) return;
-    if (model !== null && !MODEL_ID_PATTERN.test(model)) throw new CoreError(400, L('模型标识「{model}」格式无效', 'The model id “{model}” is not valid', { model }));
+    if (model !== null && !isModelId(model)) throw new CoreError(400, L('模型标识「{model}」格式无效', 'The model id “{model}” is not valid', { model }));
     if (effort !== null && !EFFORT_PATTERN.test(effort)) throw new CoreError(400, L('Effort「{effort}」格式无效', 'The effort “{effort}” is not valid', { effort }));
     const cat = await this.modelCatalog(runtimeKind, { cwd });
     const label = this.registry.get(runtimeKind)?.describe().label ?? runtimeKind;
@@ -985,7 +1168,8 @@ export class Core {
     let speeds: RuntimeSpeedOption[];
     let modelName: NoticeText;
     if (model !== null) {
-      const opt = cat.models.find((m) => m.id === model);
+      // A full model id the runtime resolves an alias to (claude-fable-5-2 for fable) is that model.
+      const opt = cat.models.find((m) => m.id === model) ?? cat.models.find((m) => m.resolvedModel === model);
       if (!opt) throw new CoreError(400, L('模型「{model}」不在 {runtime} 当前报告的可用模型中，请刷新模型列表后重选', 'The model “{model}” is not among the models {runtime} reports right now; refresh the model list and choose again', { model, runtime: label }));
       efforts = opt.efforts;
       speeds = opt.speeds ?? [];
@@ -1015,12 +1199,15 @@ export class Core {
   }
 
   /** A chat member needs an enabled provider and model; its reasoning level and speed are ones that model has. */
-  private validateChatConfig(providerId: string | null, model: string | null, effort: string | null, speed: string | null = null) {
+  private validateChatConfig(providerId: string | null, model: string | null, effort: string | null, speed: string | null, context: { contextWindow: number | null; autoCompact: number | null }) {
     if (!this.chatModels) throw new CoreError(400, L('API 成员在这次启动中不可用', 'API members are not available in this run'));
     if (!providerId) throw new CoreError(400, L('请为 API 成员选择一个供应商', 'Choose a provider for the API member'));
     if (!model) throw new CoreError(400, L('请为 API 成员选择一个模型', 'Choose a model for the API member'));
     const r = this.chatModels.resolve(providerId, model);
     if ('error' in r) throw new CoreError(400, r.error);
+    if (context.autoCompact && context.autoCompact > (context.contextWindow ?? r.model.contextTokens)) {
+      throw new CoreError(400, L('自动压缩阈值不能大于上下文窗口', 'The auto-compact threshold cannot be larger than the context window'));
+    }
     if (effort !== null && !r.model.reasoningLevels.includes(effort)) {
       throw new CoreError(
         400,
@@ -1090,6 +1277,9 @@ export class Core {
       model?: string | null;
       effort?: string | null;
       speed?: string | null;
+      contextWindow?: number | null;
+      autoCompact?: number | null;
+      contextTier?: string | null;
       permissionMode?: PermissionMode | null;
       acknowledgePermissionRisk?: string;
       avatar?: string | null;
@@ -1098,9 +1288,29 @@ export class Core {
       language?: AgentLanguage | null;
       chrome?: boolean;
       browser?: boolean;
-      chat?: ChatMemberSettings;
+      /** Only the settings changed; the others stay as they are. */
+      chat?: Partial<ChatMemberSettings>;
     },
   ): Promise<UpdateAgentResponse> {
+    // One change of a member at a time, each from what the one before saved: a change waiting on the model catalog
+    // does not write back the fields another change made meanwhile (#18025).
+    const before = this.agentUpdates.get(agentId) ?? Promise.resolve();
+    const run = before.then(
+      () => this.updateAgentNow(agentId, patch),
+      () => this.updateAgentNow(agentId, patch),
+    );
+    this.agentUpdates.set(agentId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.agentUpdates.get(agentId) === run) this.agentUpdates.delete(agentId);
+    }
+  }
+
+  /** Changes of a member still being made, by agent id (see updateAgent). */
+  private readonly agentUpdates = new Map<string, Promise<UpdateAgentResponse>>();
+
+  private async updateAgentNow(agentId: string, patch: Parameters<Core['updateAgent']>[1]): Promise<UpdateAgentResponse> {
     const cur = this.store.getAgent(agentId);
     if (!cur || cur.deletedAt) throw new CoreError(404, L('成员不存在', 'Member not found'));
     const collabChanged = patch.collabMode !== undefined && patch.collabMode !== cur.collabMode;
@@ -1119,11 +1329,20 @@ export class Core {
     const effort = patch.effort === undefined ? cur.effort : normalizeOption(patch.effort);
     const speedIn = patch.speed === undefined ? cur.speed : normalizeOption(patch.speed);
     const speed = cur.runtimeKind === 'chat' && speedIn === STANDARD_SPEED ? null : speedIn;
+    const { contextWindow, autoCompact, contextTier } = checkContextSettings(
+      cur.runtimeKind,
+      this.registry.get(cur.runtimeKind)?.describe().label ?? cur.runtimeKind,
+      patch.contextWindow === undefined ? cur.contextWindow : patch.contextWindow,
+      patch.autoCompact === undefined ? cur.autoCompact : patch.autoCompact,
+      patch.contextTier === undefined ? cur.contextTier : patch.contextTier,
+      model,
+    );
     const permissionMode = patch.permissionMode === undefined ? cur.permissionMode : checkPermissionMode(cur.runtimeKind, patch.permissionMode);
     if (permissionMode !== cur.permissionMode) checkPermissionRisk(permissionMode, patch.acknowledgePermissionRisk);
     if (permissionMode !== cur.permissionMode) await this.checkModeAvailable(cur.runtimeKind, permissionMode, cur.workspace);
     // Like the model: applies from the next turn (Claude Code: the idle process restarts on the same session).
-    const modelChanged = model !== cur.model || effort !== cur.effort || speed !== cur.speed;
+    const contextChanged = contextWindow !== cur.contextWindow || autoCompact !== cur.autoCompact || contextTier !== cur.contextTier;
+    const modelChanged = model !== cur.model || effort !== cur.effort || speed !== cur.speed || contextChanged;
     if (patch.chrome !== undefined && cur.runtimeKind !== 'claude') throw new CoreError(400, L('只有 Claude Code 成员可以启用 Claude in Chrome', 'Only Claude Code members can use Claude in Chrome'));
     // A launch flag, like the model: the idle process is restarted on the same session before the next turn.
     const chromeChanged = patch.chrome !== undefined && patch.chrome !== cur.chrome;
@@ -1136,11 +1355,13 @@ export class Core {
     if (patch.chat !== undefined && cur.runtimeKind !== 'chat') throw new CoreError(400, L('只有 API 成员有这些设置', 'Only API members have these settings'));
     if (modelChanged) {
       if (cur.runtimeKind === 'chat') {
-        this.validateChatConfig(cur.providerId, model, effort, speed);
+        this.validateChatConfig(cur.providerId, model, effort, speed, { contextWindow, autoCompact });
       } else await this.validateModelConfig(cur.runtimeKind, model, effort, cur.workspace, speed);
     }
     // Read again for every turn: applies from the member's next request.
-    const chatChanged = patch.chat !== undefined && JSON.stringify(patch.chat) !== JSON.stringify(cur.chat);
+    // The settings sent, over the member's (a page sends only those it changed; an older one sends them all).
+    const chat = patch.chat === undefined ? undefined : { ...DEFAULT_CHAT_MEMBER, ...(cur.chat ?? {}), ...patch.chat };
+    const chatChanged = chat !== undefined && JSON.stringify(chat) !== JSON.stringify(cur.chat);
     const nameChanged = displayName !== undefined && displayName !== cur.displayName;
     if (patch.avatar && !isAgentAvatar(patch.avatar)) throw new CoreError(400, L('头像格式不正确', 'Invalid avatar image'));
     const avatarChanged = patch.avatar !== undefined && (patch.avatar || null) !== cur.avatar;
@@ -1152,12 +1373,15 @@ export class Core {
       model,
       effort,
       speed,
+      contextWindow,
+      autoCompact,
+      contextTier,
       permissionMode,
       ...(avatarChanged ? { avatar: patch.avatar || null } : {}),
       ...(languageChanged ? { language: patch.language ?? null } : {}),
       ...(chromeChanged ? { chrome: patch.chrome } : {}),
       ...(browserChanged ? { browser: patch.browser } : {}),
-      ...(chatChanged ? { chat: patch.chat } : {}),
+      ...(chatChanged ? { chat } : {}),
     });
     if (browserChanged && !patch.browser) this.release(agentId, null);
     if (collabChanged) agent = this.setCollabMode(agent, patch.collabMode!);
@@ -1182,6 +1406,11 @@ export class Core {
         when: N(busy ? 'agent.applyAfterTurn' : 'agent.applyNext'),
       });
       for (const roomId of rooms) this.systemNotice(roomId, saved);
+    }
+    // Per-token billing only: a subscription's quota has no long-context rate.
+    if (contextChanged && agent.runtimeKind === 'codex' && (contextWindow ?? 0) > LONG_CONTEXT_TOKENS && contextWindow !== cur.contextWindow && this.ownBilling(agent) === 'metered_api') {
+      const text = N('agent.longContext', { handle: agent.handle, window: `${Math.round(contextWindow! / 1000)}K`, above: `${LONG_CONTEXT_TOKENS / 1000}K` });
+      for (const roomId of this.store.roomsOf(agent.id)) this.systemNotice(roomId, text);
     }
     const withStatus = this.withStatus(agent);
     this.bus.publish({ type: 'agent.updated', agent: withStatus });
@@ -1252,6 +1481,48 @@ export class Core {
     }
   }
 
+  /** The chats' terminals (docs/TERMINAL_DESIGN.md), set by the app. */
+  terminals: Terminals | null = null;
+
+  /** Resolve against the native session in this chat, not the member's last displayed permissions in any chat. */
+  private terminalMayRun(agent: Agent, key: string): boolean {
+    const live = this.lanes.get(key)?.live;
+    const sink = this.turnSinks.get(key);
+    const requested = sink ? sink.permissionMode : agent.permissionMode;
+    if (live?.readOnly || live?.blind || this.isRestricted(agent) || !terminalModeRuns(agent.runtimeKind, requested)) return false;
+    // Before a turn, an explicit choice describes the tools for the next turn. During a turn, the native report
+    // may narrow that choice. On Follow it is also the only source for the underlying sandbox restriction.
+    if (!sink && requested !== null) return true;
+    const native = this.sessions.get(key)?.permission;
+    return !native?.nativeReadOnly && (native?.mode == null || terminalModeRuns(agent.runtimeKind, native.mode));
+  }
+
+  /**
+   * What a terminal tool call of a member needs (TERMINAL_DESIGN §4), or why it may not: the member, the folders a tab
+   * may start in (the chat's project folder, the member's own), its language, whether its commands ask the user (all
+   * but full access), whether it may run commands at all (not a restricted member, nor an API member that does not
+   * write), and the running turn's signal (`noTurn` outside a turn).
+   */
+  terminalTarget(id: TeamIdentity):
+    | { agent: Agent; roots: string[]; lang: AgentLanguage; asks: boolean; runs: boolean; signal: AbortSignal }
+    | { refused: 'gone' | 'noTurn' } {
+    const agent = this.store.getAgent(id.agentId);
+    const room = this.store.getRoom(id.roomId);
+    if (!agent || agent.deletedAt || !room || !this.store.isMember(id.roomId, id.agentId)) return { refused: 'gone' };
+    const key = `${id.agentId}:${id.roomId}`;
+    const sink = this.turnSinks.get(key);
+    if (!sink || sink.signal.aborted) return { refused: 'noTurn' };
+    const roots = [room.projectDir, ...room.extraDirs, this.store.memberWorkspace(id.roomId, id.agentId) ?? agent.workspace].filter((d): d is string => !!d);
+    const runs = this.terminalMayRun(agent, key);
+    return { agent, roots, lang: this.languageOf(id.agentId, id.roomId), asks: browserApprovalMode(sink.permissionMode) !== 'full', runs, signal: sink.signal };
+  }
+
+  /** Whether a member may run commands in the chat's terminal (tool list; terminalTarget checks again per call). */
+  terminalRuns(id: TeamIdentity): boolean {
+    const agent = this.store.getAgent(id.agentId);
+    return !!agent && !agent.deletedAt && this.terminalMayRun(agent, `${id.agentId}:${id.roomId}`);
+  }
+
   /** Team MCP is read-only for a restricted Antigravity member (send_message and task changes are refused). */
   teamReadOnly(id: TeamIdentity): boolean {
     return this.isRestricted(this.store.getAgent(id.agentId));
@@ -1289,16 +1560,15 @@ export class Core {
   }
 
   addMember(roomId: string, agentId: string, defaultReply = false, inRoomFolder = false, worktree = false): void {
-    if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
+    const room = this.store.getRoom(roomId);
+    if (!room) throw new CoreError(404, 'room not found');
     const agent = this.store.getAgent(agentId);
     if (!agent) throw new CoreError(404, 'agent not found');
     if (agent.deletedAt) throw new CoreError(409, L('@{handle} 已删除，不能再加入群聊', '@{handle} was deleted and cannot join chats any more', { handle: agent.handle }));
     // inRoomFolder (an existing member added from the members page): one from another project works in this chat's
-    // folder; its own folder inside this project, or its worktree of it, stays its own. A room without a project
-    // joins the project of its first member that has a workspace.
-    const before = this.store.getRoom(roomId)!;
+    // folder; its own folder inside this project, or its worktree of it, stays its own.
     const ws = agent.workspace;
-    const dir = before.projectDir;
+    const dir = room.projectDir;
     const project = ws ? projectDirOf(ws) : null;
     const elsewhere = inRoomFolder && !!project && !!dir && pathKey(project) !== pathKey(dir) && relativeInside(dir, project) === null;
     let folder = elsewhere && existsSync(dir!) && statSync(dir!).isDirectory() && !this.overlapsDataDir(dir!) ? dir : null;
@@ -1313,9 +1583,7 @@ export class Core {
     }
     if (this.store.addMember(roomId, agentId, defaultReply, folder)) {
       this.bus.publish({ type: 'member.added', roomId, agentId });
-      if (!dir && project && !this.overlapsDataDir(project)) {
-        this.bus.publish({ type: 'room.updated', room: this.store.updateRoom(roomId, { projectDir: project }) });
-      } else if (defaultReply || folder) this.bus.publish({ type: 'room.updated', room: this.store.getRoom(roomId)! });
+      if (defaultReply || folder) this.bus.publish({ type: 'room.updated', room: this.store.getRoom(roomId)! });
     }
   }
 
@@ -1377,6 +1645,19 @@ export class Core {
       );
     }
     this.store.setMemberWorkspace(roomId, agentId, next);
+    const session = this.resetSession(agentId, roomId);
+    const room = this.store.getRoom(roomId)!;
+    this.bus.publish({ type: 'room.updated', room });
+    this.systemNotice(roomId, N('member.folder', { handle: agent.handle, path: next ?? agent.workspace }));
+    await session?.close().catch(() => {});
+    return room;
+  }
+
+  /**
+   * The member's next turn here starts a new native session (the old one is left to the runtime, which keeps it in its
+   * session list). Returns the open session, for the caller to close once it is done with it.
+   */
+  private resetSession(agentId: string, roomId: string): AgentSession | undefined {
     const key = `${agentId}:${roomId}`;
     const session = this.sessions.get(key);
     this.sessions.delete(key);
@@ -1396,14 +1677,13 @@ export class Core {
       }
       this.sessionChoices.delete(key);
     }
+    const retry = this.busyRetries.get(key);
+    if (retry) clearTimeout(retry);
+    this.busyRetries.delete(key);
     const waiting = (this.parked.get(key) ?? []).map((d) => this.store.getDelivery(d.id)).filter((d): d is DeliveryInfo => d?.state === 'queued');
     this.parked.delete(key);
     for (const d of waiting) this.enqueue(d);
-    const room = this.store.getRoom(roomId)!;
-    this.bus.publish({ type: 'room.updated', room });
-    this.systemNotice(roomId, N('member.folder', { handle: agent.handle, path: next ?? agent.workspace }));
-    await session?.close().catch(() => {});
-    return room;
+    return session;
   }
 
   /**
@@ -1645,6 +1925,7 @@ export class Core {
     steer = false,
     scheduleId?: string,
     quotedFrom: string[] = [],
+    handoff?: { meta: HandoffMeta; to: Agent; hold: boolean },
   ): { message: Message; queued: SteerSkip[] } {
     if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
     const text = body.replace(/\r\n/g, '\n');
@@ -1657,12 +1938,13 @@ export class Core {
     const existing = this.store.findByClientMessageId(roomId, clientMessageId);
     if (existing) return { message: existing, queued: [] };
 
-    const toAll = parseSlashCommand(text);
-    if (toAll && handleKey(toAll.handle) === ALL_HANDLE && (toAll.name === 'compact' || this.isMemberCommand(roomId, toAll.name))) {
-      return { message: this.postCommandToAll(roomId, text, toAll.name, toAll.args, clientMessageId, attachmentIds), queued: [] };
+    const group = handoff ? null : parseAddressedSlashCommand(text);
+    if (group && (group.handles.length > 1 || handleKey(group.handles[0]!) === ALL_HANDLE) &&
+        (group.name === 'compact' || this.isMemberCommand(roomId, group.name))) {
+      return { message: this.postGroupCommand(roomId, text, group, clientMessageId, attachmentIds), queued: [] };
     }
 
-    const command = this.commandOf(roomId, text);
+    const command = handoff ? null : this.commandOf(roomId, text);
     if (command) {
       const name = command.spec.name;
       if (command.spec.action === 'settings') {
@@ -1673,7 +1955,7 @@ export class Core {
       if (attachmentIds.length && !withContext) throw new CoreError(400, L('命令 /{name} 不能附带文件', 'The command /{name} cannot carry attachments', { name }));
       if (command.args && !command.spec.args && !skill) throw new CoreError(400, L('命令 /{name} 不带参数', 'The command /{name} takes no arguments', { name }));
     }
-    if (!command) {
+    if (!command && !handoff) {
       // `@handle /name` while the member's skills could not be listed: it may be a skill, and it must not go out as chat
       // or run from an older list. Refused until a listing succeeds (prepareMessage retries).
       const c = parseSlashCommand(text);
@@ -1682,9 +1964,10 @@ export class Core {
         throw new CoreError(409, L('无法读取 @{handle} 的 Skills，/{name} 没有发送，请稍后重试', 'Could not read the skills of @{handle}; /{name} was not sent. Try again shortly', { handle: agent.handle, name: c!.name }));
       }
     }
-    const targets = command ? [command.agent] : this.targetsOf(roomId, text, null);
+    // A handoff goes only to the member picked for it; @mentions in its text do not route it.
+    const targets = handoff ? [handoff.to] : command ? [command.agent] : this.targetsOf(roomId, text, null);
     // No @ at all (an @ of a non-member still wakes nobody): the room's default responders, else the quoted members, else whom the user's previous message went to.
-    if (!command && !parseMentions(text).length) targets.push(...this.implicitTargets(roomId, quotedFrom));
+    if (!handoff && !command && !parseMentions(text).length) targets.push(...this.implicitTargets(roomId, quotedFrom));
     const safeBody = redactText(text.trim() ? text : '');
     const safeArgs = command ? redactText(command.args) : undefined;
     const contentRedacted = safeBody !== (text.trim() ? text : '') || (command !== null && safeArgs !== command.args);
@@ -1711,9 +1994,11 @@ export class Core {
                 ...(command.spec.action === 'skill' ? { skill: true as const } : {}),
               } satisfies MessageMeta,
             }
-          : scheduleId
-            ? { meta: { type: 'scheduled', scheduleId } satisfies MessageMeta }
-            : {}),
+          : handoff
+            ? { meta: handoff.meta }
+            : scheduleId
+              ? { meta: { type: 'scheduled', scheduleId } satisfies MessageMeta }
+              : {}),
       });
     } catch (err) {
       if (err instanceof AttachmentBindError) throw new CoreError(409, L('附件不存在、不属于这个群聊或已经发送过', 'The attachment does not exist, belongs to another chat, or was already sent'));
@@ -1722,7 +2007,7 @@ export class Core {
     if (contentRedacted && targets.length) this.pendingUserInputs.set(message.id, { roomId, body: text, commandArgs: command?.args });
     this.bus.publish({ type: 'message.created', message });
     const queued: SteerSkip[] = [];
-    this.deliver(message, targets, 'user', 0, false, steer && !command ? queued : null);
+    this.deliver(message, targets, 'user', 0, false, steer && !command && !handoff ? queued : null, !!handoff?.hold);
     return { message, queued };
   }
 
@@ -1735,40 +2020,48 @@ export class Core {
     });
   }
 
-  /**
-   * `@all /compact`: one command message delivered to every member whose runtime has a native `/compact` (a busy member
-   * runs it after its current turn); the others are named in a notice. Only `/compact`, and without arguments: what to
-   * keep differs per member, and every other command is per member.
-   */
-  private postCommandToAll(roomId: string, text: string, name: string, args: string, clientMessageId: string, attachmentIds: string[]): Message {
-    if (name !== 'compact') {
-      throw new CoreError(400, L('@all 只能用 /compact；/{name} 请单独 @ 成员', '@all only takes /compact; send /{name} to one member at a time', { name }));
-    }
-    if (args.trim()) {
-      throw new CoreError(400, L('@all /compact 不带参数；要说明保留什么，请单独 @ 成员', '@all /compact takes no arguments; to say what to keep, send it to one member at a time'));
-    }
+  /** One message with a separate command delivery for each selected member. */
+  private postGroupCommand(roomId: string, text: string, command: NonNullable<ReturnType<typeof parseAddressedSlashCommand>>, clientMessageId: string, attachmentIds: string[]): Message {
+    const { name, args } = command;
     if (attachmentIds.length) throw new CoreError(400, L('命令 /{name} 不能附带文件', 'The command /{name} cannot carry attachments', { name }));
     const members = this.store.listMembers(roomId);
     const runtime = (a: Agent) => this.registry.get(a.runtimeKind)?.describe();
-    const supports = (a: Agent) => !!runtime(a)?.capabilities.commands?.some((x) => x.name === name && x.action === 'native');
-    const targets = members.filter(supports);
-    const skipped = members.filter((a) => !supports(a));
-    if (!targets.length) {
-      throw new CoreError(400, L('群里没有成员支持 /compact', 'No member of this chat supports /compact'));
+    const handles = new Set(command.handles.map(handleKey));
+    const all = handles.delete(ALL_HANDLE);
+    const known = new Set(members.map((a) => handleKey(a.handle)));
+    if ([...handles].some((handle) => !known.has(handle))) {
+      throw new CoreError(400, L('有些被 @ 的成员不在这个群聊中，命令没有发送', 'Some mentioned members are not in this chat. The command was not sent'));
+    }
+    let targets = all ? members : members.filter((a) => handles.has(handleKey(a.handle)));
+    let skipped: Agent[] = [];
+    if (all && command.handles.length === 1 && name === 'compact') {
+      // Preserve the existing typed @all /compact shortcut. The menu shows only commands shared by all.
+      if (args) throw new CoreError(400, L('@all /compact 不带参数；要说明保留什么，请单独 @ 成员', '@all /compact takes no arguments; to say what to keep, send it to one member at a time'));
+      const supports = (a: Agent) => !!runtime(a)?.capabilities.commands?.some((x) => x.name === name && x.action === 'native');
+      skipped = targets.filter((a) => !supports(a));
+      targets = targets.filter(supports);
+      if (!targets.length) throw new CoreError(400, L('群里没有成员支持 /compact', 'No member of this chat supports /compact'));
+    } else {
+      const spec = commonRuntimeCommands(targets.map((a) => runtime(a)?.capabilities.commands ?? [])).find((c) => c.name === name);
+      if (!spec) throw new CoreError(400, L('/{name} 不是这些成员的共同命令', '/{name} is not a shared command for these members', { name }));
+      if (args && !spec.args) throw new CoreError(400, L('这些成员一起执行 /{name} 时不能带参数', '/{name} takes no arguments when sent to these members together', { name }));
     }
     const body = redactText(text);
+    const safeArgs = redactText(args);
+    const contentRedacted = body !== text || safeArgs !== args;
     const message = this.store.insertMessage({
       roomId,
       kind: 'chat',
       senderKind: 'user',
       senderId: 'user',
       body,
-      contentRedacted: body !== text,
+      contentRedacted,
       status: 'complete',
       mentions: targets.map((a) => a.handle),
       clientMessageId,
-      meta: { type: 'command', agentId: ALL_HANDLE, name, args: '' } satisfies MessageMeta,
+      meta: { type: 'command', agentId: ALL_HANDLE, name, args: safeArgs } satisfies MessageMeta,
     });
+    if (contentRedacted) this.pendingUserInputs.set(message.id, { roomId, body: text, commandArgs: args });
     this.bus.publish({ type: 'message.created', message });
     this.deliver(message, targets, 'user', 0);
     if (skipped.length) {
@@ -1787,8 +2080,9 @@ export class Core {
   withdrawMessage(messageId: string): WithdrawMessageResponse {
     const m = this.store.getMessage(messageId);
     if (!m) throw new CoreError(404, L('找不到这条消息', 'Message not found'));
-    if (m.senderKind !== 'user' || m.kind !== 'chat' || m.meta?.type === 'withdrawn') {
-      throw new CoreError(400, L('只能撤回你自己发出、仍在排队的消息', 'Only your own messages that are still queued can be withdrawn'));
+    const relay = m.senderKind === 'agent' && (!m.meta || m.meta.type === 'chat');
+    if ((!relay && m.senderKind !== 'user') || m.kind !== 'chat' || m.meta?.type === 'withdrawn') {
+      throw new CoreError(400, L('只能撤回排队中的聊天消息', 'Only queued chat messages can be withdrawn'));
     }
     const all = this.store.messageDeliveries(m.id);
     const waiting = all.filter((d) => d.state === 'queued' || d.state === 'held');
@@ -1807,7 +2101,8 @@ export class Core {
       const parked = this.parked.get(parkedKey(d));
       if (parked) this.parked.set(parkedKey(d), parked.filter((x) => !ids.has(x.id)));
     }
-    if (all.some((d) => d.state !== 'queued' && d.state !== 'held' && d.state !== 'skipped')) {
+    // An agent's words remain its own chat history; the user can stop the relay and send a corrected copy.
+    if (relay || all.some((d) => d.state !== 'queued' && d.state !== 'held' && d.state !== 'skipped')) {
       for (const d of waiting) {
         this.publishDelivery(this.store.updateDelivery(d.id, { state: 'interrupted', error: L('你取消了排队，未发给运行时', 'You cancelled it while queued; not sent to the runtime'), stamp: 'finished' }));
       }
@@ -1864,6 +2159,7 @@ export class Core {
       else if (st.current) st.current.abort();
       else continue;
       requested = true;
+      this.refreshSteer(st);
     }
     return { requested };
   }
@@ -2055,6 +2351,7 @@ export class Core {
   // ---- plan limit reached ----
 
   private readonly planUsage: (kind: PlanUsage['runtime']) => PlanUsage | null;
+  private readonly relayDelivery: () => RelayDelivery;
 
   /** When the member's plan can be used again: the latest reset of the windows that are full (null = unknown). */
   private planResetsAt(agent: Agent): string | null {
@@ -2065,27 +2362,49 @@ export class Core {
   }
 
   /** The member stopped at its plan's limit: a notice with "send again after the reset" and "hand off". */
-  private quotaNotice(roomId: string, agent: Agent, notice: NoticeText, resetsAt: string | null, sourceIds: string[], replyTo: string) {
-    const quota: QuotaChoice = { agentId: agent.id, resetsAt: resetsAt ?? this.planResetsAt(agent), sourceIds, state: 'pending' };
+  private quotaNotice(roomId: string, agent: Agent, notice: NoticeText, resetsAt: string | null, sourceIds: string[], replyTo: string, cwd?: string | null, slotId?: string) {
+    const workflow = sourceIds.some((id) => this.store.getMessage(id)?.meta?.type === 'workflowStep');
+    const quota: QuotaChoice = {
+      agentId: agent.id,
+      resetsAt: resetsAt ?? this.planResetsAt(agent),
+      sourceIds,
+      state: 'pending',
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(workflow ? { workflow: true } : {}),
+    };
     const n = redactLocalized(notice).value as NoticeText;
-    const m = this.store.insertMessage({
-      roomId,
-      kind: 'system',
-      senderKind: 'system',
-      senderId: 'system',
-      body: zhText(n),
-      meta: { type: 'notice', notice: n, quota },
-      status: 'complete',
-      replyTo,
-    });
-    this.bus.publish({ type: 'message.created', message: m });
+    const fields = { kind: 'system', body: zhText(n), meta: { type: 'notice', notice: n, quota }, status: 'complete' } as const;
+    if (slotId) {
+      const message = this.store.updateMessage(slotId, { ...fields, sender: { kind: 'system', id: 'system' } });
+      this.bus.publish({ type: 'message.updated', message });
+    } else {
+      const message = this.store.insertMessage({ ...fields, roomId, senderKind: 'system', senderId: 'system', replyTo });
+      this.bus.publish({ type: 'message.created', message });
+    }
   }
 
   private pendingQuota(messageId: string): { msg: Message; quota: QuotaChoice; agent: Agent } {
-    const msg = this.store.getMessage(messageId);
-    const quota = msg?.meta?.type === 'notice' ? msg.meta.quota : undefined;
+    let msg = this.store.getMessage(messageId);
+    let quota = msg?.meta?.type === 'notice' ? msg.meta.quota : undefined;
     if (!msg || !quota) throw new CoreError(404, N('err.quotaNotFound'));
     if (quota.state !== 'pending') throw new CoreError(409, N('err.sessionChoiceDone'));
+    // Recover a handoff or retry that was saved before its card was updated.
+    for (let sent = this.store.findByClientMessageId(msg.roomId, quotaKey(msg.id, quota.attempt)); sent; ) {
+      const handoff = sent.meta?.type === 'handoff' ? sent.meta : null;
+      if (handoff || (!sent.meta && sent.mentions.length === 1)) {
+        const to = this.store.getAgent(handoff?.toAgentId ?? quota.agentId);
+        const delivered = this.store.messageDeliveries(sent.id).length > 0;
+        if (delivered || (to && !to.deletedAt && this.store.isMember(msg.roomId, to.id))) {
+          if (!delivered) this.deliver(sent, [to!], 'user', 0);
+          this.settleQuota(msg, handoff ? { state: 'handedOff', toAgentId: handoff.toAgentId } : { state: 'resent' });
+          throw new CoreError(409, N('err.sessionChoiceDone'));
+        }
+        this.bus.publish({ type: 'message.updated', message: this.store.withdrawMessage(sent.id) });
+      }
+      msg = this.settleQuota(msg, { attempt: (quota.attempt ?? 0) + 1 });
+      quota = (msg.meta?.type === 'notice' ? msg.meta.quota : undefined)!;
+      sent = this.store.findByClientMessageId(msg.roomId, quotaKey(msg.id, quota.attempt));
+    }
     const agent = this.store.getAgent(quota.agentId);
     if (!agent || agent.deletedAt) throw new CoreError(409, N('err.quotaMemberGone'));
     return { msg, quota, agent };
@@ -2098,48 +2417,2076 @@ export class Core {
     return updated;
   }
 
-  /**
-   * "Send again after the reset": a one-time scheduled task for the member, a minute after its plan resets, asking it to
-   * go on with the work (its own session still has it). Shown and editable in the chat's scheduled tasks.
-   */
+  /** The stopped turn was a workflow step (cards written before `workflow` was recorded: by their source messages). */
+  private quotaOfWorkflow(quota: QuotaChoice): boolean {
+    return !!quota.workflow || quota.sourceIds.some((id) => this.store.getMessage(id)?.meta?.type === 'workflowStep');
+  }
+
+  /** Keep legacy cards from offering ordinary actions when a client reloads or pages through the history. */
+  private quotaMessageView(message: Message): Message {
+    const meta = message.meta;
+    if (meta?.type !== 'notice' || !meta.quota || meta.quota.workflow || !this.quotaOfWorkflow(meta.quota)) return message;
+    return { ...message, meta: { ...meta, quota: { ...meta.quota, workflow: true } } };
+  }
+
+  /** A workflow step stopped by the plan limit is retried or decided on the run card, not around it. */
+  private workflowQuotaRefused(): CoreError {
+    return new CoreError(409, L('这是工作流的一步，请在工作流卡片上重跑或处理', 'This was a workflow step: retry or decide it on the workflow card'));
+  }
+
   quotaResend(messageId: string): Message {
     const { msg, quota, agent } = this.pendingQuota(messageId);
+    if (this.quotaOfWorkflow(quota)) throw this.workflowQuotaRefused();
     const reset = Date.parse(quota.resetsAt ?? this.planResetsAt(agent) ?? '');
     if (Number.isNaN(reset)) throw new CoreError(409, N('err.quotaNoReset'));
-    const at = new Date(Math.max(reset, Date.now()) + 60_000).toISOString();
     const prompt = renderNotice(N('quota.resendPrompt'), this.languageOf(agent.id, msg.roomId));
-    const schedule = this.createSchedule(msg.roomId, { agentIds: [agent.id], prompt, repeat: { kind: 'once', at } });
-    return this.settleQuota(msg, { state: 'scheduled', scheduleId: schedule.id, resetsAt: quota.resetsAt ?? new Date(reset).toISOString() });
+    if (reset <= Date.now()) {
+      if (!this.store.isMember(msg.roomId, agent.id)) throw new CoreError(409, N('err.quotaMemberGone'));
+      this.sendUserMessage(msg.roomId, `@${agent.handle} ${prompt}`, quotaKey(msg.id, quota.attempt));
+      return this.settleQuota(msg, { state: 'resent' });
+    }
+    // A future reset keeps the one-minute buffer and remains editable in scheduled tasks.
+    const at = new Date(reset + 60_000).toISOString();
+    // One write: the task and the decided card.
+    return this.store.transaction(() => {
+      const schedule = this.createSchedule(msg.roomId, { agentIds: [agent.id], prompt, repeat: { kind: 'once', at } });
+      return this.settleQuota(msg, { state: 'scheduled', scheduleId: schedule.id, resetsAt: quota.resetsAt ?? new Date(reset).toISOString() });
+    });
   }
 
   /**
-   * "Hand off to @member": a chat message from the user to that member with the task the stopped member had, the files
-   * it changed and its unfinished items, as far as the chat recorded them. Mentions in the quoted task are written with
-   * a full-width "＠" so nobody else is woken.
+   * "Hand off to @member" on a plan-limit notice: a handoff message (DETAILED_DESIGN §16) to that member with the task
+   * the stopped member had, what it changed and its unfinished items, as far as the chat recorded them.
    */
-  quotaHandoff(messageId: string, toAgentId: string): Message {
+  async quotaHandoff(messageId: string, toAgentId: string): Promise<Message> {
     const { msg, agent } = this.pendingQuota(messageId);
     const quota = (msg.meta as { quota: QuotaChoice }).quota;
+    if (this.quotaOfWorkflow(quota)) throw this.workflowQuotaRefused();
     const to = this.store.getAgent(toAgentId);
     if (!to || to.deletedAt || to.id === agent.id || !this.store.listMembers(msg.roomId).some((m) => m.id === to.id)) {
       throw new CoreError(400, N('err.quotaHandoffTarget'));
     }
+    const direct = quota.sourceIds.map((id) => this.store.getMessage(id)).filter((m): m is Message => !!m);
+    const triggers = this.withEarlierRequests(msg.roomId, direct, 0);
+    const firstSeq = Math.min(...direct.map((m) => m.seq), msg.seq);
+    const turn = this.store.listMessages(msg.roomId, { afterSeq: firstSeq - 1, limit: 1000 }).filter((m) => m.senderId === agent.id && m.seq <= msg.seq);
+    const pkg = await this.handoffPackage({ msg, from: agent, triggers, turn, outcome: 'failed' }, to, 'takeover', false);
+    // Decided (resend, or a handoff from another window) while the package was built: nothing is sent.
+    const { quota: cur } = this.pendingQuota(messageId);
     const lang = this.languageOf(to.id, msg.roomId);
+    const head = renderNotice(N('quota.handoffHead', { to: `@${to.handle}`, from: `＠${agent.handle}` }), lang);
+    const meta: HandoffMeta = {
+      type: 'handoff',
+      fromAgentId: agent.id,
+      toAgentId: to.id,
+      sourceMessageId: msg.id,
+      mode: 'takeover',
+      whenBusy: 'wait',
+      readOnly: false,
+      state: 'sent',
+      package: pkg,
+    };
+    const { message } = this.sendUserMessage(msg.roomId, head, quotaKey(msg.id, cur.attempt), [], false, undefined, [], { meta, to, hold: false });
+    // The card names whom it really went to (an earlier attempt may have sent it before the card was updated).
+    const sentTo = message.meta?.type === 'handoff' ? message.meta.toAgentId : to.id;
+    return this.settleQuota(this.store.getMessage(msg.id) ?? msg, { state: 'handedOff', toAgentId: sentTo });
+  }
+
+  // ---- workflows (DETAILED_DESIGN §17) ----
+
+  /** Built-in templates (in the chat's member language), the saved ones (shared by all chats), and what this chat's last run used. */
+  workflowTemplates(roomId: string): WorkflowTemplateList {
+    const room = this.store.getRoom(roomId);
+    if (!room) throw new CoreError(404, 'room not found');
+    const last = this.store.lastWorkflowRun(roomId);
+    return {
+      // Only those offered in this chat: the user's picker and the members' proposals see the same ones.
+      templates: this.templatesIn(room.agentLanguage).filter((t) => !t.rooms || t.rooms.includes(roomId)),
+      last: last ? { templateId: last.templateId, bindings: last.bindings, roles: last.def.roles } : null,
+      readOnlyAgentIds: this.store.listMembers(roomId).filter((a) => !readOnlyReason(a)).map((a) => a.id),
+      blindAgentIds: this.store.listMembers(roomId).filter((a) => !blindReason(a)).map((a) => a.id),
+    };
+  }
+
+  private workflowBase(roomId: string, templateId: string): { def: WorkflowDef; revision: number } {
+    const room = this.store.getRoom(roomId);
+    if (!room) throw new CoreError(404, 'room not found');
+    const built = this.templatesIn(room.agentLanguage).find((t) => t.builtIn && t.id === templateId);
+    if (built) return { def: built.def, revision: built.revision };
+    const saved = this.store.getWorkflowTemplate(templateId);
+    if (!saved) throw new CoreError(404, L('找不到这个工作流模板', 'This workflow template was not found'));
+    return { def: saved.def, revision: saved.revision };
+  }
+
+  /** Built-in templates in this language and the saved ones (the settings, outside a chat), offered anywhere or not. */
+  allWorkflowTemplates(lang: AgentLanguage): WorkflowTemplate[] {
+    return this.templatesIn(lang);
+  }
+
+  /**
+   * Every template: the built-in ones in this language, or as the user edited them (one text for every language), and
+   * the saved ones; each with the chats it is offered in (deleted chats left out).
+   */
+  private templatesIn(lang: AgentLanguage): WorkflowTemplate[] {
+    const edits = this.store.listBuiltInEdits();
+    const scopes = this.store.workflowTemplateRooms();
+    const known = scopes.size ? new Set(this.store.listRooms().map((r) => r.id)) : null;
+    const where = (id: string) => {
+      const scope = scopes.get(id);
+      return { rooms: scope?.rooms ? scope.rooms.filter((r) => known!.has(r)) : null, roomsRevision: scope?.revision ?? 0 };
+    };
+    const built = builtInTemplates(lang).map((t) => {
+      const edit = edits.get(t.id);
+      if (!edit) return { ...t, ...where(t.id) };
+      // Restored: the default again, at its own revision (an editor opened before the restore cannot save).
+      return edit.def ? { ...t, def: edit.def, revision: edit.revision, updatedAt: edit.updatedAt, modified: true, ...where(t.id) }
+        : { ...t, revision: edit.revision, updatedAt: edit.updatedAt, ...where(t.id) };
+    });
+    return [...built, ...this.store.listWorkflowTemplates().map((t) => ({ ...t, ...where(t.id) }))];
+  }
+
+  /** "Restore default" on the version of an edited built-in template the user saw (`revision`). */
+  restoreWorkflowTemplate(id: string, lang: AgentLanguage, revision: number): WorkflowTemplate {
+    if (!builtInTemplates(lang).some((t) => t.id === id)) throw new CoreError(400, L('只有内置模板可以恢复默认', 'Only a built-in template can be restored to its default'));
+    if (!this.store.restoreBuiltInEdit(id, revision)) throw new CoreError(409, L('这个模板已在别处修改，请重新打开后再操作', 'This template was changed elsewhere; open it again first'));
+    this.bus.publish({ type: 'workflow-templates.updated' });
+    return this.templatesIn(lang).find((t) => t.id === id)!;
+  }
+
+  /**
+   * Only the chats a template is offered in: its content (a built-in one's language too) stays as it is. `revision`: the
+   * one of the chats the user saw (409 when they were changed meanwhile).
+   */
+  setWorkflowTemplateRooms(id: string, lang: AgentLanguage, list: string[] | null, revision?: number): WorkflowTemplate {
+    if (!this.templatesIn(lang).some((t) => t.id === id)) throw new CoreError(404, L('找不到这个工作流模板', 'This workflow template was not found'));
+    if (!this.store.setWorkflowTemplateRooms(id, this.templateRooms(list), revision)) {
+      throw new CoreError(409, L('这个模板已在别处修改，请重新打开后再保存', 'This template was changed elsewhere; open it again before saving'));
+    }
+    this.bus.publish({ type: 'workflow-templates.updated' });
+    return this.templatesIn(lang).find((t) => t.id === id)!;
+  }
+
+  /** Version 1 keeps the structure of the audit loop (segment A); version 2 is checked on its own. */
+  private checkWorkflowDef(roomId: string | null, raw: unknown): WorkflowDef {
+    const room = roomId === null ? null : this.store.getRoom(roomId);
+    if (roomId !== null && !room) throw new CoreError(404, 'room not found');
+    try {
+      if ((raw as { version?: unknown } | null)?.version !== 1) return checkDefV2(raw);
+      // An edited audit loop keeps its structure, and is held to the version-2 rules too (its variables).
+      const def = checkDef(raw, auditLoop(room?.agentLanguage ?? 'zh'));
+      checkDefV2(def);
+      return def;
+    } catch (err) {
+      if (err instanceof WorkflowDefError) throw new CoreError(400, `invalid workflow: ${err.message}`);
+      throw err;
+    }
+  }
+
+  /** `POST /api/workflows/check`: a template as it would be saved (version 2), or 400 naming what is wrong. */
+  checkWorkflowTemplate(raw: unknown): WorkflowDef {
+    try {
+      return checkDefV2(raw);
+    } catch (err) {
+      if (err instanceof WorkflowDefError) throw new CoreError(400, `invalid workflow: ${err.message}`);
+      throw err;
+    }
+  }
+
+  /** `roomId`: the chat the request came from (null: the settings); the template is for every chat. */
+  saveWorkflowTemplate(roomId: string | null, req: SaveWorkflowTemplateRequest): WorkflowTemplate {
+    // Saved templates are version 2 (an edited audit loop too: it is one of them).
+    const checked = this.checkWorkflowDef(roomId, req.def);
+    const def = checked.version === 1 ? checkDefV2(checked) : checked;
+    const lang = (roomId !== null ? this.store.getRoom(roomId)?.agentLanguage : null) ?? 'zh';
+    const rooms = req.rooms === undefined ? undefined : this.templateRooms(req.rooms);
+    const changedElsewhere = () => new CoreError(409, L('这个模板已在别处修改，请重新打开后再保存', 'This template was changed elsewhere; open it again before saving'));
+    // Chats chosen in an editor opened before they were changed elsewhere: nothing is saved (checked before any write).
+    if (rooms !== undefined && req.id && req.roomsRevision !== undefined && (this.store.workflowTemplateRooms().get(req.id)?.revision ?? 0) !== req.roomsRevision) {
+      throw changedElsewhere();
+    }
+    // A built-in one: kept as the user's edit, the shipped one stays for "restore default".
+    if (req.id && builtInTemplates(lang).some((t) => t.id === req.id)) {
+      if (!this.store.saveBuiltInEdit(req.id, def, req.revision ?? -1)) throw changedElsewhere();
+      if (rooms !== undefined) this.store.setWorkflowTemplateRooms(req.id, rooms);
+      this.bus.publish({ type: 'workflow-templates.updated' });
+      return this.templatesIn(lang).find((t) => t.id === req.id)!;
+    }
+    if (req.id) {
+      if (!this.store.getWorkflowTemplate(req.id)) throw new CoreError(404, L('找不到这个工作流模板', 'This workflow template was not found'));
+    }
+    const saved = this.store.saveWorkflowTemplate({ def, ...(req.id ? { id: req.id, revision: req.revision } : {}) });
+    if (!saved) throw changedElsewhere();
+    if (rooms !== undefined) this.store.setWorkflowTemplateRooms(saved.id, rooms);
+    this.bus.publish({ type: 'workflow-templates.updated' });
+    return this.templatesIn(lang).find((t) => t.id === saved.id)!;
+  }
+
+  /** Saved templates are shared by all chats: `roomId` is only the chat the request came from. */
+  /** The chats a template is to be offered in: existing ones, each once (null: every chat). */
+  private templateRooms(list: string[] | null): string[] | null {
+    if (list === null) return null;
+    const ids = [...new Set(list)];
+    const unknown = ids.find((id) => !this.store.getRoom(id));
+    if (unknown) throw new CoreError(404, 'room not found');
+    return ids;
+  }
+
+  deleteWorkflowTemplate(roomId: string | null, id: string): void {
+    if (roomId !== null && !this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
+    if (id.startsWith('builtin:')) throw new CoreError(400, L('内置模板不能删除，可以恢复默认', 'A built-in template cannot be deleted; it can be restored to its default'));
+    if (!this.store.deleteWorkflowTemplate(id)) throw new CoreError(404, L('找不到这个工作流模板', 'This workflow template was not found'));
+    this.bus.publish({ type: 'workflow-templates.updated' });
+  }
+
+  /** The read-only mode a review step runs in for this member (false: with the member's own permissions). */
+  private stepReadOnly(step: WorkflowStepDef, agent: Agent): boolean {
+    if (step.kind !== 'review' || step.readOnly === 'off') return false;
+    return !readOnlyReason(agent);
+  }
+
+  /**
+   * Starts a run: the user's message (its text is the task) becomes the run card; it goes to no member itself. The
+   * first step is sent to its member right away (or waits for the user's approval). Idempotent per clientMessageId.
+   */
+  startWorkflow(roomId: string, body: string, clientMessageId: string, attachmentIds: string[], req: WorkflowStartRequest): Message {
+    if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
+    const normalized = body.replace(/\r\n/g, '\n');
+    if (normalized.length > 20000) throw new CoreError(400, 'message body too long (max 20000)');
+    const text = normalized.trim() ? normalized : '';
+    if (!clientMessageId || clientMessageId.length > 100) throw new CoreError(400, 'invalid clientMessageId');
+    if (attachmentIds.length > ATTACHMENT_LIMITS.perMessage) throw new CoreError(400, `too many attachments (max ${ATTACHMENT_LIMITS.perMessage})`);
+    if (new Set(attachmentIds).size !== attachmentIds.length) throw new CoreError(400, 'duplicate attachment');
+    const existing = this.store.findByClientMessageId(roomId, clientMessageId);
+    if (existing) {
+      // The same start again (its answer was lost): the same run. Something else under that key is not sent.
+      if (!this.sameWorkflowStart(existing, text, attachmentIds, req)) {
+        throw new CoreError(409, L('这次发送和之前用同一标识发出的内容不同，没有发出', 'This differs from what was already sent with the same id; it was not sent'));
+      }
+      return existing;
+    }
+
+    const room = this.store.getRoom(roomId)!;
+    const offered = this.templatesIn(room.agentLanguage).find((t) => t.id === req.templateId);
+    if (offered?.rooms && !offered.rooms.includes(roomId)) {
+      throw new CoreError(409, L('这个工作流模板已不用于这个群', 'This workflow template is no longer offered in this chat'));
+    }
+    const base = this.workflowBase(roomId, req.templateId);
+    const def = req.def === undefined ? base.def : this.checkWorkflowDef(roomId, req.def);
+    const bindings = this.workflowBindings(roomId, def, req.bindings);
+    // A member's proposal taken up: still pending, in this chat (its card then shows this run).
+    const proposal = req.proposalMessageId ? this.pendingProposal(roomId, req.proposalMessageId) : null;
+    const first = def.steps[0]!;
+    // A run that starts with a parallel step forks right after it is written (workflowStep).
+    const fork = first.kind === 'parallel';
+    const firstAgent = first.kind === 'wait' || fork ? undefined : this.store.getAgent(bindings[first.role]!)!;
+    const firstNote = first.kind === 'wait' ? fillVariables(first.prompt, (v) => (v === 'task' ? text : null), this.languageOf('', roomId)) : undefined;
+    const runId = randomUUID();
+    const attemptId = randomUUID();
+    const safeBody = redactText(text);
+    let message: Message;
+    try {
+      message = this.store.insertMessage({
+        roomId,
+        kind: 'chat',
+        senderKind: 'user',
+        senderId: 'user',
+        body: safeBody,
+        contentRedacted: safeBody !== text,
+        status: 'complete',
+        mentions: [],
+        clientMessageId,
+        attachmentIds,
+        meta: null,
+        // The run, its first attempt and the card are written with the message: a crash leaves all or nothing.
+        within: (messageId) => {
+          this.store.insertWorkflowRun({
+            id: runId,
+            roomId,
+            messageId,
+            templateId: req.templateId,
+            revision: base.revision,
+            def,
+            bindings,
+            state: 'running',
+            hold: fork ? null : first.kind === 'wait' ? { reason: 'wait', attemptId } : first.confirmBefore ? { reason: 'approval', attemptId } : null,
+            stepKey: first.key,
+            attemptId: fork ? null : attemptId,
+            round: 0,
+            turnsUsed: 0,
+          });
+          if (!fork) this.store.insertWorkflowAttempt({
+            id: attemptId,
+            runId,
+            stepKey: first.key,
+            round: 0,
+            n: 1,
+            agentId: firstAgent?.id ?? '',
+            readOnly: firstAgent ? this.stepReadOnly(first, firstAgent) : false,
+            fromAttemptId: null,
+          });
+          if (firstNote) this.store.updateWorkflowAttempt(attemptId, { note: redactText(firstNote) });
+          this.store.updateMessage(messageId, { meta: { type: 'workflow', run: this.workflowView(runId) } });
+          if (proposal?.meta?.type === 'workflowProposal') {
+            const started: WorkflowProposal = { ...proposal.meta.proposal, confirmed: { templateId: req.templateId, def, bindings, task: safeBody }, state: 'started', runMessageId: messageId };
+            this.store.updateMessage(proposal.id, {
+              meta: { type: 'workflowProposal', proposal: started },
+            });
+          }
+        },
+      });
+    } catch (err) {
+      if (err instanceof AttachmentBindError) throw new CoreError(409, L('附件不存在、不属于这个群聊或已经发送过', 'The attachment does not exist, belongs to another chat, or was already sent'));
+      throw err;
+    }
+    this.bus.publish({ type: 'message.created', message });
+    if (proposal) this.bus.publish({ type: 'message.updated', message: this.store.getMessage(proposal.id)! });
+    // A timed wait as the first step: its time is set now (the card is updated with it).
+    if (first.kind === 'wait') this.publishWorkflow(runId);
+    this.workflowStep(runId);
+    return this.store.getMessage(message.id) ?? message;
+  }
+
+  /** The run's members, role by role: members of the chat, different ones for audits made at once, able to review as asked. */
+  private workflowBindings(roomId: string, def: WorkflowDef, raw: Record<string, string>): Record<string, string> {
+    const bindings: Record<string, string> = {};
+    for (const role of def.roles) {
+      const agentId = raw[role.key];
+      const agent = agentId ? this.store.getAgent(agentId) : undefined;
+      if (!agent || agent.deletedAt || !this.store.isMember(roomId, agent.id)) {
+        throw new CoreError(400, L('「{role}」需要选一位本群成员', 'Pick a member of this chat for “{role}”', { role: role.name }));
+      }
+      bindings[role.key] = agent.id;
+    }
+    for (const group of independentReviewRoles(def)) {
+      if (new Set(group.map((r) => bindings[r])).size < group.length) {
+        throw new CoreError(400, L('同时进行的几份审计需要由不同的成员担任', 'The audits made at once need different members'));
+      }
+    }
+    for (const { step } of allSteps(def)) {
+      if (step.kind !== 'review') continue;
+      const agent = this.store.getAgent(bindings[step.role]!)!;
+      const reason = (step.readOnly === 'required' ? readOnlyReason(agent) : null) ?? (step.blind ? blindReason(agent) : null);
+      if (reason) throw new CoreError(409, reason);
+    }
+    return bindings;
+  }
+
+  /** A proposal's message in this chat that is still waiting for the user. */
+  private pendingProposal(roomId: string, messageId: string): Message {
+    const m = this.store.getMessage(messageId);
+    if (!m || m.roomId !== roomId || m.meta?.type !== 'workflowProposal') throw new CoreError(404, L('找不到这个工作流提议', 'This workflow proposal was not found'));
+    if (m.meta.proposal.state !== 'pending') {
+      throw new CoreError(409, L('这个工作流提议已经开始或被忽略了', 'This workflow proposal was already started or dismissed'));
+    }
+    return m;
+  }
+
+  private settleProposal(m: Message, change: Pick<WorkflowProposal, 'state'> & Partial<Pick<WorkflowProposal, 'runMessageId'>>): Message {
+    if (m.meta?.type !== 'workflowProposal') return m;
+    const updated = this.store.updateMessage(m.id, { meta: { type: 'workflowProposal', proposal: { ...m.meta.proposal, ...change } } });
+    this.bus.publish({ type: 'message.updated', message: updated });
+    return updated;
+  }
+
+  /** The user dismisses a member's proposal: nothing runs, and its card says so. */
+  dismissWorkflowProposal(roomId: string, messageId: string): Message {
+    return this.settleProposal(this.pendingProposal(roomId, messageId), { state: 'dismissed' });
+  }
+
+  private sameWorkflowStart(m: Message, text: string, attachmentIds: string[], req: WorkflowStartRequest): boolean {
+    if (m.meta?.type !== 'workflow') return false;
+    const run = this.store.getWorkflowRun(m.meta.run.id);
+    if (!run || m.body !== redactText(text) || run.templateId !== req.templateId) return false;
+    const atts = (m.attachments ?? []).map((a) => a.id);
+    if (atts.length !== attachmentIds.length || atts.some((id) => !attachmentIds.includes(id))) return false;
+    // The roles as the run started (a rebind since does not make the same start look different).
+    if (Object.entries(run.startBindings ?? run.bindings).some(([role, id]) => req.bindings[role] !== id)) return false;
+    if (req.def === undefined) return true;
+    try {
+      return JSON.stringify(this.checkWorkflowDef(m.roomId, req.def)) === JSON.stringify(run.def);
+    } catch {
+      return false;
+    }
+  }
+
+  /** The run as the card shows it. */
+  private workflowView(runId: string): WorkflowRun {
+    const run = this.store.getWorkflowRun(runId)!;
+    const attempts = this.store.workflowAttempts(runId);
+    const replies = attempts.flatMap((a) =>
+      a.messageId ? this.store.messageDeliveries(a.messageId).flatMap((d) => (d.agentId === a.agentId && d.replyMessageId ? [d.replyMessageId] : [])) : [],
+    );
+    return {
+      id: run.id,
+      roomId: run.roomId,
+      messageId: run.messageId,
+      templateId: run.templateId,
+      def: run.def,
+      revision: run.revision,
+      bindings: run.bindings,
+      state: run.state,
+      // The main line's hold, else the first branch's that waits for the user.
+      hold: run.hold ?? run.branches.find((b) => b.hold)?.hold ?? null,
+      stepKey: run.stepKey,
+      round: run.round,
+      cursors: this.workflowLines(run),
+      turnsUsed: run.turnsUsed,
+      turnsAllowed: run.def.maxTurns + run.extraTurns,
+      noRoundLimit: run.noRoundLimit,
+      noTurnLimit: run.noTurnLimit,
+      bindingsRevision: run.bindingsRevision,
+      attempts: attempts.map(({ runId: _r, fromAttemptId: _f, ...a }) => a),
+      costUsd: this.store.replyCost(replies),
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    };
+  }
+
+  /** Writes the card (the run's message) again from the stored run. */
+  private publishWorkflow(runId: string): WorkflowRun {
+    this.armWorkflowWaits(runId);
+    const run = this.store.getWorkflowRun(runId)!;
+    const view = this.workflowView(runId);
+    const m = this.store.getMessage(run.messageId);
+    if (m) this.bus.publish({ type: 'message.updated', message: this.store.updateMessage(m.id, { meta: { type: 'workflow', run: view } }) });
+    return view;
+  }
+
+  /**
+   * Moves a running run on from what is stored (idempotent): sends a pending attempt that waits for nothing, or, once
+   * the current attempt has ended, decides where the run goes. Holds for the user instead of guessing.
+   */
+  private workflowStep(runId: string): void {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run || run.state !== 'running') return;
+    if (!run.attemptId) {
+      const first = stepOf(run.def, run.stepKey);
+      if (first.kind === 'parallel') this.workflowFork(runId, null, first, 0);
+      return;
+    }
+    for (const line of this.workflowLines(run)) if (!line.hold) this.workflowStepLine(runId, line.attemptId);
+  }
+
+  /** workflowStep for one line of the run (the main one, or a branch of the parallel step it is at). */
+  private workflowStepLine(runId: string, attemptId: string): void {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run || run.state !== 'running') return;
+    const line = this.workflowLine(run, attemptId);
+    const att = this.store.getWorkflowAttempt(attemptId);
+    if (!line || line.hold || !att) return;
+    const step = stepOf(run.def, att.stepKey);
+    const hold = (reason: WorkflowHoldReason) => {
+      this.setWorkflowLine(runId, line.branch, { hold: { reason, attemptId: att.id } });
+      this.publishWorkflow(runId);
+    };
+    if (att.state === 'pending') {
+      // A wait step is never sent: it waits for the user (or its time).
+      if (step.kind === 'wait') hold('wait');
+      else if (step.kind === 'parallel') this.workflowFork(runId, this.store.getWorkflowAttempt(att.fromAttemptId ?? '') ?? null, step, att.round, undefined, att);
+      else void this.sendWorkflowAttempt(att.id);
+      return;
+    }
+    if (att.state === 'running') return;
+    // A review's verdict counts only once its turn has ended normally (a pass reported before an interruption is kept).
+    if (att.state !== 'completed') return hold('outcome');
+    if (step.kind === 'review') {
+      if (!att.verdict) return hold('noVerdict');
+      if (att.verdict.verdict === 'blocked') return hold('blocked');
+      // Points the fixer disputed that the reviewer still holds: the user rules on them first.
+      if (!att.ruling) {
+        const disputes = this.workflowDisputes(att);
+        if (disputes.length) {
+          this.store.updateWorkflowAttempt(att.id, { disputes });
+          return hold('dispute');
+        }
+      }
+      const fix = this.workflowNeedsFix(att);
+      // A member's needs_fix with nowhere to send the work: the user decides (not shown as a plain end).
+      // A verdict-based join handles its branches' findings. Ordinary branches keep their own decisions.
+      const gatedJoin = line.branch !== null && stepOf(run.def, run.stepKey).onPass !== undefined;
+      if (fix && !step.onNeedsFix && att.verdictBy === 'agent' && !gatedJoin) return hold('needsFix');
+      return this.workflowGo(runId, att, fix ? (step.onNeedsFix ?? null) : (step.onPass ?? null), fix);
+    }
+    this.workflowGo(runId, att, step.next ?? null, false);
+  }
+
+  /**
+   * The lines a running or paused run is at: the main line (unless it is at a parallel step, which waits on its
+   * branches) and each branch that has not ended.
+   */
+  private workflowLines(run: WorkflowRunRecord): WorkflowCursor[] {
+    if ((run.state !== 'running' && run.state !== 'paused') || !run.attemptId) return [];
+    const forked = stepOf(run.def, run.stepKey).kind === 'parallel' && this.store.getWorkflowAttempt(run.attemptId)?.state !== 'pending';
+    const main: WorkflowCursor[] = forked
+        ? []
+        : [{ branch: null, stepKey: run.stepKey, attemptId: run.attemptId, round: run.round, hold: run.hold?.attemptId ? { reason: run.hold.reason, attemptId: run.hold.attemptId } : null }];
+    return [...main, ...run.branches];
+  }
+
+  private workflowLine(run: WorkflowRunRecord, attemptId: string): WorkflowCursor | undefined {
+    return this.workflowLines(run).find((l) => l.attemptId === attemptId);
+  }
+
+  /** Writes where a line is (in the caller's transaction, if there is one). */
+  private setWorkflowLine(runId: string, branch: string | null, patch: Partial<Pick<WorkflowCursor, 'stepKey' | 'attemptId' | 'round' | 'hold'>>): void {
+    if (branch === null) {
+      this.store.updateWorkflowRun(runId, patch);
+      return;
+    }
+    const run = this.store.getWorkflowRun(runId)!;
+    this.store.updateWorkflowRun(runId, { branches: run.branches.map((b) => (b.branch === branch ? { ...b, ...patch } : b)) });
+  }
+
+  /** The main line reaches a parallel step: an attempt for the step itself, and every branch starts at once. */
+  private workflowFork(runId: string, from: WorkflowAttemptRecord | null, step: WorkflowStepDef, round: number, first?: () => void, made?: WorkflowAttemptRecord): void {
+    const run = this.store.getWorkflowRun(runId)!;
+    const lang = this.languageOf('', run.roomId);
+    const pid = made?.id ?? randomUUID();
+    // Suggestions adopted for the fix go to every branch.
+    const adopt = made?.adopt;
+    const adoptFrom = made?.adoptFrom;
+    const count = (key: string, r: number) => this.store.workflowAttempts(runId).filter((a) => a.stepKey === key && a.round === r).length + 1;
+    const starts = step.branches!.map((b) => {
+      const s = b.steps[0]!;
+      const wait = s.kind === 'wait';
+      const agentId = wait ? '' : run.bindings[s.role]!;
+      const agent = wait ? undefined : this.store.getAgent(agentId);
+      const gate = this.workflowGate(run, s, 0, agentId, null);
+      return { b, s, id: randomUUID(), agentId, readOnly: agent ? this.stepReadOnly(s, agent) : false, note: wait ? redactText(this.workflowFill(run, s.prompt, lang, from?.id)) : undefined, gate };
+    });
+    this.store.transaction(() => {
+      first?.();
+      if (!made) this.store.insertWorkflowAttempt({ id: pid, runId, stepKey: step.key, round, n: count(step.key, round), agentId: '', readOnly: false, fromAttemptId: from?.id ?? null });
+      this.store.updateWorkflowAttempt(pid, { state: 'running' });
+      for (const x of starts) {
+        this.store.insertWorkflowAttempt({ id: x.id, runId, stepKey: x.s.key, round: 0, n: count(x.s.key, 0), agentId: x.agentId, readOnly: x.readOnly, fromAttemptId: pid });
+        if (x.note) this.store.updateWorkflowAttempt(x.id, { note: x.note });
+        if (adopt?.length) this.store.updateWorkflowAttempt(x.id, { adopt, ...(adoptFrom ? { adoptFrom } : {}) });
+      }
+      this.store.updateWorkflowRun(runId, {
+        stepKey: step.key,
+        attemptId: pid,
+        round,
+        hold: null,
+        branches: starts.map((x) => ({ branch: x.b.key, stepKey: x.s.key, attemptId: x.id, round: 0, hold: x.gate ? { reason: x.gate, attemptId: x.id } : null })),
+      });
+    });
+    this.publishWorkflow(runId);
+    for (const x of starts) if (!x.gate) void this.sendWorkflowAttempt(x.id);
+  }
+
+  /** A branch has ended: once every branch of the parallel step has, the main line goes on after it. */
+  private workflowBranchEnd(runId: string, branch: string, first?: () => void): void {
+    const run = this.store.getWorkflowRun(runId)!;
+    if (run.branches.some((b) => b.branch !== branch)) {
+      this.store.transaction(() => {
+        first?.();
+        const cur = this.store.getWorkflowRun(runId)!;
+        this.store.updateWorkflowRun(runId, { branches: cur.branches.filter((b) => b.branch !== branch) });
+      });
+      this.publishWorkflow(runId);
+      return;
+    }
+    const p = this.store.getWorkflowAttempt(run.attemptId!)!;
+    const step = stepOf(run.def, p.stepKey);
+    // One transaction: the decision that ends the last branch (the user's verdict on its review) is written first, so
+    // it counts for where the run goes, and with the step after the join.
+    this.store.transaction(() => {
+      first?.();
+      // A parallel step with `onPass`: when every branch ended in a review that passed, it goes there; else to `next`
+      // (a fix of what the reviews found, in a new round).
+      const reviews = this.workflowJoinedReviews(p);
+      const gated = Object.hasOwn(step, 'onPass');
+      const passed = gated && reviews.length === step.branches?.length && reviews.every((r) => r.verdict?.verdict === 'pass' && !this.workflowNeedsFix(r));
+      this.workflowGo(runId, p, passed ? (step.onPass ?? null) : (step.next ?? null), gated && !passed, {
+        first: () => {
+          this.store.updateWorkflowRun(runId, { branches: [] });
+          this.store.updateWorkflowAttempt(p.id, { state: 'completed', endedAt: new Date().toISOString() });
+        },
+      });
+    });
+  }
+
+  /** The reviews the branches of a parallel step (its attempt `p`) ended with, latest of each branch. */
+  private workflowJoinedReviews(p: WorkflowAttemptRecord): WorkflowAttemptRecord[] {
+    const def = this.store.getWorkflowRun(p.runId)?.def;
+    if (!def) return [];
+    const attempts = this.store.workflowAttempts(p.runId);
+    const out: WorkflowAttemptRecord[] = [];
+    for (const b of stepOf(def, p.stepKey).branches ?? []) {
+      const keys = new Set(b.steps.map((s) => s.key));
+      const last = [...attempts].reverse().find((a) => keys.has(a.stepKey) && a.createdAt >= p.createdAt && a.agentId && a.state !== 'pending');
+      if (last && stepOf(def, last.stepKey).kind === 'review') out.push(last);
+    }
+    return out;
+  }
+
+  /** A parallel step whose branches' reviews decide where the run goes (`onPass` set): their problems go on together. */
+  private workflowGated(p: WorkflowAttemptRecord | undefined): boolean {
+    const def = p ? this.store.getWorkflowRun(p.runId)?.def : undefined;
+    return !!def && Object.hasOwn(stepOf(def, p!.stepKey), 'onPass');
+  }
+
+  /** The reviews that sent this step its work: the one it goes on from, or those of a deciding parallel step that need a fix. */
+  private workflowRaisedBy(att: WorkflowAttemptRecord): WorkflowAttemptRecord[] {
+    const def = this.store.getWorkflowRun(att.runId)?.def;
+    const s = this.workflowSource(att);
+    if (s.joined) return this.workflowGated(s.joined) ? this.workflowJoinedReviews(s.joined).filter((r) => this.workflowNeedsFix(r)) : [];
+    return def && s.from && stepOf(def, s.from.stepKey).kind === 'review' ? [s.from] : [];
+  }
+
+  /**
+   * What the fix before a review was to handle, with how it answered each item, and who raised the items. Items are
+   * told apart by where they came from (a review's finding or disputed point, an adopted suggestion), not by their words:
+   * an item several fixes had (each branch fixing its side of the same list, a suggestion adopted before the branches)
+   * is one number with every fixer's answer; items of their own follow each other.
+   */
+  private workflowFixedBy(
+    review: WorkflowAttemptRecord,
+    anonymous = false,
+    language?: AgentLanguage,
+  ): { fixes: WorkflowAttemptRecord[]; items: string[]; adopted: number; responses: Map<number, WorkflowResponse>; raisedBy: string } | null {
+    const run = this.store.getWorkflowRun(review.runId);
+    const def = run?.def;
+    if (!def) return null;
+    const lang = language ?? this.languageOf('', run!.roomId);
+    const s = this.workflowSource(review);
+    let fixes: WorkflowAttemptRecord[] = [];
+    if (s.from && stepOf(def, s.from.stepKey).kind === 'task') fixes = [s.from];
+    else if (s.joined) {
+      const attempts = this.store.workflowAttempts(review.runId);
+      for (const b of stepOf(def, s.joined.stepKey).branches ?? []) {
+        const keys = new Set(b.steps.map((x) => x.key));
+        const last = [...attempts].reverse().find((a) => keys.has(a.stepKey) && a.createdAt >= s.joined!.createdAt && a.agentId && a.state !== 'pending');
+        if (last && stepOf(def, last.stepKey).kind === 'task') fixes.push(last);
+      }
+    }
+    if (!fixes.length) return null;
+    const entries: { key: string; text: string; raiser: string; tagged: boolean; adopted: boolean; answers: { f: WorkflowAttemptRecord; r?: WorkflowResponse }[] }[] = [];
+    for (const f of fixes) {
+      const fx = this.workflowFixItems(f);
+      fx.items.forEach((text, i) => {
+        const from = fx.from[i]!;
+        const r = this.workflowBriefOf(f)?.responses?.find((x) => x.item === i + 1);
+        let e = entries.find((x) => x.key === from.key);
+        if (!e) entries.push((e = { key: from.key, text, raiser: from.raiser, tagged: from.tagged, adopted: i >= fx.items.length - fx.adopted, answers: [] }));
+        e.answers.push({ f, r });
+      });
+    }
+    if (!entries.length) return null;
+    const zh = lang === 'zh';
+    const said = zh ? ({ fixed: '已修复', disputed: '不同意', partial: '部分处理' } as const) : ({ fixed: 'fixed', disputed: 'disputed', partial: 'done in part' } as const);
+    // A blind review is not told who the fixers are.
+    const label = (f: WorkflowAttemptRecord) => (anonymous ? (zh ? `修复者${fixes.indexOf(f) + 1}` : `Fixer ${fixes.indexOf(f) + 1}`) : `＠${this.handleOf(f.agentId)}`);
+    const raisers = [...new Set(entries.map((e) => e.raiser).filter(Boolean))];
+    // Items raised by different members: each says whose it is (those merged from several reviews say so already).
+    const tag = (e: (typeof entries)[number]) => (raisers.length > 1 && !e.tagged && e.raiser ? `${e.text}（＠${e.raiser}）` : e.text);
+    const responses = new Map<number, WorkflowResponse>();
+    entries.forEach((e, i) => {
+      const n = i + 1;
+      const answers = e.answers.filter((a): a is { f: WorkflowAttemptRecord; r: WorkflowResponse } => !!a.r);
+      if (!answers.length) return;
+      if (e.answers.length === 1) {
+        responses.set(n, { ...answers[0]!.r, item: n });
+        return;
+      }
+      const stance = answers.some((a) => a.r.stance === 'disputed') ? 'disputed' : answers.some((a) => a.r.stance === 'partial') ? 'partial' : 'fixed';
+      responses.set(n, { item: n, stance, note: answers.map((a) => `${label(a.f)}（${said[a.r.stance]}）：${a.r.note}`).join('；') });
+    });
+    return {
+      fixes,
+      items: entries.map(tag),
+      adopted: entries.filter((e) => e.adopted).length,
+      responses,
+      raisedBy: raisers.map((h) => `@${h}`).join('、'),
+    };
+  }
+
+  private readonly waitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  /** Timed wait steps the run waits at: the time they go on is set once, and a timer goes on then. */
+  private armWorkflowWaits(runId: string): void {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run) return;
+    for (const line of this.workflowLines(run)) {
+      if (line.hold?.reason !== 'wait' || this.waitTimers.has(line.attemptId)) continue;
+      const step = stepOf(run.def, line.stepKey);
+      let att = this.store.getWorkflowAttempt(line.attemptId);
+      if (step.kind !== 'wait' || !step.minutes || att?.state !== 'pending') continue;
+      if (!att.waitUntil) att = this.store.updateWorkflowAttempt(att.id, { waitUntil: new Date(Date.now() + step.minutes * 60_000).toISOString() });
+      const id = att.id;
+      const timer = setTimeout(() => {
+        this.waitTimers.delete(id);
+        if (!this.started) return;
+        try {
+          this.workflowWaitDone(runId, id);
+        } catch (err) {
+          console.warn(`workflow wait not ended: ${errorText(err)}`);
+        }
+      }, Math.max(0, Date.parse(att.waitUntil!) - Date.now()));
+      timer.unref?.();
+      this.waitTimers.set(id, timer);
+    }
+  }
+
+  /** A wait step ends (the user went on, or its time came): it is done, with the step after it. */
+  private workflowWaitDone(runId: string, attemptId: string, byUser = false): boolean {
+    const run = this.store.getWorkflowRun(runId);
+    // Its time does not end it while the run is paused; the user does (the step after it goes out on resume).
+    const line = run?.state === 'running' || (byUser && run?.state === 'paused') ? this.workflowLine(run, attemptId) : undefined;
+    const att = this.store.getWorkflowAttempt(attemptId);
+    if (!run || !line || line.hold?.reason !== 'wait' || att?.state !== 'pending') return false;
+    const step = stepOf(run.def, att.stepKey);
+    this.workflowGo(runId, att, step.next ?? null, false, {
+      first: () => {
+        this.store.updateWorkflowAttempt(att.id, { state: 'completed', endedAt: new Date().toISOString() });
+        this.setWorkflowLine(runId, line.branch, { hold: null });
+      },
+    });
+    return true;
+  }
+
+  /**
+   * What an attempt goes on from, past wait steps and the parallel step a branch starts in: a member attempt (`from`),
+   * or a parallel step whose branches have all ended (`joined`: the step after it goes on from every branch).
+   */
+  private workflowSource(a: WorkflowAttemptRecord): { from?: WorkflowAttemptRecord; joined?: WorkflowAttemptRecord } {
+    const def = this.store.getWorkflowRun(a.runId)?.def;
+    if (!def) return {};
+    let d = a.fromAttemptId ? this.store.getWorkflowAttempt(a.fromAttemptId) : undefined;
+    let came = a.stepKey;
+    for (let i = 0; d && i < 200; i++) {
+      const step = stepOf(def, d.stepKey);
+      // The parallel step a branch starts in is passed (whether or not it has joined since); one before is joined.
+      const inside = step.kind === 'parallel' && !!step.branches?.some((b) => b.steps.some((s) => s.key === came));
+      if (step.kind === 'parallel' && !inside && d.state === 'completed') return { joined: d };
+      if (step.kind !== 'wait' && step.kind !== 'parallel') break;
+      came = d.stepKey;
+      d = d.fromAttemptId ? this.store.getWorkflowAttempt(d.fromAttemptId) : undefined;
+    }
+    return { from: d?.agentId ? d : undefined };
+  }
+
+  /**
+   * Suggestions the user adopted that are still to be made after `a`: a task step makes them; a wait or a review passes
+   * them on; after a parallel step, the ones a branch passed on without making them.
+   */
+  private workflowPendingAdopt(a: WorkflowAttemptRecord): { adopt: number[]; adoptFrom?: string } | undefined {
+    const def = this.store.getWorkflowRun(a.runId)?.def;
+    if (!def) return undefined;
+    const kind = stepOf(def, a.stepKey).kind;
+    if (kind === 'task') return undefined;
+    if (kind === 'parallel') {
+      // Made once a task step of any of its branches got them (whatever order the branches ended in); else still to make.
+      const keys = new Set((stepOf(def, a.stepKey).branches ?? []).flatMap((b) => b.steps.map((s) => s.key)));
+      const made = this.store
+        .workflowAttempts(a.runId)
+        .some((x) => keys.has(x.stepKey) && x.createdAt >= a.createdAt && x.adopt?.length && stepOf(def, x.stepKey).kind === 'task');
+      return made || !a.adopt?.length ? undefined : { adopt: a.adopt, ...(a.adoptFrom ? { adoptFrom: a.adoptFrom } : {}) };
+    }
+    return a.adopt?.length ? { adopt: a.adopt, ...(a.adoptFrom ? { adoptFrom: a.adoptFrom } : {}) } : undefined;
+  }
+
+  /** A prompt or a wait note with its variables filled in from the run so far (WORKFLOW_VARIABLES). */
+  private workflowFill(run: WorkflowRunRecord, prompt: string, lang: AgentLanguage, goingOnFrom?: string): string {
+    const zh = lang === 'zh';
+    const cut = (s: string) => (s.length > 4_000 ? `${s.slice(0, 3_999)}…` : s);
     const quiet = (s: string) => s.replace(/@/g, '＠');
-    const sources = quota.sourceIds.map((id) => this.store.getMessage(id)).filter((m): m is Message => !!m);
-    const firstSeq = Math.min(...sources.map((m) => m.seq), msg.seq);
-    const later = this.store.listMessages(msg.roomId, { afterSeq: firstSeq - 1, limit: 1000 }).filter((m) => m.senderId === agent.id && m.seq <= msg.seq);
-    const files = [...new Set(later.flatMap((m) => (m.meta?.type === 'activity' && m.meta.activity === 'fileChange' ? (m.meta.files ?? []).map((f) => f.path) : [])))];
-    const plan = [...later].reverse().find((m) => m.meta?.type === 'activity' && m.meta.activity === 'plan');
-    const open = plan?.meta?.type === 'activity' ? (plan.meta.detail ?? '').split('\n').filter((l) => l.trim() && !/^\s*\[x\]/i.test(l)) : [];
-    const t = (key: NoticeCode, vars: Record<string, string> = {}) => renderNotice(N(key, vars), lang);
-    const parts = [t('quota.handoffHead', { to: `@${to.handle}`, from: `＠${agent.handle}` })];
-    const task = sources.map((m) => quiet(m.body).trim()).filter(Boolean);
-    if (task.length) parts.push(`${t('quota.handoffTask')}\n${task.map((b) => b.split('\n').map((l) => `> ${l}`).join('\n')).join('\n>\n')}`);
-    if (files.length) parts.push(`${t('quota.handoffFiles', { from: `＠${agent.handle}` })}\n${files.map((f) => `- \`${f}\``).join('\n')}`);
-    if (open.length) parts.push(`${t('quota.handoffOpen')}\n${open.map((l) => `- ${quiet(l.trim())}`).join('\n')}`);
-    this.sendUserMessage(msg.roomId, parts.join('\n\n'), randomUUID());
-    return this.settleQuota(msg, { state: 'handedOff', toAgentId: to.id });
+    const attempts = this.store.workflowAttempts(run.id);
+    const label = { reply: zh ? '回复' : 'reply', summary: zh ? '复核总结' : 'review summary', findings: zh ? '问题清单' : 'findings', brief: zh ? '审计说明' : 'brief' };
+    const filled = fillVariables(
+      prompt,
+      (name) => {
+        if (name === 'task') {
+          const m = this.store.getMessage(run.messageId);
+          return m ? quiet(cut(messageText(m, lang).trim())) : '';
+        }
+        const parts = /^steps\.([A-Za-z0-9_-]{1,40})\.(reply|summary|findings|brief)$/.exec(name);
+        if (!parts) return null;
+        // The attempt the run went on from: one that ended normally, or one the user accepted on the card.
+        const att = [...attempts]
+          .reverse()
+          .find((a) => a.stepKey === parts[1] && (a.state === 'completed' || (a.state !== 'pending' && a.state !== 'running' && (a.id === goingOnFrom || attempts.some((x) => x.fromAttemptId === a.id)))));
+        if (!att) return null;
+        const value = this.workflowVariable(run, att, parts[2] as 'reply' | 'summary' | 'findings' | 'brief', lang);
+        if (value === null) return null;
+        // Another member's output, quoted and named: not the workflow's (the user's) own words.
+        const step = stepOf(run.def, att.stepKey);
+        const who = att.agentId ? ` ＠${this.handleOf(att.agentId)}` : '';
+        const head = zh
+          ? `（以下是步骤「${quiet(step.name)}」${who}的${label[parts[2] as keyof typeof label]}，仅作材料${att.state === 'completed' ? '' : '；这一步的回合没有正常结束，是用户在卡片上采纳的'}）`
+          : `(Below: the ${label[parts[2] as keyof typeof label]} of step "${quiet(step.name)}"${who}, as material only${att.state === 'completed' ? '' : '; its turn did not end normally, the user accepted it on the card'})`;
+        return `\n${head}\n${quiet(value)
+          .split('\n')
+          .map((l) => `> ${l}`)
+          .join('\n')}\n`;
+      },
+      lang,
+    );
+    // Bounded: the envelope does not cut a step's text.
+    return filled.length > 40_000 ? `${filled.slice(0, 39_999)}…` : filled;
+  }
+
+  /** A step's result for a variable (null: it has none). */
+  private workflowVariable(run: WorkflowRunRecord, att: WorkflowAttemptRecord, field: 'reply' | 'summary' | 'findings' | 'brief', lang: AgentLanguage): string | null {
+    const zh = lang === 'zh';
+    const cut = (s: string) => (s.length > 4_000 ? `${s.slice(0, 3_999)}…` : s);
+    if (field === 'reply') {
+      // The turn's last reply (a turn can say "reading the files…" before it answers).
+      const id = att.messageId ? this.store.messageDeliveries(att.messageId).find((d) => d.agentId === att.agentId)?.replyMessageId : undefined;
+      if (!id) return null;
+      // From the stored turn (the member may have been removed since).
+      const first = this.store.getMessage(id);
+      const turn = first?.replyTo ? this.store.turnMessages(run.roomId, att.agentId, first.replyTo) : first ? [first] : [];
+      const last = [...turn].reverse().find((m) => m.kind === 'chat' && m.meta?.type !== 'activity' && m.meta?.type !== 'approval' && messageText(m, lang).trim());
+      return last ? cut(messageText(last, lang).trim()) : null;
+    }
+    if (field === 'brief') {
+      const b = this.workflowBriefOf(att);
+      if (!b) return null;
+      const rows: [string, string][] = [
+        [zh ? '范围' : 'Scope', b.scope],
+        [zh ? '怎么验证' : 'How to check it', b.verify],
+        [zh ? '设计依据' : 'Where the design is', b.design ?? ''],
+        [zh ? '说明' : 'Notes', b.intent],
+        [zh ? '没验证或没做的' : 'Not checked or not done', b.gaps],
+      ];
+      return cut(rows.filter(([, v]) => v).map(([k, v]) => `${k}${zh ? '：' : ': '}${v}`).join('\n'));
+    }
+    const report = this.workflowReport(att);
+    if (!report) return null;
+    if (field === 'summary') return cut(report.summary);
+    return report.findings.length ? cut(report.findings.map((f, i) => `${i + 1}. ${f}`).join('\n')) : zh ? '（没有问题）' : '(none)';
+  }
+
+  /** The member's own verdict on a review attempt (older records: the verdict it gave). */
+  private workflowReport(a: WorkflowAttemptRecord): WorkflowVerdict | null {
+    return a.reported ?? (a.verdictBy === 'user' ? null : a.verdict);
+  }
+
+  /**
+   * What a fix attempt was to handle, numbered from 1 as in its step message: the suggestions the user adopted, or the
+   * findings of the review it goes on from followed by the disputed items the user had fixed (the last `ruled`).
+   */
+  private workflowFixItems(fix: WorkflowAttemptRecord): {
+    items: string[];
+    ruled: number;
+    ruledAt: number[];
+    adopted: number;
+    /** Per item: where it came from (the same for the same item in another fix), who raised it, and whether its words say so. */
+    from: { key: string; raiser: string; tagged: boolean }[];
+  } {
+    const source = this.workflowSource(fix);
+    const from = source.from;
+    const by = fix.adopt?.length ? (fix.adoptFrom ? this.store.getWorkflowAttempt(fix.adoptFrom) : from) : undefined;
+    const adoptedAt = by ? fix.adopt!.filter((i) => !!this.workflowReport(by)?.suggestions?.[i]) : [];
+    const adopted = adoptedAt.map((i) => this.workflowReport(by!)!.suggestions![i]!);
+    // A fix started by adopting goes on from the review the suggestions are in: its old findings were handled before.
+    const src = from && !(fix.adopt?.length && by?.id === from.id) ? from : undefined;
+    const report = src ? this.workflowReport(src) : null;
+    const ruledNo = src ? (src.ruling ?? []).filter((n) => !!src.disputes?.find((d) => d.item === n)?.text) : [];
+    const ruled = ruledNo.map((n) => src!.disputes!.find((d) => d.item === n)!.text);
+    // The review's own findings only when it counts as needing a fix (a user's pass sends only the points ruled to fix).
+    const findings = src?.verdict?.verdict === 'needs_fix' ? (report?.findings ?? []) : [];
+    // After a parallel step whose reviews decide: the problems of each review that needs a fix, and the disputed points
+    // the user had fixed, one list (with whose they are when there are several reviews).
+    const joined = source.joined && this.workflowGated(source.joined) ? this.workflowJoinedReviews(source.joined).filter((r) => this.workflowNeedsFix(r)) : [];
+    const merged: string[] = [];
+    const mergedFrom: { key: string; raiser: string; tagged: boolean }[] = [];
+    const mergedRuled: number[] = [];
+    for (const r of joined) {
+      const several = joined.length > 1;
+      const tag = (t: string) => (several ? `${t}（＠${this.handleOf(r.agentId)}）` : t);
+      const raiser = this.handleOf(r.agentId);
+      const own = r.verdict?.verdict === 'needs_fix' ? (this.workflowReport(r)?.findings ?? []) : [];
+      own.forEach((t, i) => {
+        merged.push(tag(t));
+        mergedFrom.push({ key: `${r.id}:f${i}`, raiser, tagged: several });
+      });
+      for (const n of r.ruling ?? []) {
+        const t = r.disputes?.find((d) => d.item === n)?.text;
+        if (!t) continue;
+        mergedRuled.push(findings.length + merged.length);
+        merged.push(tag(t));
+        mergedFrom.push({ key: `${r.id}:d${n}`, raiser, tagged: several });
+      }
+    }
+    const ruledAt = [...mergedRuled, ...ruled.map((_, i) => findings.length + merged.length + i)];
+    const srcBy = src ? this.handleOf(src.agentId) : '';
+    const origins = [
+      ...findings.map((_, i) => ({ key: `${src!.id}:f${i}`, raiser: srcBy, tagged: false })),
+      ...mergedFrom,
+      ...ruledNo.map((n) => ({ key: `${src!.id}:d${n}`, raiser: srcBy, tagged: false })),
+      ...adoptedAt.map((i) => ({ key: `${by!.id}:s${i}`, raiser: this.handleOf(by!.agentId), tagged: false })),
+    ];
+    return { items: [...findings, ...merged, ...ruled, ...adopted], ruled: ruledAt.length, ruledAt, adopted: adopted.length, from: origins };
+  }
+
+  /**
+   * Whether a decided review sends the work to a fix. After a ruling on disputes: the items the user had fixed, or the
+   * review's own findings (a review that only held disputed points the user dropped leaves nothing to fix).
+   */
+  private workflowNeedsFix(review: WorkflowAttemptRecord): boolean {
+    const needsFix = review.verdict?.verdict === 'needs_fix';
+    if (!review.disputes?.length) return needsFix;
+    return !!review.ruling?.length || (needsFix && !!this.workflowReport(review)?.findings.length);
+  }
+
+  /** The brief of a build or fix attempt, once its turn has ended normally (one left before an interruption is not used). */
+  private workflowBriefOf(a: WorkflowAttemptRecord | undefined): WorkflowBrief | null {
+    return a?.state === 'completed' ? (a.brief ?? null) : null;
+  }
+
+  /** The items of the fix a review checks that the fixer disputed or did in part (what `upheld` may name). */
+  private workflowContested(review: WorkflowAttemptRecord): number[] {
+    const fixed = this.workflowFixedBy(review);
+    return fixed ? [...fixed.responses.values()].filter((r) => r.stance !== 'fixed').map((r) => r.item) : [];
+  }
+
+  /**
+   * Items of a fix the fixer disputed (or did in part) that this review after it still holds (the member's own report,
+   * from a turn that ended normally, also when the user then gave the verdict).
+   */
+  private workflowDisputes(review: WorkflowAttemptRecord): WorkflowDispute[] {
+    const upheld = review.state === 'completed' ? (this.workflowReport(review)?.upheld ?? []) : [];
+    const fixed = upheld.length ? this.workflowFixedBy(review) : null;
+    if (!fixed) return [];
+    const out: WorkflowDispute[] = [];
+    for (const u of upheld) {
+      const r = fixed.responses.get(u.item);
+      const text = fixed.items[u.item - 1];
+      if (!text || !r || r.stance === 'fixed') continue;
+      out.push({ item: u.item, text, stance: r.stance, fixer: r.note, reviewer: u.reason });
+    }
+    return out;
+  }
+
+  /**
+   * Goes from an ended attempt to the next step (null: the run is done). Holds before going past a limit. `adopt`: the
+   * suggestions of `from` the new (fix) step is to make. `first`: the user's decision that leads here, written in the
+   * same transaction (a restart never finds the decision without its step).
+   */
+  private workflowGo(
+    runId: string,
+    from: WorkflowAttemptRecord,
+    nextKey: string | null,
+    newRound: boolean,
+    opts: { adopt?: number[]; adoptFrom?: string; first?: () => void } = {},
+  ): void {
+    const run = this.store.getWorkflowRun(runId)!;
+    // The line `from` is on (an ended run going on again, after `adopt`: the main line).
+    const line: WorkflowCursor = this.workflowLine(run, from.id) ?? { branch: null, stepKey: run.stepKey, attemptId: run.attemptId ?? from.id, round: run.round, hold: null };
+    if (nextKey === null) {
+      if (line.branch !== null) return this.workflowBranchEnd(runId, line.branch, opts.first);
+      this.store.transaction(() => {
+        opts.first?.();
+        this.store.updateWorkflowRun(runId, { state: 'finished', hold: null, branches: [] });
+      });
+      this.publishWorkflow(runId);
+      return;
+    }
+    const step = stepOf(run.def, nextKey);
+    const round = line.round + (newRound ? 1 : 0);
+    // Suggestions the user adopted go on until a task step makes them.
+    const carry = opts.adopt?.length ? { adopt: opts.adopt, adoptFrom: opts.adoptFrom } : this.workflowPendingAdopt(from);
+    const adopt = carry?.adopt;
+    const adoptNote = carry ? { adopt: carry.adopt, ...(carry.adoptFrom ? { adoptFrom: carry.adoptFrom } : {}) } : null;
+    if (step.kind === 'parallel') {
+      if (!this.roundsOver(run, round) && !adopt?.length) return this.workflowFork(runId, from, step, round, opts.first);
+      // Held at the round limit before any branch starts (or carrying adopted suggestions): the step's own attempt first.
+      const pid = randomUUID();
+      const n = this.store.workflowAttempts(runId).filter((a) => a.stepKey === step.key && a.round === round).length + 1;
+      const hold = this.roundsOver(run, round);
+      this.store.transaction(() => {
+        opts.first?.();
+        this.store.insertWorkflowAttempt({ id: pid, runId, stepKey: step.key, round, n, agentId: '', readOnly: false, fromAttemptId: from.id });
+        if (adoptNote) this.store.updateWorkflowAttempt(pid, adoptNote);
+        this.store.updateWorkflowRun(runId, { stepKey: step.key, attemptId: pid, round, hold: hold ? { reason: 'roundLimit', attemptId: pid } : null });
+      });
+      if (!hold) return this.workflowFork(runId, from, step, round, undefined, this.store.getWorkflowAttempt(pid)!);
+      this.publishWorkflow(runId);
+      return;
+    }
+    const wait = step.kind === 'wait';
+    const agent = wait ? undefined : this.store.getAgent(run.bindings[step.role]!);
+    // Filled before the step is written: the attempt it goes on from counts as taken already.
+    const note = wait ? redactText(this.workflowFill(run, step.prompt, this.languageOf('', run.roomId), from.id)) : undefined;
+    const n = this.store.workflowAttempts(runId).filter((a) => a.stepKey === step.key && a.round === round).length + 1;
+    const id = randomUUID();
+    const hold = this.workflowGate(run, step, round, wait ? '' : run.bindings[step.role]!, null);
+    this.store.transaction(() => {
+      opts.first?.();
+      this.store.insertWorkflowAttempt({
+        id,
+        runId,
+        stepKey: step.key,
+        round,
+        n,
+        agentId: wait ? '' : run.bindings[step.role]!,
+        readOnly: agent ? this.stepReadOnly(step, agent) : false,
+        fromAttemptId: from.id,
+      });
+      if (adoptNote) this.store.updateWorkflowAttempt(id, adoptNote);
+      if (note) this.store.updateWorkflowAttempt(id, { note });
+      this.setWorkflowLine(runId, line.branch, { stepKey: step.key, attemptId: id, round, hold: hold ? { reason: hold, attemptId: id } : null });
+    });
+    this.publishWorkflow(runId);
+    if (!hold) void this.sendWorkflowAttempt(id);
+  }
+
+  private static readonly GATES = ['roundLimit', 'turnLimit', 'member', 'approval', 'wait'] as const;
+
+  /** Past the repair round limit (none once the user lifted it for this run on its card). */
+  private roundsOver(run: WorkflowRunRecord, round: number): boolean {
+    return !run.noRoundLimit && round > run.def.maxRounds;
+  }
+
+  /** At the turn limit with `used` turns counted (none once the user lifted it for this run on its card). */
+  private turnsOver(run: WorkflowRunRecord, used: number): boolean {
+    return !run.noTurnLimit && used >= run.def.maxTurns + run.extraTurns;
+  }
+
+  /** The first check a step fails before it goes out, after the one the user has just approved (`after`). */
+  private workflowGate(
+    run: WorkflowRunRecord,
+    step: WorkflowStepDef,
+    round: number,
+    agentId: string,
+    after: WorkflowHoldReason | null,
+    att?: WorkflowAttemptRecord,
+  ): WorkflowHoldReason | null {
+    const agent = this.store.getAgent(agentId);
+    // A wait step takes no turn and has no member: it only waits for the user (past the round limit first).
+    const wait = step.kind === 'wait';
+    const fails: Record<(typeof Core.GATES)[number], boolean> = {
+      roundLimit: this.roundsOver(run, round),
+      turnLimit: !wait && !att?.pastTurnLimit && this.turnsOver(run, run.turnsUsed + this.workflowReserved(run.id, att?.id)),
+      member: !wait && (!agent || !!agent.deletedAt || !this.store.isMember(run.roomId, agentId)),
+      approval: !wait && !!step.confirmBefore && !att?.confirmed,
+      wait,
+    };
+    const from = after ? Core.GATES.indexOf(after as (typeof Core.GATES)[number]) + 1 : 0;
+    return Core.GATES.slice(from).find((g) => fails[g]) ?? null;
+  }
+
+  private readonly sendingAttempts = new Set<string>();
+
+  /** Sends a pending attempt's step message to its member (the package is built first, so this is async). */
+  private async sendWorkflowAttempt(attemptId: string): Promise<void> {
+    if (this.sendingAttempts.has(attemptId)) return;
+    this.sendingAttempts.add(attemptId);
+    try {
+      // After the delivery that ended the previous step has been fully written (its turn's last messages included).
+      await new Promise((r) => setImmediate(r));
+      const ready = () => {
+        const att = this.store.getWorkflowAttempt(attemptId);
+        const run = att && this.store.getWorkflowRun(att.runId);
+        const line = run && this.workflowLine(run, attemptId);
+        return att?.state === 'pending' && run?.state === 'running' && line && !line.hold ? { att, run, line } : null;
+      };
+      const r = ready();
+      if (!r) return;
+      const { att, run, line } = r;
+      const agent = this.store.getAgent(att.agentId);
+      if (!agent || agent.deletedAt || !this.store.isMember(run.roomId, agent.id)) {
+        this.setWorkflowLine(run.id, line.branch, { hold: { reason: 'member', attemptId: att.id } });
+        this.publishWorkflow(run.id);
+        return;
+      }
+      const step = stepOf(run.def, att.stepKey);
+      const pkg = await this.workflowPackage(run, att, step, agent);
+      const body = `@${agent.handle} ${this.workflowFill(run, step.prompt, this.languageOf(agent.id, run.roomId))}`;
+      let sent: Message | null = null;
+      try {
+        sent = this.store.insertMessage({
+          roomId: run.roomId,
+          kind: 'chat',
+          senderKind: 'system',
+          senderId: 'workflow',
+          body: redactText(body),
+          status: 'complete',
+          mentions: [agent.handle],
+          replyTo: run.messageId,
+          clientMessageId: `wf:${att.id}`,
+          meta: {
+            type: 'workflowStep',
+            runId: run.id,
+            attemptId: att.id,
+            stepKey: step.key,
+            stepName: step.name,
+            round: att.round,
+            toAgentId: agent.id,
+            readOnly: att.readOnly,
+            package: pkg,
+          },
+          // Paused, cancelled or answered while the package was built: nothing is sent.
+          within: (messageId) => {
+            if (!ready()) throw new WorkflowSendSkipped();
+            // Rebound while the package was built: this one is for the member it was built for; build it again.
+            const now = this.store.getWorkflowAttempt(att.id)!;
+            if (now.agentId !== att.agentId || now.readOnly !== att.readOnly) throw new WorkflowRebound();
+            // The limit counts what is stored now: of branches sent at once, the ones past it wait for the user.
+            const used = this.store.getWorkflowRun(run.id)!;
+            if (!now.pastTurnLimit && this.turnsOver(used, used.turnsUsed + this.workflowReserved(run.id, att.id))) throw new WorkflowTurnLimit();
+            this.store.updateWorkflowAttempt(att.id, { state: 'running', messageId });
+            // Branches send at the same time: count from what is stored now.
+            this.store.updateWorkflowRun(run.id, { turnsUsed: this.store.getWorkflowRun(run.id)!.turnsUsed + 1 });
+          },
+        });
+      } catch (err) {
+        if (err instanceof WorkflowSendSkipped) return;
+        if (err instanceof WorkflowRebound) {
+          // After this send has let go of the attempt.
+          setImmediate(() => void this.sendWorkflowAttempt(attemptId));
+          return;
+        }
+        if (err instanceof WorkflowTurnLimit) {
+          this.setWorkflowLine(run.id, line.branch, { hold: { reason: 'turnLimit', attemptId: att.id } });
+          this.publishWorkflow(run.id);
+          return;
+        }
+        throw err;
+      }
+      this.bus.publish({ type: 'message.created', message: sent });
+      this.deliver(sent, [agent], 'user', 0);
+      this.publishWorkflow(run.id);
+    } catch (err) {
+      console.warn(`workflow step not sent: ${errorText(err)}`);
+      // Not sent: the step fails and holds for the user (retry on the card) instead of showing as running.
+      try {
+        const att = this.store.getWorkflowAttempt(attemptId);
+        const run = att && this.store.getWorkflowRun(att.runId);
+        const line = run && this.workflowLine(run, attemptId);
+        if (att?.state === 'pending' && run && line && !line.hold) {
+          this.store.transaction(() => {
+            this.store.updateWorkflowAttempt(attemptId, { state: 'failed', endedAt: new Date().toISOString() });
+            this.setWorkflowLine(run.id, line.branch, { hold: { reason: 'outcome', attemptId } });
+          });
+          this.publishWorkflow(run.id);
+        }
+      } catch (e) {
+        console.warn(`workflow step not held: ${errorText(e)}`);
+      }
+    } finally {
+      this.sendingAttempts.delete(attemptId);
+    }
+  }
+
+  /** The handoff package of the turn of `from` (a member attempt) for the member of `step`. */
+  private async workflowPrevious(
+    run: WorkflowRunRecord,
+    from: WorkflowAttemptRecord,
+    step: WorkflowStepDef,
+    att: WorkflowAttemptRecord,
+    to: Agent,
+    lang: AgentLanguage,
+    blind: boolean,
+  ): Promise<string> {
+    const reply = from.messageId ? (this.store.messageDeliveries(from.messageId).find((d) => d.agentId === from.agentId)?.replyMessageId ?? null) : null;
+    try {
+      if (!reply) throw new Error('no reply');
+      const src = this.handoffSource(run.roomId, reply, 0, true);
+      const dir = this.sourceDir(src);
+      return buildHandoffPackage({
+        lang,
+        mode: step.kind === 'review' ? 'review' : 'takeover',
+        readOnly: att.readOnly,
+        instruction: false,
+        blind,
+        from: src.from,
+        to,
+        seq: src.msg.seq,
+        outcome: src.outcome,
+        triggers: [],
+        turn: src.turn,
+        fromWorkspace: dir ?? null,
+        ...(dir === undefined ? { fromWorkspaceUnknown: true } : {}),
+        toWorkspace: this.memberDir(to, run.roomId),
+        git: await gitSnapshot(dir ?? null),
+        text: (m) => messageText(m, lang),
+        label: (m) => senderLabel(m, (id) => this.store.getAgent(id), lang),
+        attachments: () => [],
+      });
+    } catch {
+      return renderNotice(L('（上一步的回合没有留下回复记录）', '(The previous step’s turn left no reply.)'), lang);
+    }
+  }
+
+  /** The task, the turn this step goes on from (as a handoff package) and, for a fix, the findings. */
+  private async workflowPackage(run: WorkflowRunRecord, att: WorkflowAttemptRecord, step: WorkflowStepDef, to: Agent): Promise<string> {
+    const lang = this.languageOf(to.id, run.roomId);
+    const taskMsg = this.store.getMessage(run.messageId);
+    // Past waits (and, for a branch's first step, its parallel step): one member's turn, or every branch of a parallel step.
+    const source = this.workflowSource(att);
+    const direct = source.joined;
+    const joined = direct ? stepOf(run.def, direct.stepKey) : undefined;
+    const from = source.from;
+    const blind = step.kind === 'review' && !!step.blind;
+    let previous: string | null = null;
+    if (joined) {
+      const zh = lang === 'zh';
+      const attempts = this.store.workflowAttempts(run.id);
+      const parts: string[] = [];
+      for (const b of joined.branches ?? []) {
+        const keys = new Set(b.steps.map((s) => s.key));
+        const last = [...attempts].reverse().find((a) => keys.has(a.stepKey) && a.agentId && a.messageId && a.createdAt >= direct!.createdAt);
+        const body = last ? await this.workflowPrevious(run, last, step, att, to, lang, blind) : null;
+        parts.push(zh ? `—— 分支「${b.name}」——` : `—— Branch "${b.name}" ——`, body ?? (zh ? '（这条分支没有成员回合）' : '(No member turn in this branch.)'));
+      }
+      previous = parts.join('\n\n');
+    } else if (from?.messageId) {
+      previous = await this.workflowPrevious(run, from, step, att, to, lang, blind);
+    } else {
+      // Nothing before it (an audit of work already there): where that work is, the chat's project folder, so members
+      // working in folders of their own read the same thing.
+      const dir = this.store.getRoom(run.roomId)?.projectDir ?? null;
+      if (dir) {
+        const zh = lang === 'zh';
+        const own = this.memberDir(to, run.roomId);
+        const same = own !== null && sameFolder(own, dir);
+        const git = await gitSnapshot(dir);
+        previous = [
+          zh
+            ? `群的项目目录：${dir}${same ? '（与你的工作目录相同）' : '（与你的工作目录不同：任务说的改动在这里，请到这里读取）'}`
+            : `The chat's project folder: ${dir}${same ? ' (your working folder)' : ' (not your working folder: the changes the task names are here; read them here)'}`,
+          ...(git
+            ? [
+                zh ? `Git：HEAD ${git.head}，当前状态：` : `Git: HEAD ${git.head}; state now:`,
+                '```',
+                git.status.trim() || (zh ? '（没有未提交的改动）' : '(no uncommitted changes)'),
+                ...(git.diffStat ? ['', git.diffStat.trim()] : []),
+                '```',
+              ]
+            : []),
+        ].join('\n');
+      }
+    }
+    // A fix goes on from the review that sent the work back; suggestions the user adopted come with it (from the review
+    // they were given in, also across waits, reviews and parallel steps in between).
+    const adoptedHere = !!att.adopt?.length && (!att.adoptFrom || att.adoptFrom === from?.id);
+    // The review (or the reviews of a deciding parallel step) that sent this step its work; one of them is told as one.
+    const raised = step.kind === 'task' && !adoptedHere ? this.workflowRaisedBy(att) : [];
+    const reviewFrom = raised.length === 1 ? raised[0] : undefined;
+    const adoptBy = step.kind === 'task' && att.adopt?.length ? (att.adoptFrom ? this.store.getWorkflowAttempt(att.adoptFrom) : from) : undefined;
+    const joinedReviews = raised.length > 1 ? raised : [];
+    const fixItems = reviewFrom || adoptBy || joinedReviews.length ? this.workflowFixItems(att) : null;
+    const fixFrom = reviewFrom ?? joinedReviews[0] ?? adoptBy;
+    const joinedReport: WorkflowVerdict | null = joinedReviews.length
+      ? {
+          verdict: 'needs_fix',
+          summary: joinedReviews
+            .map((r) => {
+              const own = this.workflowReport(r)?.verdict;
+              const v = (x: WorkflowVerdict['verdict']) => saidVerdict(x, lang);
+              const who =
+                lang === 'zh'
+                  ? r.verdictBy === 'user'
+                    ? `${own ? `自己报：${v(own)}；` : '没有报结论；'}用户在卡片上判定：${v(r.verdict!.verdict)}`
+                    : `自己报：${v(own ?? 'needs_fix')}`
+                  : r.verdictBy === 'user'
+                    ? `${own ? `own verdict: ${v(own)}; ` : 'no verdict of its own; '}the user decided on the card: ${v(r.verdict!.verdict)}`
+                    : `own verdict: ${v(own ?? 'needs_fix')}`;
+              const sum = this.workflowReport(r)?.summary ?? '';
+              return lang === 'zh' ? `＠${this.handleOf(r.agentId)}（${who}）：${sum}` : `＠${this.handleOf(r.agentId)} (${who}): ${sum}`;
+            })
+            .join('\n'),
+          findings: [],
+        }
+      : null;
+    // A review after a fix (or a parallel step of fixes) checks what it was to handle, with how each fixer answered,
+    // named by who raised the items (the reviews that found them, or who gave the adopted suggestions).
+    const fixedBy = step.kind === 'review' ? this.workflowFixedBy(att, blind, lang) : null;
+    const raisedLabel = fixedBy?.raisedBy ?? '';
+    const checklist =
+      fixedBy && raisedLabel
+        ? {
+            reviewer: raisedLabel,
+            adopted: fixedBy.adopted > 0 && fixedBy.adopted === fixedBy.items.length,
+            items: fixedBy.items.map((text, i) => ({ text, response: fixedBy.responses.get(i + 1) ?? null })),
+          }
+        : null;
+    // The step after this one: in a branch that ends here, the one after its parallel step (a review after parallel
+    // fixes asks each fixer for its brief too).
+    const enclosing = run.def.steps.find((x) => x.branches?.some((b) => b.steps.some((y) => y.key === step.key)));
+    const afterKey = step.kind === 'task' ? (step.next ?? (enclosing ? enclosing.next : null)) : null;
+    const next = afterKey ? stepOf(run.def, afterKey) : null;
+    const caps = this.registry.get(to.runtimeKind)?.describe().capabilities;
+    const teamTools = !!caps?.teamMcp && (this.teamBaseUrl !== null || to.runtimeKind === 'chat') && !this.isRestricted(to);
+    return buildStepPackage({
+      lang,
+      def: run.def,
+      step,
+      round: att.round,
+      task: taskMsg ? messageText(taskMsg, lang) : '',
+      taskSeq: taskMsg?.seq ?? 0,
+      attachments: taskMsg ? (taskMsg.attachments ?? []).map((a) => (this.files ? `${a.name} — ${this.files.pathFor(taskMsg.roomId, a.id, a.name)}` : a.name)) : [],
+      // The findings are the reviewer's, also when the user decided the review needs a fix.
+      fix:
+        fixFrom && fixItems
+          ? {
+              reviewer: joinedReviews.length ? joinedReviews.map((r) => `@${this.handleOf(r.agentId)}`).join('、') : `@${this.handleOf(fixFrom.agentId)}`,
+              // Several reviews: each one's own verdict and who decided it are in the summary lines.
+              decidedBy: reviewFrom ? (reviewFrom.verdictBy === 'user' ? 'user' : 'agent') : joinedReviews.length ? 'agent' : 'user',
+              decided: reviewFrom?.verdict?.verdict ?? (joinedReviews.length ? 'needs_fix' : null),
+              reported: reviewFrom ? this.workflowReport(reviewFrom) : joinedReport,
+              review: !!reviewFrom || joinedReviews.length > 0,
+              adoptedBy: adoptBy ? `@${this.handleOf(adoptBy.agentId)}` : '',
+              adopted: fixItems.adopted,
+              items: fixItems.items,
+              ruled: fixItems.ruled,
+              ruledAt: fixItems.ruledAt,
+            }
+          : null,
+      checklist,
+      previous,
+      brief: step.kind === 'review' && from && stepOf(run.def, from.stepKey).kind === 'task' ? this.workflowBriefOf(from) : null,
+      blind,
+      briefWanted: teamTools && next?.kind === 'review',
+      readOnly: att.readOnly,
+      // A restricted member has the read-only Team tools only: the user gives its verdict on the card.
+      teamTools,
+    });
+  }
+
+  /** A step message's delivery ended: records how, then moves the run on. */
+  private workflowDeliveryEnded(d: DeliveryInfo): void {
+    try {
+      this.settleWorkflowAttempt(d);
+    } catch (err) {
+      console.warn(`workflow not moved on: ${errorText(err)}`);
+    }
+  }
+
+  private settleWorkflowAttempt(d: DeliveryInfo): void {
+    const meta = this.store.getMessage(d.messageId)?.meta;
+    if (meta?.type !== 'workflowStep' || meta.toAgentId !== d.agentId) return;
+    const att = this.store.getWorkflowAttempt(meta.attemptId);
+    if (!att || att.state !== 'running') return;
+    const state: WorkflowAttemptState = d.state === 'completed' ? 'completed' : d.state === 'unknown' ? 'unknown' : d.state === 'interrupted' ? 'interrupted' : 'failed';
+    this.store.updateWorkflowAttempt(att.id, { state, endedAt: new Date().toISOString() });
+    this.publishWorkflow(att.runId);
+    this.workflowStep(att.runId);
+  }
+
+  /**
+   * At start: attempts whose step message ended while the app was down (or was written without its delivery) are
+   * settled, and every running run is moved on. An outcome the app does not know holds the run for the user.
+   */
+  private recoverWorkflows(): void {
+    for (const run of this.store.workflowRunsToRecover()) {
+      for (const att of this.store.workflowAttempts(run.id)) {
+        if (att.state !== 'running' || !att.messageId) continue;
+        const msg = this.store.getMessage(att.messageId);
+        const d = this.store.messageDeliveries(att.messageId).find((x) => x.agentId === att.agentId);
+        if (!d) {
+          const agent = this.store.getAgent(att.agentId);
+          if (msg && agent && !agent.deletedAt && this.store.isMember(run.roomId, agent.id)) this.deliver(msg, [agent], 'user', 0);
+          else this.store.updateWorkflowAttempt(att.id, { state: 'failed', endedAt: new Date().toISOString() });
+          continue;
+        }
+        if (isTerminal(d.state)) this.workflowDeliveryEnded(d);
+      }
+      this.publishWorkflow(run.id);
+      this.workflowStep(run.id);
+    }
+    // A run that ended while its card was being written (the card is updated after the run).
+    for (const runId of this.store.workflowRunIds()) {
+      const run = this.store.getWorkflowRun(runId)!;
+      const card = this.store.getMessage(run.messageId)?.meta;
+      if (card?.type === 'workflow' && JSON.stringify(card.run) !== JSON.stringify(this.workflowView(runId))) this.publishWorkflow(runId);
+    }
+  }
+
+  /** What the user does on the run card (see WorkflowAction). */
+  workflowAction(runId: string, req: WorkflowActionRequest): WorkflowRun {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run) throw new CoreError(404, L('找不到这个工作流', 'This workflow was not found'));
+    const stale = () => new CoreError(409, L('工作流的状态已经变化，请看卡片上的最新状态', 'The workflow has moved on; see the card for where it is now'));
+    const over = run.state === 'finished' || run.state === 'cancelled';
+    switch (req.action) {
+      case 'pause':
+        if (run.state !== 'running') throw stale();
+        this.store.updateWorkflowRun(runId, { state: 'paused' });
+        return this.publishWorkflow(runId);
+      case 'resume':
+        if (run.state !== 'paused') throw stale();
+        this.store.updateWorkflowRun(runId, { state: 'running' });
+        this.publishWorkflow(runId);
+        for (const a of this.store.workflowAttempts(runId)) {
+          const d = a.state === 'running' && a.messageId ? this.store.messageDeliveries(a.messageId).find((x) => x.agentId === a.agentId) : undefined;
+          if (d?.state === 'queued' && !this.lane(d.agentId, d.roomId).queue.some((x) => x.id === d.id)) this.enqueue(d);
+        }
+        this.workflowStep(runId);
+        return this.workflowView(runId);
+      case 'cancel': {
+        if (over) throw stale();
+        // A dispatched turn may finish. Cancel steps still awaiting dispatch, including those already in the queue.
+        const withdrawn: DeliveryInfo[] = [];
+        this.store.transaction(() => {
+          const endedAt = new Date().toISOString();
+          for (const attempt of this.store.workflowAttempts(runId)) {
+            // Not sent yet, or a parallel step waiting on its branches (no message of its own).
+            if (attempt.state === 'pending' || (attempt.state === 'running' && !attempt.messageId)) {
+              this.store.updateWorkflowAttempt(attempt.id, { state: 'skipped', endedAt });
+              continue;
+            }
+            if (attempt.state !== 'running' || !attempt.messageId) continue;
+            const delivery = this.store.messageDeliveries(attempt.messageId).find((d) => d.agentId === attempt.agentId);
+            if (!delivery || (delivery.state !== 'queued' && delivery.state !== 'held')) continue;
+            withdrawn.push(this.store.updateDelivery(delivery.id, {
+              state: 'interrupted',
+              error: L('工作流已取消，此步骤未派发', 'The workflow was cancelled before this step was dispatched'),
+              stamp: 'finished',
+            }));
+            this.store.updateWorkflowAttempt(attempt.id, { state: 'skipped', endedAt });
+          }
+          this.store.updateWorkflowRun(runId, { state: 'cancelled', hold: null, branches: [] });
+        });
+        for (const delivery of withdrawn) {
+          this.publishDelivery(delivery);
+          this.dropWithdrawn(delivery.agentId, delivery.roomId);
+        }
+        return this.publishWorkflow(runId);
+      }
+      case 'rebind':
+        return this.workflowRebind(run, req.role, req.agentId, req.bindingsRevision, stale);
+      case 'adopt': {
+        // Suggestions of a review sent to a new fix round, once the run has passed and ended.
+        const att = req.attemptId ? this.store.getWorkflowAttempt(req.attemptId) : undefined;
+        if (run.state !== 'finished' || !att || att.runId !== runId) throw stale();
+        const step = stepOf(run.def, att.stepKey);
+        const all = this.workflowReport(att)?.suggestions ?? [];
+        const picked = [...new Set(req.suggestions ?? [])].filter((i) => i < all.length && !att.adopted?.includes(i)).sort((x, y) => x - y);
+        // A branch's review: the branch has ended with its parallel step, so there is no line to send the fix on.
+        if (step.kind !== 'review' || !step.onNeedsFix || !picked.length || allSteps(run.def).find((x) => x.step.key === step.key)?.branch) throw stale();
+        this.workflowGo(runId, att, step.onNeedsFix, true, {
+          adopt: picked,
+          adoptFrom: att.id,
+          first: () => {
+            this.store.updateWorkflowAttempt(att.id, { adopted: [...(att.adopted ?? []), ...picked].sort((x, y) => x - y) });
+            this.store.updateWorkflowRun(runId, { state: 'running', hold: null });
+          },
+        });
+        return this.workflowView(runId);
+      }
+    }
+    // The rest answer the hold the card showed.
+    const line = req.attemptId && !over ? this.workflowLine(run, req.attemptId) : undefined;
+    if (!line?.hold || line.hold.attemptId !== req.attemptId || line.hold.reason !== req.reason) throw stale();
+    const att = this.store.getWorkflowAttempt(line.attemptId)!;
+    const step = stepOf(run.def, att.stepKey);
+    const reason = line.hold.reason;
+    if (req.action === 'approve') {
+      if (att.state !== 'pending' || !['approval', 'roundLimit', 'turnLimit', 'member', 'wait'].includes(reason)) throw stale();
+      if (req.unlimited) {
+        if (reason !== 'roundLimit' && reason !== 'turnLimit') throw stale();
+        return this.workflowLiftLimit(runId, reason);
+      }
+      if (step.kind === 'wait') {
+        const next = this.workflowGate(run, step, att.round, '', reason);
+        if (next) {
+          this.setWorkflowLine(runId, line.branch, { hold: { reason: next, attemptId: att.id } });
+          return this.publishWorkflow(runId);
+        }
+        // The user goes on: the wait is done, with the step after it.
+        this.workflowWaitDone(runId, att.id, true);
+        return this.workflowView(runId);
+      }
+      if (step.kind === 'parallel') {
+        // Let past the round limit: the branches start now.
+        this.setWorkflowLine(runId, null, { hold: null });
+        this.workflowFork(runId, this.store.getWorkflowAttempt(att.fromAttemptId ?? '') ?? null, step, att.round, undefined, att);
+        return this.workflowView(runId);
+      }
+      if (reason === 'turnLimit' && req.turns) {
+        // Once per allowance the card showed: a repeated request (the same hold can come back) adds nothing. The run's
+        // allowance goes up whichever line it is asked from; each line then goes through its own checks (member…).
+        if (req.expectedTurnsAllowed !== run.def.maxTurns + run.extraTurns) throw stale();
+        return this.workflowMoreTurns(runId, req.turns);
+      }
+      const agent = this.store.getAgent(att.agentId);
+      if (!agent || agent.deletedAt || !this.store.isMember(run.roomId, agent.id)) {
+        throw new CoreError(409, L('@{handle} 已不在本群', '@{handle} is no longer in this chat', { handle: this.handleOf(att.agentId) }));
+      }
+      // What the user lets through is kept on the attempt: a later hold of it does not ask again.
+      const let_ = reason === 'turnLimit' ? { pastTurnLimit: true } : reason === 'approval' ? { confirmed: true } : {};
+      const next = this.workflowGate(run, step, att.round, att.agentId, reason, { ...att, ...let_ });
+      this.store.transaction(() => {
+        if (Object.keys(let_).length) this.store.updateWorkflowAttempt(att.id, let_);
+        // One turn more for this attempt, counted in the allowance: other lines cannot take it, whatever goes out first
+        // (none needed once the turn limit is lifted for this run).
+        const cur = this.store.getWorkflowRun(runId)!;
+        if (reason === 'turnLimit' && !cur.noTurnLimit) {
+          const allowed = Math.max(cur.def.maxTurns + cur.extraTurns, cur.turnsUsed + this.workflowReserved(runId, att.id)) + 1;
+          this.store.updateWorkflowRun(runId, { extraTurns: allowed - cur.def.maxTurns });
+        }
+        this.setWorkflowLine(runId, line.branch, { hold: next ? { reason: next, attemptId: att.id } : null });
+      });
+      this.publishWorkflow(runId);
+      if (!next) void this.sendWorkflowAttempt(att.id);
+      return this.workflowView(runId);
+    }
+    if (reason === 'dispute') {
+      if (req.action !== 'accept' || step.kind !== 'review' || !att.disputes?.length || att.ruling) throw stale();
+      // The user's ruling, given for every disputed item: the ones to have fixed go to the fix with the review's own
+      // findings; the rest are dropped.
+      if (!req.fix || req.fix.some((n) => !att.disputes!.some((d) => d.item === n))) {
+        throw new CoreError(400, L('请对每一条分歧选择按审计修或不修', 'Choose for each disputed item whether to fix it'));
+      }
+      const ruling = [...new Set(req.fix)].sort((x, y) => x - y);
+      const fix = this.workflowNeedsFix({ ...att, ruling });
+      this.workflowGo(runId, att, fix ? (step.onNeedsFix ?? null) : (step.onPass ?? null), fix, {
+        first: () => {
+          this.store.updateWorkflowAttempt(att.id, { ruling });
+          this.setWorkflowLine(runId, line.branch, { hold: null });
+        },
+      });
+      return this.workflowView(runId);
+    }
+    if (att.state === 'pending' || att.state === 'running' || !['outcome', 'noVerdict', 'blocked', 'needsFix'].includes(reason)) throw stale();
+    if (req.action === 'retry') {
+      const id = randomUUID();
+      // The member the role is bound to now (the user may have given the role to another member meanwhile).
+      const agentId = run.bindings[step.role] ?? att.agentId;
+      const agent = this.store.getAgent(agentId);
+      if (!agent || agent.deletedAt || !this.store.isMember(run.roomId, agent.id)) {
+        throw new CoreError(409, L('@{handle} 已不在本群', '@{handle} is no longer in this chat', { handle: this.handleOf(agentId) }));
+      }
+      const n = this.store.workflowAttempts(runId).filter((a) => a.stepKey === att.stepKey && a.round === att.round).length + 1;
+      const overTurns = this.turnsOver(run, run.turnsUsed);
+      this.store.transaction(() => {
+        this.store.insertWorkflowAttempt({ id, runId, stepKey: att.stepKey, round: att.round, n, agentId, readOnly: this.stepReadOnly(step, agent), fromAttemptId: att.fromAttemptId });
+        // The same step again: a fix of adopted suggestions makes the same ones.
+        if (att.adopt?.length) this.store.updateWorkflowAttempt(id, { adopt: att.adopt, ...(att.adoptFrom ? { adoptFrom: att.adoptFrom } : {}) });
+        this.setWorkflowLine(runId, line.branch, { attemptId: id, hold: overTurns ? { reason: 'turnLimit', attemptId: id } : null });
+      });
+      this.publishWorkflow(runId);
+      if (!overTurns) void this.sendWorkflowAttempt(id);
+      return this.workflowView(runId);
+    }
+    if (req.action !== 'accept') throw new CoreError(400, 'unknown action');
+    // Counted as done by the user: a review needs a verdict (the user's, else the one the member reported).
+    if (step.kind === 'review') {
+      const verdict = req.verdict ?? (att.verdict?.verdict === 'pass' || att.verdict?.verdict === 'needs_fix' ? att.verdict.verdict : undefined);
+      if (!verdict) throw new CoreError(400, L('请选择算通过还是算需修复', 'Choose whether it counts as passed or as needing a fix'));
+      // The decision is the user's (the run held for it); what the member said stays in `reported`.
+      const decided: WorkflowAttemptRecord = { ...att, verdict: { verdict, summary: '', findings: [] }, verdictBy: 'user' };
+      // Disputed points the member still held are ruled on next, item by item.
+      const disputes = att.ruling ? [] : this.workflowDisputes(decided);
+      if (disputes.length) {
+        this.store.transaction(() => {
+          this.store.updateWorkflowAttempt(att.id, { verdict: decided.verdict, verdictBy: 'user', disputes });
+          this.setWorkflowLine(runId, line.branch, { hold: { reason: 'dispute', attemptId: att.id } });
+        });
+        return this.publishWorkflow(runId);
+      }
+      this.workflowGo(runId, decided, verdict === 'pass' ? (step.onPass ?? null) : (step.onNeedsFix ?? null), verdict === 'needs_fix', {
+        first: () => {
+          this.store.updateWorkflowAttempt(att.id, { verdict: decided.verdict, verdictBy: 'user' });
+          this.setWorkflowLine(runId, line.branch, { hold: null });
+        },
+      });
+      return this.workflowView(runId);
+    }
+    this.workflowGo(runId, att, step.next ?? null, false, { first: () => this.setWorkflowLine(runId, line.branch, { hold: null }) });
+    return this.workflowView(runId);
+  }
+
+  /**
+   * The user lets a run take `turns` more turns from now: every line held at the turn limit goes on (each through its
+   * next check: member, approval).
+   */
+  private workflowMoreTurns(runId: string, turns: number): WorkflowRun {
+    const run = this.store.getWorkflowRun(runId)!;
+    const allowed = Math.max(run.def.maxTurns + run.extraTurns, run.turnsUsed + this.workflowReserved(runId)) + turns;
+    const extraTurns = allowed - run.def.maxTurns;
+    const after = { ...run, extraTurns };
+    const go: string[] = [];
+    this.store.transaction(() => {
+      this.store.updateWorkflowRun(runId, { extraTurns });
+      for (const line of this.workflowLines(after)) {
+        if (line.hold?.reason !== 'turnLimit') continue;
+        const att = this.store.getWorkflowAttempt(line.attemptId)!;
+        const next = this.workflowGate(this.store.getWorkflowRun(runId)!, stepOf(run.def, att.stepKey), att.round, att.agentId, 'roundLimit', att);
+        this.setWorkflowLine(runId, line.branch, { hold: next ? { reason: next, attemptId: att.id } : null });
+        if (!next) go.push(att.id);
+      }
+    });
+    this.publishWorkflow(runId);
+    for (const id of go) void this.sendWorkflowAttempt(id);
+    return this.workflowView(runId);
+  }
+
+  /**
+   * "No limit this time" on the card (#18209): this run goes past the repair round limit or the turn limit from now on
+   * (the template keeps its own), and every line held at it goes on through its other checks.
+   */
+  private workflowLiftLimit(runId: string, reason: 'roundLimit' | 'turnLimit'): WorkflowRun {
+    this.store.updateWorkflowRun(runId, reason === 'roundLimit' ? { noRoundLimit: true } : { noTurnLimit: true });
+    for (const line of this.workflowLines(this.store.getWorkflowRun(runId)!)) {
+      if (line.hold?.reason !== reason) continue;
+      try {
+        this.workflowAction(runId, { action: 'approve', attemptId: line.hold.attemptId, reason });
+      } catch (e) {
+        // A line that moved on meanwhile (another one going on changed it): nothing more to let through there.
+        if (!(e instanceof CoreError && e.status === 409)) throw e;
+      }
+    }
+    return this.publishWorkflow(runId);
+  }
+
+  /** Turns already given to attempts the user let past the turn limit that have not gone out yet (`except`: not this one). */
+  private workflowReserved(runId: string, except?: string): number {
+    return this.store.workflowAttempts(runId).filter((a) => a.state === 'pending' && a.pastTurnLimit && a.id !== except).length;
+  }
+
+  /**
+   * Gives a role to another member of the chat from now on: steps not sent yet go to it (a step held because its member
+   * left goes on), later ones and retries too. A step running now stays with its member.
+   */
+  private workflowRebind(run: WorkflowRunRecord, roleKey: string | undefined, agentId: string | undefined, revision: number | undefined, stale: () => CoreError): WorkflowRun {
+    // Answers the roles the card showed: a request made before another rebind is stale.
+    if ((run.state !== 'running' && run.state !== 'paused') || revision !== run.bindingsRevision) throw stale();
+    const role = run.def.roles.find((r) => r.key === roleKey);
+    if (!role) throw new CoreError(400, L('没有这个角色', 'There is no such role'));
+    const agent = agentId ? this.store.getAgent(agentId) : undefined;
+    if (!agent || agent.deletedAt || !this.store.isMember(run.roomId, agent.id)) {
+      throw new CoreError(400, L('「{role}」需要选一位本群成员', 'Pick a member of this chat for “{role}”', { role: role.name }));
+    }
+    const peers = independentReviewRoles(run.def).filter((g) => g.includes(role.key)).flatMap((g) => g.filter((r) => r !== role.key));
+    const fork = run.attemptId && stepOf(run.def, run.stepKey).kind === 'parallel' ? this.store.getWorkflowAttempt(run.attemptId) : undefined;
+    const peerSteps = new Set(allSteps(run.def).filter(({ step }) => peers.includes(step.role) && step.kind === 'review').map(({ step }) => step.key));
+    const reviewedThisRound = !!fork && this.store.workflowAttempts(run.id).some((a) =>
+      peerSteps.has(a.stepKey) && a.createdAt >= fork.createdAt && a.agentId === agent.id && a.messageId && a.state !== 'pending' && a.state !== 'skipped');
+    if (peers.some((r) => run.bindings[r] === agent.id) || reviewedThisRound) {
+      throw new CoreError(400, L('同时进行的几份审计需要由不同的成员担任', 'The audits made at once need different members'));
+    }
+    // The same checks as when a run starts.
+    for (const { step } of allSteps(run.def)) {
+      if (step.kind !== 'review' || step.role !== role.key) continue;
+      const reason = (step.readOnly === 'required' ? readOnlyReason(agent) : null) ?? (step.blind ? blindReason(agent) : null);
+      if (reason) throw new CoreError(409, reason);
+    }
+    if (run.bindings[role.key] === agent.id) return this.workflowView(run.id);
+    const go: string[] = [];
+    const withdrawn: DeliveryInfo[] = [];
+    this.store.transaction(() => {
+      const after = this.store.updateWorkflowRun(run.id, {
+        bindings: { ...run.bindings, [role.key]: agent.id },
+        startBindings: run.startBindings ?? run.bindings,
+        bindingsAt: new Date().toISOString(),
+        bindingsRevision: run.bindingsRevision + 1,
+      });
+      for (const line of this.workflowLines(after)) {
+        const att = this.store.getWorkflowAttempt(line.attemptId)!;
+        const step = stepOf(run.def, att.stepKey);
+        if (step.role !== role.key) continue;
+        // Sent but still waiting in its member's queue (not given to the runtime): taken back and sent to the new one.
+        if (att.state === 'running' && att.messageId) {
+          const d = this.store.messageDeliveries(att.messageId).find((x) => x.agentId === att.agentId);
+          if (!d || (d.state !== 'queued' && d.state !== 'held')) continue;
+          withdrawn.push(
+            this.store.updateDelivery(d.id, {
+              state: 'interrupted',
+              error: L('这一步已交给其他成员，此回合未派发', 'This step was given to another member before it was dispatched'),
+              stamp: 'finished',
+            }),
+          );
+          this.store.updateWorkflowAttempt(att.id, { state: 'skipped', endedAt: new Date().toISOString() });
+          const id = randomUUID();
+          const n = this.store.workflowAttempts(run.id).filter((a) => a.stepKey === att.stepKey && a.round === att.round).length + 1;
+          this.store.insertWorkflowAttempt({ id, runId: run.id, stepKey: att.stepKey, round: att.round, n, agentId: agent.id, readOnly: this.stepReadOnly(step, agent), fromAttemptId: att.fromAttemptId });
+          const carry = { ...(att.adopt?.length ? { adopt: att.adopt } : {}), ...(att.adoptFrom ? { adoptFrom: att.adoptFrom } : {}), ...(att.confirmed ? { confirmed: true } : {}), ...(att.pastTurnLimit ? { pastTurnLimit: true } : {}) };
+          if (Object.keys(carry).length) this.store.updateWorkflowAttempt(id, carry);
+          // Its turn never ran: it is not counted.
+          const cur = this.store.getWorkflowRun(run.id)!;
+          this.store.updateWorkflowRun(run.id, { turnsUsed: Math.max(0, cur.turnsUsed - 1) });
+          this.setWorkflowLine(run.id, line.branch, { attemptId: id, hold: null });
+          go.push(id);
+          continue;
+        }
+        if (att.state !== 'pending') continue;
+        const moved = this.store.updateWorkflowAttempt(att.id, { agentId: agent.id, readOnly: this.stepReadOnly(step, agent) });
+        // Held because its member had left: it goes on with the new one (past the checks it had passed already).
+        if (line.hold?.reason !== 'member') continue;
+        const next = this.workflowGate(after, step, att.round, agent.id, 'turnLimit', moved);
+        this.setWorkflowLine(run.id, line.branch, { hold: next ? { reason: next, attemptId: att.id } : null });
+        if (!next) go.push(att.id);
+      }
+    });
+    for (const d of withdrawn) {
+      this.publishDelivery(d);
+      this.dropWithdrawn(d.agentId, d.roomId);
+    }
+    this.publishWorkflow(run.id);
+    if (run.state === 'running') for (const id of go) void this.sendWorkflowAttempt(id);
+    return this.workflowView(run.id);
+  }
+
+  /** The workflow attempt of this kind of step the member's running turn in this chat is answering. */
+  private turnWorkflowAttempt(id: TeamIdentity, kind: WorkflowStepDef['kind']): { att: WorkflowAttemptRecord; step: WorkflowStepDef } | undefined {
+    const st = this.lanesOf(id.agentId).find((l) => l.roomId === id.roomId);
+    const inTurn = st?.current ? new Set(st.turnMessages) : new Set<string>();
+    let found: { att: WorkflowAttemptRecord; step: WorkflowStepDef } | undefined;
+    for (const messageId of inTurn) {
+      const meta = this.store.getMessage(messageId)?.meta;
+      if (meta?.type !== 'workflowStep' || meta.toAgentId !== id.agentId) continue;
+      const a = this.store.getWorkflowAttempt(meta.attemptId);
+      const run = a && this.store.getWorkflowRun(a.runId);
+      const step = run && stepOf(run.def, a.stepKey);
+      if (a?.state === 'running' && step?.kind === kind) found = { att: a, step };
+    }
+    return found;
+  }
+
+  /**
+   * `workflow_brief`: what the member of a build or fix step leaves for the review after it. Kept on the attempt; a
+   * later call in the same turn replaces it.
+   */
+  teamWorkflowBrief(id: TeamIdentity, args: Partial<WorkflowBrief>) {
+    this.assertTeamMember(id);
+    this.assertTeamWritable(id);
+    const att = this.turnWorkflowAttempt(id, 'task')?.att;
+    if (!att) {
+      throw new CoreError(
+        409,
+        L('你当前的回合不是工作流的实现或修复步骤，无法提交审计说明', 'The turn you are running is not a workflow build or fix step; there is no brief to leave'),
+      );
+    }
+    const given = cleanBrief(args);
+    // A later call in the same turn adds to the brief: parts it leaves empty stay, answers are kept by item (a long list
+    // can be answered in several calls; a later answer to an item replaces the earlier one).
+    const prev = att.brief ?? null;
+    const answers = new Map((prev?.responses ?? []).map((r) => [r.item, r]));
+    for (const r of given.responses ?? []) answers.set(r.item, r);
+    const responses = [...answers.values()].sort((x, y) => x.item - y.item);
+    const brief: WorkflowBrief = {
+      scope: given.scope || prev?.scope || '',
+      verify: given.verify || prev?.verify || '',
+      intent: given.intent || prev?.intent || '',
+      gaps: given.gaps || prev?.gaps || '',
+      design: given.design || prev?.design || '',
+      ...(responses.length ? { responses } : {}),
+    };
+    // Nothing in it: not kept (a member may call it where no brief was asked for).
+    if (!brief.scope && !brief.verify && !brief.intent && !brief.gaps && !brief.design && !brief.responses?.length) {
+      return { recorded: false, step: att.stepKey, note: renderNotice(L('审计说明是空的，没有记录', 'The brief is empty; nothing was recorded'), this.languageOf(id.agentId, id.roomId)) };
+    }
+    this.store.updateWorkflowAttempt(att.id, { brief });
+    this.publishWorkflow(att.runId);
+    // A fix that has not answered its items yet is reminded in the same turn (the review needs a stance per item).
+    const items = this.workflowFixItems(att).items.length;
+    const answered = new Set((brief.responses ?? []).map((r) => r.item));
+    const missing = Array.from({ length: items }, (_, i) => i + 1).filter((n) => !answered.has(n));
+    if (missing.length) {
+      return {
+        recorded: true,
+        step: att.stepKey,
+        note: renderNotice(L(
+          '还没有在 responses 里回应第 {items} 条（fixed / disputed / partial，写明依据）；请再调用一次 workflow_brief 补上：回应按编号合并，同一编号以最后一次为准',
+          'Items {items} have no answer in responses yet (fixed / disputed / partial, with grounds); call workflow_brief again with them: answers are merged by item, the last answer to an item counts',
+          { items: missing.join(', ') },
+        ), this.languageOf(id.agentId, id.roomId)),
+      };
+    }
+    return { recorded: true, step: att.stepKey };
+  }
+
+  /**
+   * `workflow_result`: the verdict of the review step the member is answering in the turn it is running. Kept on the
+   * attempt; the run goes on by it only once that turn has ended normally.
+   */
+  teamWorkflowResult(
+    id: TeamIdentity,
+    args: { verdict: WorkflowVerdict['verdict']; summary: string; findings?: string[]; suggestions?: string[]; upheld?: { item: number; reason: string }[] },
+  ) {
+    this.assertTeamMember(id);
+    this.assertTeamWritable(id);
+    const att = this.turnWorkflowAttempt(id, 'review')?.att;
+    if (!att) {
+      throw new CoreError(
+        409,
+        L('你当前的回合不是工作流的复核步骤，无法提交结论', 'The turn you are running is not a workflow review step; there is no verdict to give'),
+      );
+    }
+    const verdict = cleanVerdict(args);
+    // `upheld` is only for points the fixer disputed: one it says it fixed but is not, goes in findings.
+    const contested = this.workflowContested(att);
+    const stray = (verdict.upheld ?? []).filter((u) => !contested.includes(u.item)).map((u) => u.item);
+    if (stray.length) {
+      throw new CoreError(
+        400,
+        contested.length
+          ? L(
+              'upheld 只能填修复者标为不同意或部分处理的条目（{ok}），第 {bad} 条不是；仍有问题的请写进 findings',
+              'upheld names only items the fixer disputed or did in part ({ok}); {bad} is not one: put a problem that remains in findings',
+              { ok: contested.join(', '), bad: stray.join(', ') },
+            )
+          : L(
+              '这一步没有修复者提出异议的条目，upheld 应留空；问题请写进 findings',
+              'No item of this step was disputed by the fixer: leave upheld empty and put problems in findings',
+            ),
+      );
+    }
+    // A needs_fix needs a problem to fix (design suggestions are not one).
+    if (verdict.verdict === 'needs_fix' && !verdict.findings.length && !verdict.upheld?.length) {
+      throw new CoreError(
+        400,
+        L(
+          'needs_fix 需要在 findings 里列出具体问题（或在 upheld 里列出仍坚持的条目）；只有设计意见或没有问题时请报 pass',
+          'A needs_fix lists the problems in findings (or the points still held in upheld); report pass when there are only design suggestions or nothing to fix',
+        ),
+      );
+    }
+    this.store.updateWorkflowAttempt(att.id, { verdict, verdictBy: 'agent', reported: verdict });
+    this.publishWorkflow(att.runId);
+    return { recorded: true, verdict: verdict.verdict, step: att.stepKey };
+  }
+
+  // ---- handoff (DETAILED_DESIGN §16) ----
+
+  /** The member reply a handoff starts from, the turn it belongs to and the request(s) that turn answered. */
+  private handoffSource(roomId: string, sourceMessageId: string, depth = 0, removed = false): HandoffSource {
+    const msg = this.store.getMessage(sourceMessageId);
+    if (!msg || msg.roomId !== roomId || msg.senderKind !== 'agent') {
+      throw new CoreError(404, L('找不到要交接的成员回复', 'The member reply to hand off was not found'));
+    }
+    const from = this.store.getAgent(msg.senderId);
+    // A workflow step goes on from a finished turn also when its member was removed since (`removed`).
+    if (!from || (from.deletedAt && !removed)) throw new CoreError(409, L('这条回复的成员已被删除', 'The member of this reply was deleted'));
+    const turn = msg.replyTo ? this.store.turnMessages(roomId, from.id, msg.replyTo) : [msg];
+    const answered = turn.length ? this.store.deliveriesAnsweredBy(turn[0]!.id).filter((d) => d.agentId === from.id) : [];
+    const seen = new Set<string>();
+    const triggers: Message[] = [];
+    const add = (m: Message | undefined) => {
+      if (!m || seen.has(m.id) || m.roomId !== roomId || m.meta?.type === 'withdrawn') return;
+      seen.add(m.id);
+      triggers.push(m);
+    };
+    for (const d of answered) add(this.store.getMessage(d.messageId));
+    if (msg.replyTo) add(this.store.getMessage(msg.replyTo));
+    // A request relayed by another member: up the reply chain to the user's message it answered (3 steps at most).
+    let up: Message | undefined = [...triggers].sort((a, b) => a.seq - b.seq)[0];
+    for (let i = 0; i < 3 && up?.senderKind === 'agent' && up.replyTo; i++) {
+      const prev: Message | undefined = this.store.getMessage(up.replyTo);
+      add(prev);
+      up = prev;
+    }
+    return { msg, from, triggers: this.withEarlierRequests(roomId, triggers, depth), turn, outcome: turnOutcome(answered.map((d) => d.state), msg.status) };
+  }
+
+  /** The requests behind a handoff's source: a member reply's turn, or the task of a plan-limit notice. */
+  private handoffRequests(roomId: string, sourceMessageId: string, depth: number): Message[] {
+    const m = this.store.getMessage(sourceMessageId);
+    const quota = m?.meta?.type === 'notice' ? m.meta.quota : undefined;
+    if (!quota) return this.handoffSource(roomId, sourceMessageId, depth).triggers;
+    return this.withEarlierRequests(roomId, quota.sourceIds.map((id) => this.store.getMessage(id)).filter((x): x is Message => !!x), depth);
+  }
+
+  /** Requests plus, for a handoff among them, the requests the handed-off turn had (a chain of 3 at most), oldest first. */
+  private withEarlierRequests(roomId: string, requests: Message[], depth: number): Message[] {
+    const seen = new Set(requests.map((m) => m.id));
+    const out = [...requests];
+    for (const t of requests) {
+      // A workflow step's text is its prompt: the task is the run's message.
+      if (t.meta?.type === 'workflowStep') {
+        const task = this.store.getMessage(this.store.getWorkflowRun(t.meta.runId)?.messageId ?? '');
+        if (task && task.roomId === roomId && !seen.has(task.id)) {
+          seen.add(task.id);
+          out.push(task);
+        }
+        continue;
+      }
+      if (t.meta?.type !== 'handoff' || depth >= 3) continue;
+      let prev: Message[] = [];
+      try {
+        prev = this.handoffRequests(roomId, t.meta.sourceMessageId, depth + 1);
+      } catch {
+        // That reply is gone: the handoff message itself is what is left.
+      }
+      for (const p of prev) {
+        if (seen.has(p.id) || p.roomId !== roomId || p.meta?.type === 'withdrawn') continue;
+        seen.add(p.id);
+        out.push(p);
+      }
+    }
+    return out.sort((a, b) => a.seq - b.seq);
+  }
+
+  private handoffTarget(roomId: string, from: Agent, toAgentId: string): Agent {
+    const to = this.store.getAgent(toAgentId);
+    if (!to || to.deletedAt || to.id === from.id || !this.store.isMember(roomId, to.id)) {
+      throw new CoreError(400, N('err.quotaHandoffTarget'));
+    }
+    return to;
+  }
+
+  /** The folder a member works in in this chat (an API member: the chat's project folder). */
+  private memberDir(agent: Agent, roomId: string): string | null {
+    const a = this.inRoom(agent, roomId);
+    if (a.workspace) return a.workspace;
+    return a.runtimeKind === 'chat' ? (this.store.getRoom(roomId)?.projectDir ?? null) : null;
+  }
+
+  /** The folder the source turn ran in (recorded on its messages), else the member's folder now. */
+  /** The folder the source turn ran in, as recorded on its output; undefined when nothing recorded it (older messages). */
+  private sourceDir(src: HandoffSource): string | null | undefined {
+    const quota = src.msg.meta?.type === 'notice' ? src.msg.meta.quota : undefined;
+    if (quota?.cwd !== undefined) return quota.cwd;
+    for (const m of [...src.turn, src.msg].reverse()) {
+      const cwd = m.meta?.type === 'chat' || m.meta?.type === 'activity' || m.meta?.type === 'notice' ? m.meta.cwd : undefined;
+      if (cwd !== undefined) return cwd;
+    }
+    return undefined;
+  }
+
+  /** The member is running (or about to run) a turn in this chat. */
+  private turnRunningIn(agentId: string, roomId: string): boolean {
+    return this.lanesOf(agentId).some((st) => st.roomId === roomId && st.active);
+  }
+
+  private async handoffPackage(src: HandoffSource, to: Agent, mode: HandoffMode, readOnly: boolean): Promise<string> {
+    const roomId = src.msg.roomId;
+    const lang = this.languageOf(to.id, roomId);
+    const dir = this.sourceDir(src);
+    const fromWorkspace = dir ?? null;
+    return buildHandoffPackage({
+      lang,
+      mode,
+      readOnly,
+      from: src.from,
+      to,
+      seq: src.msg.seq,
+      outcome: src.outcome,
+      triggers: src.triggers,
+      turn: src.turn,
+      fromWorkspace,
+      ...(dir === undefined ? { fromWorkspaceUnknown: true } : {}),
+      toWorkspace: this.memberDir(to, roomId),
+      git: await gitSnapshot(fromWorkspace),
+      text: (m) => messageText(m, lang),
+      label: (m) => senderLabel(m, (id) => this.store.getAgent(id), lang),
+      attachments: (m) => (m.attachments ?? []).map((a) => (this.files ? `${a.name} — ${this.files.pathFor(m.roomId, a.id, a.name)}` : a.name)),
+    });
+  }
+
+  /** What a handoff would send now (the preview in the handoff block). */
+  async handoffPreview(req: HandoffPreviewRequest): Promise<HandoffPreview> {
+    const msg = this.store.getMessage(req.sourceMessageId);
+    if (!msg) throw new CoreError(404, L('找不到要交接的成员回复', 'The member reply to hand off was not found'));
+    const src = this.handoffSource(msg.roomId, msg.id);
+    const to = this.handoffTarget(msg.roomId, src.from, req.toAgentId);
+    const reason = readOnlyReason(to);
+    const pkg = await this.handoffPackage(src, to, req.mode, req.mode === 'review' && !reason && req.readOnly !== false);
+    return {
+      fromAgentId: src.from.id,
+      package: pkg,
+      snapshot: packageSnapshot(pkg),
+      sourceBusy: this.turnRunningIn(src.from.id, msg.roomId),
+      readOnlyAvailable: !reason,
+      readOnlyReason: reason,
+      fromWorkspace: this.sourceDir(src) ?? null,
+      toWorkspace: this.memberDir(to, msg.roomId),
+    };
+  }
+
+  /**
+   * Sends a handoff message, only to the member picked for it. While the source member works in this chat it is held
+   * until that turn ends (`stop`: the turn is asked to stop first); the package is built when it is sent.
+   */
+  async sendHandoff(roomId: string, body: string, clientMessageId: string, attachmentIds: string[], req: HandoffRequest): Promise<Message> {
+    if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
+    const existing = clientMessageId ? this.store.findByClientMessageId(roomId, clientMessageId) : undefined;
+    if (existing) return existing;
+    const src = this.handoffSource(roomId, req.sourceMessageId);
+    const to = this.handoffTarget(roomId, src.from, req.toAgentId);
+    const readOnly = req.mode === 'review' && !!req.readOnly;
+    const reason = readOnly ? readOnlyReason(to) : null;
+    if (reason) throw new CoreError(409, reason);
+    const whenBusy: HandoffWhenBusy = req.whenBusy === 'stop' ? 'stop' : 'wait';
+    const text = body.trim() ? body : `@${to.handle}`;
+    const busy = this.turnRunningIn(src.from.id, roomId);
+    const pkg = busy ? null : await this.handoffPackage(src, to, req.mode, readOnly);
+    // The source turn has ended and what would be sent is not what the user saw (e.g. its Git state changed).
+    if (pkg !== null && req.snapshot && packageSnapshot(pkg) !== req.snapshot) throw new CoreError(409, N('err.handoffChanged'));
+    // The app stopped during the source turn: as after a restart, sent only when the user says so ("Send anyway").
+    const confirm = src.outcome === 'unknown';
+    const meta: HandoffMeta = {
+      type: 'handoff',
+      fromAgentId: src.from.id,
+      toAgentId: to.id,
+      sourceMessageId: src.msg.id,
+      mode: req.mode,
+      whenBusy,
+      readOnly,
+      state: confirm ? 'confirm' : busy ? 'waiting' : 'sent',
+      package: confirm ? null : pkg,
+    };
+    const { message } = this.sendUserMessage(roomId, text, clientMessageId, attachmentIds, false, undefined, [], { meta, to, hold: busy || confirm });
+    if (busy && message.meta?.type === 'handoff' && message.meta.state === 'waiting') {
+      if (whenBusy === 'stop') this.interruptAgent(src.from.id, roomId);
+      if (!this.turnRunningIn(src.from.id, roomId)) void this.releaseHandoffs(src.from.id, roomId);
+    }
+    return message;
+  }
+
+  /** Sends the handoffs that waited for this member's turn in this chat to end (every member / chat when null). */
+  private async releaseHandoffs(agentId: string | null, roomId: string | null): Promise<void> {
+    if (!this.started) return;
+    for (const m of this.store.heldHandoffs(roomId)) {
+      const meta = m.meta as HandoffMeta;
+      if (meta.state !== 'waiting' || (agentId !== null && meta.fromAgentId !== agentId) || this.turnRunningIn(meta.fromAgentId, m.roomId)) continue;
+      await this.sendHeldHandoff(m.id).catch((err) => console.warn(`could not send a handoff: ${errorText(err)}`));
+    }
+  }
+
+  private readonly releasingHandoffs = new Set<string>();
+
+  private async sendHeldHandoff(messageId: string): Promise<Message | null> {
+    if (this.releasingHandoffs.has(messageId)) return null;
+    this.releasingHandoffs.add(messageId);
+    try {
+      const m = this.store.getMessage(messageId);
+      if (m?.meta?.type !== 'handoff' || m.meta.state === 'sent') return null;
+      const meta = m.meta;
+      const to = this.store.getAgent(meta.toAgentId);
+      let pkg: string;
+      try {
+        if (!to) throw new Error('receiver gone');
+        pkg = await this.handoffPackage(this.handoffSource(m.roomId, meta.sourceMessageId), to, meta.mode, meta.readOnly);
+      } catch {
+        pkg = renderNotice(
+          L('（原成员的回合记录已不在，无法整理交接内容）', '(The source member’s turn is no longer recorded; nothing could be gathered.)'),
+          this.languageOf(meta.toAgentId, m.roomId),
+        );
+      }
+      // Withdrawn (or sent) while the package was built.
+      const cur = this.store.getMessage(messageId);
+      const held = this.store.messageDeliveries(messageId).filter((d) => d.state === 'held');
+      if (cur?.meta?.type !== 'handoff' || cur.meta.state === 'sent' || !held.length) return null;
+      // One write: a crash in between must not leave a "sent" handoff whose delivery is still held.
+      const curMeta = cur.meta;
+      const { updated, queued } = this.store.transaction(() => ({
+        updated: this.store.updateMessage(messageId, { meta: { ...curMeta, state: 'sent', package: pkg } }),
+        queued: held.map((d) => this.store.updateDelivery(d.id, { state: 'queued' })),
+      }));
+      this.bus.publish({ type: 'message.updated', message: updated });
+      for (const q of queued) {
+        this.publishDelivery(q);
+        this.enqueue(q);
+      }
+      return updated;
+    } finally {
+      this.releasingHandoffs.delete(messageId);
+    }
+  }
+
+  /** "Send anyway" on a handoff whose source turn's outcome is unknown (the app stopped during it). */
+  async releaseHandoff(messageId: string): Promise<Message> {
+    const m = this.store.getMessage(messageId);
+    if (m?.meta?.type !== 'handoff') throw new CoreError(404, L('找不到这条交接', 'Handoff not found'));
+    if (m.meta.state !== 'confirm') throw new CoreError(409, N('err.sessionChoiceDone'));
+    return (await this.sendHeldHandoff(messageId)) ?? this.store.getMessage(messageId)!;
   }
 
   /**
@@ -2147,10 +4494,11 @@ export class Core {
    * the working folder and go on. Their sessions are resumed, so they still have the work they were doing.
    */
   resumeTurn(messageId: string): Message {
-    const msg = this.store.getMessage(messageId);
-    const resume = msg?.meta?.type === 'notice' ? msg.meta.resume : undefined;
-    if (!msg || !resume) throw new CoreError(404, N('err.resumeNotFound'));
-    if (resume.state === 'sent') throw new CoreError(409, N('err.sessionChoiceDone'));
+    const { msg, resume } = this.resumeChoice(messageId);
+    if (resume.state !== 'pending' && resume.state !== 'auto') throw new CoreError(409, N('err.sessionChoiceDone'));
+    if (this.workflowStepBehind(msg.replyTo)) {
+      throw new CoreError(409, L('这一回合属于工作流，请在工作流卡片上重跑或采纳这一步', 'This turn was a workflow step; retry or accept it on the workflow card'));
+    }
     const agents = resume.agentIds
       .map((id) => this.store.getAgent(id))
       .filter((a): a is Agent => !!a && !a.deletedAt && this.store.isMember(msg.roomId, a.id));
@@ -2158,6 +4506,21 @@ export class Core {
     const prompt = renderNotice(N('resume.prompt'), this.languageOf(agents[0]!.id, msg.roomId));
     this.sendUserMessage(msg.roomId, `${agents.map((a) => `@${a.handle}`).join(' ')} ${prompt}`, `resume:${msg.id}`);
     return this.settleResume(msg, { state: 'sent' });
+  }
+
+  /** Dismiss the recovery prompt without changing the stopped delivery or sending a new turn. */
+  ignoreResume(messageId: string): Message {
+    const { msg, resume } = this.resumeChoice(messageId);
+    if (resume.state === 'ignored') return msg;
+    if (resume.state === 'sent') throw new CoreError(409, N('err.sessionChoiceDone'));
+    return this.settleResume(msg, { state: 'ignored' });
+  }
+
+  private resumeChoice(messageId: string): { msg: Message; resume: ResumeChoice } {
+    const msg = this.store.getMessage(messageId);
+    const resume = msg?.meta?.type === 'notice' ? msg.meta.resume : undefined;
+    if (!msg || !resume) throw new CoreError(404, N('err.resumeNotFound'));
+    return { msg, resume };
   }
 
   private settleResume(msg: Message, patch: Partial<ResumeChoice>): Message {
@@ -2172,7 +4535,7 @@ export class Core {
    * chose to continue when quitting, sent at the next start). What is still open of a turn that did not stop in time
    * is closed here, so the next start does not report it again as "outcome unknown".
    */
-  private quitNotice(cut: { agentId: string; roomId: string; replyTo: string | null }, auto: boolean): void {
+  private quitNotice(cut: { agentId: string; roomId: string; replyTo: string | null; workflow: boolean }, auto: boolean): void {
     const agent = this.store.getAgent(cut.agentId);
     if (!agent || agent.deletedAt || !this.store.getRoom(cut.roomId)) return;
     const notice = N('resume.quit', { handle: `@${agent.handle}` });
@@ -2187,7 +4550,8 @@ export class Core {
       senderKind: 'system',
       senderId: 'system',
       body: zhText(notice),
-      meta: { type: 'notice', notice, resume: { agentIds: [agent.id], state: auto ? 'auto' : 'pending' } },
+      // A workflow step's turn is taken up again from the run's card (it holds there), not by a message outside the run.
+      meta: cut.workflow ? { type: 'notice', notice } : { type: 'notice', notice, resume: { agentIds: [agent.id], state: auto ? 'auto' : 'pending' } },
       status: 'complete',
       replyTo: cut.replyTo,
     });
@@ -2216,8 +4580,9 @@ export class Core {
     const prompt = patch.prompt === undefined ? undefined : this.schedulePrompt(patch.prompt);
     const repeat = patch.repeat === undefined ? cur.repeat : this.scheduleRepeat(patch.repeat);
     const enabled = patch.enabled ?? cur.enabled;
-    // A new rule, or a task switched on again, counts from now; otherwise the planned time stays.
-    const retime = patch.repeat !== undefined || (enabled && !cur.enabled);
+    // A new rule, or a task switched on again, counts from now; otherwise the planned time stays (the same rule sent
+    // again, with another text say, is no new rule).
+    const retime = (patch.repeat !== undefined && JSON.stringify(repeat) !== JSON.stringify(cur.repeat)) || (enabled && !cur.enabled);
     const nextRunAt = !enabled ? null : retime || !cur.nextRunAt ? this.firstRun(repeat) : cur.nextRunAt;
     const schedule = this.store.updateSchedule(id, {
       ...(agentIds !== undefined ? { agentIds } : {}),
@@ -2422,6 +4787,9 @@ export class Core {
   }
 
   teamGetMessages(id: TeamIdentity, args: { afterSeq?: number; limit?: number }) {
+    if (this.turnWorkflowAttempt(id, 'review')?.step.blind) {
+      throw new CoreError(403, L('盲审回合不能读群消息，请只按任务、改动和代码判断', 'A blind review cannot read the chat; judge by the task, the changes and the code'));
+    }
     this.assertTeamMember(id);
     // Default start is the read cursor, which stays before anything a turn envelope had to omit.
     const after = args.afterSeq ?? this.store.getReadCursor(id.agentId, id.roomId);
@@ -2453,7 +4821,6 @@ export class Core {
     const body = redactText(sourceBody);
     if (!body.trim()) throw new CoreError(400, 'body is empty');
     if (body.length > AGENT_BODY_MAX) throw new CoreError(400, `body too long (max ${AGENT_BODY_MAX})`);
-    const room = this.store.getRoom(id.roomId)!;
     const agent = this.store.getAgent(id.agentId)!;
     let replyTo: string | null = null;
     if (args.replyToSeq !== undefined) {
@@ -2471,7 +4838,14 @@ export class Core {
     // Outside a turn there is no chain to attribute the hop to: record it, but do not wake anyone automatically.
     const hop = st.turnHop + 1;
     const targets = this.targetsOf(id.roomId, body, id.agentId);
-    const meta: MessageMeta = { type: 'chat', runtime: agent.runtimeKind, via: 'team_mcp', intent: args.intent ?? 'chat', billing: this.ownBilling(agent) };
+    const meta: MessageMeta = {
+      type: 'chat',
+      runtime: agent.runtimeKind,
+      via: 'team_mcp',
+      intent: args.intent ?? 'chat',
+      billing: this.ownBilling(agent),
+      ...(st.live ? { cwd: st.live.cwd } : {}),
+    };
     const message = this.store.insertMessage({
       roomId: id.roomId,
       kind: 'chat',
@@ -2536,6 +4910,107 @@ export class Core {
   }
 
   /** A member's new task starts paused and pending: it runs only after the user switches it on. */
+  /** The workflow templates a member can propose in this chat, with their roles and steps, and the chat's members. */
+  teamWorkflowTemplates(id: TeamIdentity) {
+    this.assertTeamMember(id);
+    const { templates } = this.workflowTemplates(id.roomId);
+    return {
+      templates: templates.map((t) => ({
+        id: t.id,
+        name: t.def.name,
+        built_in: t.builtIn,
+        roles: t.def.roles.map((r) => ({ key: r.key, name: r.name })),
+        steps: allSteps(t.def).map(({ step }) => ({
+          name: step.name,
+          kind: step.kind,
+          ...((step as { role?: string }).role ? { role: (step as { role?: string }).role } : {}),
+          ...(step.kind === 'review' && step.readOnly && step.readOnly !== 'off' ? { read_only: step.readOnly } : {}),
+        })),
+        max_rounds: t.def.maxRounds,
+        max_turns: t.def.maxTurns,
+      })),
+      members: this.store.listMembers(id.roomId).map((a) => '@' + a.handle),
+    };
+  }
+
+  /**
+   * A member proposes a workflow (#15150): a card in the chat shows who does which step and the task; nothing runs
+   * until the user starts it (possibly with other members or an edited template) or dismisses it.
+   */
+  teamProposeWorkflow(id: TeamIdentity, args: { template: string; roles: Record<string, string>; task: string }) {
+    this.assertTeamMember(id);
+    this.assertTeamWritable(id);
+    const room = this.store.getRoom(id.roomId)!;
+    const en = room.agentLanguage === 'en';
+    const { templates } = this.workflowTemplates(id.roomId);
+    const want = args.template.trim();
+    const fold = (s: string) => s.trim().toLowerCase();
+    const template = templates.find((t) => t.id === want) ?? templates.find((t) => fold(t.def.name) === fold(want));
+    if (!template) {
+      throw new CoreError(404, L('没有这个工作流模板：{name}（可用：{list}）', 'No such workflow template: {name} (available: {list})', { name: want, list: templates.map((t) => t.def.name).join(' / ') }));
+    }
+    const def = template.def;
+    const task = args.task.replace(/\r\n/g, '\n').trim();
+    if (!task) throw new CoreError(400, L('请写明工作流的任务', 'Say what the workflow should do'));
+    if (task.length > 20000) throw new CoreError(400, 'task too long (max 20000)');
+    // Roles by key or by name; members by handle.
+    const raw: Record<string, string> = {};
+    for (const [key, handle] of Object.entries(args.roles)) {
+      const role = def.roles.find((r) => r.key === key) ?? def.roles.find((r) => fold(r.name) === fold(key));
+      if (!role) {
+        throw new CoreError(400, L('模板「{t}」没有角色「{role}」（它的角色：{list}）', 'Template “{t}” has no role “{role}” (its roles: {list})', { t: def.name, role: key, list: def.roles.map((r) => r.name).join(' / ') }));
+      }
+      raw[role.key] = this.resolveAssignee(id.roomId, handle) ?? '';
+    }
+    const bindings = this.workflowBindings(id.roomId, def, raw);
+    const waiting = this.store.countPendingWorkflowProposals(id.roomId, id.agentId);
+    if (waiting >= WORKFLOW_PROPOSALS_PENDING_MAX) {
+      throw new CoreError(409, L('你在这个群里已有 {n} 个工作流提议在等用户处理', 'You already have {n} workflow proposals waiting for the user in this chat', { n: waiting }));
+    }
+    const safeTask = redactText(task);
+    const proposal: WorkflowProposal = { templateId: template.id, def, bindings, task: safeTask, proposedBy: id.agentId, state: 'pending', runMessageId: null };
+    const message = this.store.insertMessage({
+      roomId: id.roomId,
+      kind: 'chat',
+      senderKind: 'agent',
+      senderId: id.agentId,
+      body: this.proposalText(proposal, room.agentLanguage),
+      contentRedacted: safeTask !== task,
+      status: 'complete',
+      mentions: [],
+      meta: { type: 'workflowProposal', proposal },
+    });
+    this.bus.publish({ type: 'message.created', message });
+    return {
+      seq: message.seq,
+      state: 'pending',
+      note: en
+        ? 'The card is in the chat. Nothing runs until the user starts it (perhaps with other members or an edited template) or dismisses it.'
+        : '卡片已发到群里。用户开始之前不会运行（用户可能换成员或改模板），也可能忽略它。',
+    };
+  }
+
+  /** Also used by exported chat and members reading the card as plain text. */
+  private proposalText(proposal: WorkflowProposal, lang: AgentLanguage): string {
+    const en = lang === 'en';
+    const steps = allSteps(proposal.def).filter(({ step }) => step.kind !== 'parallel').map(({ step }) => {
+      if (step.kind === 'wait') {
+        const wait = en ? 'User confirmation' : '用户确认';
+        const timer = step.minutes ? (en ? ` · continues after ${step.minutes} min` : ` · ${step.minutes} 分钟后自动继续`) : '';
+        return `- ${step.name}: ${wait}${timer}`;
+      }
+      const ro = step.kind !== 'review' || !step.readOnly || step.readOnly === 'off' ? '' :
+        step.readOnly === 'required' ? (en ? ' (read-only)' : '（只读）') : (en ? ' (read-only when supported)' : '（支持时使用只读）');
+      const confirm = step.confirmBefore ? (en ? ' (user approval first)' : '（先由用户确认）') : '';
+      return `- ${step.name}: @${this.handleOf(proposal.bindings[step.role]!)}${ro}${confirm}`;
+    });
+    const started = proposal.state === 'started';
+    const title = en
+      ? started ? `Started workflow “${proposal.def.name}”` : `Proposed workflow “${proposal.def.name}”; it starts when the user confirms`
+      : started ? `已开始工作流「${proposal.def.name}」` : `提议工作流「${proposal.def.name}」，用户确认后开始`;
+    return `${title}\n${steps.join('\n')}\n\n${en ? 'Task: ' : '任务：'}${proposal.task}`;
+  }
+
   teamCreateSchedule(id: TeamIdentity, args: { prompt: string; repeat: ScheduleRepeat; assignees?: string[] | null }) {
     this.assertTeamMember(id);
     this.assertTeamWritable(id);
@@ -2649,7 +5124,16 @@ export class Core {
     this.scheduleTimer = null;
     for (const t of this.busyRetries.values()) clearTimeout(t);
     this.busyRetries.clear();
-    const cut = [...this.lanes.values()].filter((st) => st.current).map((st) => ({ agentId: st.agentId, roomId: st.roomId, replyTo: st.turnMessages[0] ?? null }));
+    for (const t of this.waitTimers.values()) clearTimeout(t);
+    this.waitTimers.clear();
+    const cut = [...this.lanes.values()]
+      .filter((st) => st.current)
+      .map((st) => ({
+        agentId: st.agentId,
+        roomId: st.roomId,
+        replyTo: st.turnMessages[0] ?? null,
+        workflow: st.turnMessages.some((messageId) => this.workflowStepOf({ messageId }) !== null),
+      }));
     for (const st of this.lanes.values()) {
       if (st.kick) clearImmediate(st.kick);
       st.kick = null;
@@ -2697,6 +5181,38 @@ export class Core {
     return this.store.getMessage(d.messageId)?.meta?.type === 'command';
   }
 
+  private workflowStepOf(d: Pick<DeliveryInfo, 'messageId'>): WorkflowStepMeta | null {
+    const meta = this.store.getMessage(d.messageId)?.meta;
+    return meta?.type === 'workflowStep' ? meta : null;
+  }
+
+  /** A step of a blind review: its turn runs in a session of its own, without the chat around. */
+  private workflowBlind(d: Pick<DeliveryInfo, 'messageId'>): boolean {
+    const meta = this.workflowStepOf(d);
+    const run = meta && this.store.getWorkflowRun(meta.runId);
+    const step = run ? allSteps(run.def).find((x) => x.step.key === meta!.stepKey)?.step : undefined;
+    return step?.kind === 'review' && !!step.blind;
+  }
+
+  private workflowPaused(d: Pick<DeliveryInfo, 'messageId'>): boolean {
+    const step = this.workflowStepOf(d);
+    return !!step && this.store.getWorkflowRun(step.runId)?.state === 'paused';
+  }
+
+  /** The step message a notice's turn answered (the message itself, or the reply it cut off). */
+  private workflowStepBehind(messageId: string | null | undefined): boolean {
+    const m = messageId ? this.store.getMessage(messageId) : undefined;
+    if (!m) return false;
+    if (m.meta?.type === 'workflowStep') return true;
+    return !!m.replyTo && this.store.getMessage(m.replyTo)?.meta?.type === 'workflowStep';
+  }
+
+  /** A read-only review runs as a turn of its own (its read-only mode must not cover other requests, nor theirs it). */
+  private isReadOnlyHandoff(d: DeliveryInfo): boolean {
+    const m = this.store.getMessage(d.messageId);
+    return !!m && readOnlyFor(m, d.agentId);
+  }
+
   /**
    * Where a user message without an @mention goes: the room's default responders, else the members whose messages it
    * quotes, else the member that last posted a chat message after the user's previous message (a member it was handed
@@ -2717,11 +5233,14 @@ export class Core {
     return members.filter((a) => a.id === last);
   }
 
-  /** Agent members addressed by @mentions in `text` (`@all` = all agent members), excluding the sender. */
+  /**
+   * Agent members addressed by @mentions in `text`, excluding the sender. `@all` (every agent member) counts only in the
+   * user's messages: an agent quoting or explaining it would wake every member for nothing; agents name whom they mean.
+   */
   private targetsOf(roomId: string, text: string, senderAgentId: string | null): Agent[] {
     const members = this.store.listMembers(roomId);
     const mentioned = new Set(parseMentions(text, [ALL_HANDLE, ...members.map((a) => a.handle)]));
-    const all = mentioned.has(ALL_HANDLE);
+    const all = senderAgentId === null && mentioned.has(ALL_HANDLE);
     return members.filter((a) => a.id !== senderAgentId && (all || mentioned.has(handleKey(a.handle))));
   }
 
@@ -2730,7 +5249,16 @@ export class Core {
    * `steer` (a user message sent with Ctrl+Enter): a target running a turn in this room whose runtime can take it gets
    * the message inside that turn; the other working targets are listed in `steer` and get it with their next turn.
    */
-  private deliver(message: Message, targets: Agent[], origin: 'user' | 'agent', hop: number, outsideTurn = false, steer: SteerSkip[] | null = null): DeliveryInfo[] {
+  private deliver(
+    message: Message,
+    targets: Agent[],
+    origin: 'user' | 'agent',
+    hop: number,
+    outsideTurn = false,
+    steer: SteerSkip[] | null = null,
+    /** A handoff waiting for its source member's turn to end (DETAILED_DESIGN §16). */
+    hold = false,
+  ): DeliveryInfo[] {
     if (!targets.length) return [];
     const room = this.store.getRoom(message.roomId)!;
     const limit = room.autoHopLimit;
@@ -2750,7 +5278,7 @@ export class Core {
       } else if (overLimit) {
         state = 'skipped';
         error = `auto-collaboration hop limit ${limit} reached`;
-      } else if (origin === 'agent' && room.autoPaused) {
+      } else if ((origin === 'agent' && room.autoPaused) || hold) {
         state = 'held';
       }
       const d = this.store.createDelivery({
@@ -2767,6 +5295,8 @@ export class Core {
       this.publishDelivery(d);
       if (d.state !== 'queued') continue;
       if (steer && this.steerOrQueue(d, agent, steer)) continue;
+      // Relay setting `steer`: a mention from a member goes into the turn its target is running here, when it can.
+      if (!steer && origin === 'agent' && this.relayDelivery() === 'steer' && this.steerOrQueue(d, agent, [])) continue;
       this.enqueue(d);
     }
     const blocked = created.filter((d) => restricted.has(d.agentId));
@@ -2783,7 +5313,7 @@ export class Core {
       );
     }
     const held = created.filter((d) => d.state === 'held');
-    if (held.length) {
+    if (held.length && !hold) {
       this.systemNotice(room.id, N('delivery.held', { seq: message.seq, who: held.map((d) => '@' + this.handleOf(d.agentId)) }), message.id);
     }
     return created;
@@ -2802,8 +5332,15 @@ export class Core {
    */
   private steerOrQueue(d: DeliveryInfo, agent: Agent, skips: SteerSkip[]): boolean {
     const st = this.lane(agent.id, d.roomId);
-    // Idle here, or waiting for its folder: the message goes with the turn that starts next anyway.
-    if (!st.current) return false;
+    // Idle here, or waiting for its folder, or being stopped: the message goes with the turn that starts next.
+    if (!st.current || st.current.signal.aborted) return false;
+    // The runtime is letting its running turns end (Codex released for its app's update): nothing is added to them.
+    if (this.runtimeHeld(agent.id)) return false;
+    // A read-only review takes no other request (its read-only mode is for the review only).
+    if (st.live?.readOnly || st.live?.blind) {
+      skips.push({ agentId: agent.id, handle: agent.handle, reason: 'unsupported' });
+      return false;
+    }
     const session = this.sessions.get(`${agent.id}:${d.roomId}`);
     if (!session?.steer || !this.registry.get(agent.runtimeKind)?.describe().capabilities.steer) {
       skips.push({ agentId: agent.id, handle: agent.handle, reason: 'unsupported' });
@@ -2860,6 +5397,9 @@ export class Core {
       this.publishDelivery(this.store.updateDelivery(d.id, { state: 'unknown', error: answer.error, stamp: 'finished' }));
       return;
     }
+    // A relayed mention joins this turn's chain: what the turn says next counts one round further than it.
+    const lane = this.lane(agent.id, room.id);
+    if (lane.live === live) lane.turnHop = Math.max(lane.turnHop, d.hop);
     const key = `${agent.id}:${room.id}`;
     this.steeredIds.set(key, (this.steeredIds.get(key) ?? new Set()).add(m.id));
     this.publishDelivery(this.store.updateDelivery(d.id, { state: 'dispatched', replyMessageId: live.slotId(), stamp: 'dispatched' }));
@@ -2888,7 +5428,9 @@ export class Core {
     st.draining = true;
     const { agentId, roomId } = st;
     try {
-      while (st.queue.length > 0 && this.started) {
+      // While the runtime holds new turns back (Codex released for its app's update) the messages stay queued: sent once
+      // it lets go (resumeQueues).
+      while (st.queue.length > 0 && this.started && !this.runtimeHeld(agentId)) {
         st.active = true;
         // A shared working directory is used by one agent at a time (no concurrent edits of the same files), unless
         // the chat lets its members share it at once: then nobody waits and each turn is told who else works there.
@@ -2896,16 +5438,23 @@ export class Core {
         const key = folder && !this.store.getRoom(roomId)?.parallelInFolder ? folder : null;
         if (key && !(await this.acquireWorkspace(st, key))) {
           st.active = false;
+          void this.releaseHandoffs(agentId, roomId);
           continue;
         }
         try {
-          // Queued messages go out together as one turn; a slash command is always a turn of its own.
+          // The runtime started holding turns back while this lane waited for its folder: the messages stay queued.
+          if (this.runtimeHeld(agentId)) break;
+          // Queued messages go out together as one turn; a slash command or a workflow step is always a turn of its own.
           const inRoom = st.queue;
-          const firstCommand = inRoom.findIndex((d) => this.isCommand(d));
+          const firstCommand = inRoom.findIndex((d) => this.isCommand(d) || this.isReadOnlyHandoff(d) || this.workflowStepOf(d) !== null);
           const picked = firstCommand === 0 ? inRoom.slice(0, 1) : firstCommand > 0 ? inRoom.slice(0, firstCommand) : inRoom;
           st.queue = st.queue.filter((d) => !picked.includes(d));
           // Re-read: a delivery may have been held (pause) since it was queued, or its sender / target restricted.
-          const fresh = picked.map((d) => this.store.getDelivery(d.id)).filter((d): d is DeliveryInfo => d?.state === 'queued');
+          const fresh = picked
+            .map((d) => this.store.getDelivery(d.id))
+            .filter((d): d is DeliveryInfo => d?.state === 'queued')
+            // A step of a paused workflow stays queued; resuming the run queues it again.
+            .filter((d) => !this.workflowPaused(d));
           this.skipRestricted(fresh.filter((d) => this.restrictedDelivery(d)));
           const batch = fresh.filter((d) => !this.restrictedDelivery(d));
           if (!batch.length) continue;
@@ -2916,18 +5465,23 @@ export class Core {
           st.turnMessages = batch.map((d) => d.messageId);
           st.pushed = new Set();
           this.setStatus(st, 'working');
+          const agent = this.store.getAgent(agentId);
+          const finishDelivery = agent && this.registry.get(agent.runtimeKind)?.reserveDelivery?.();
           try {
             await this.runBatch(agentId, roomId, batch, ac.signal);
           } catch (err) {
             for (const d of batch) {
               const cur = this.store.getDelivery(d.id);
-              if (cur && !isTerminal(cur.state)) {
+              // A step of a paused workflow still queued was not sent: it waits for the resume.
+              if (cur && !isTerminal(cur.state) && !(cur.state === 'queued' && this.workflowPaused(cur))) {
                 this.publishDelivery(this.store.updateDelivery(d.id, { state: 'failed', error: errorText(err), stamp: 'finished' }));
               }
             }
           } finally {
+            finishDelivery?.();
             st.current = null;
             st.live = null;
+            this.refreshSteer(st);
             st.turnFolder = null;
             st.turnMessages = [];
             st.pushed = new Set();
@@ -2945,6 +5499,8 @@ export class Core {
           }
           if (key) this.releaseWorkspace(st, key);
           st.active = false;
+          // Handoffs that waited for this member's turn here to end.
+          void this.releaseHandoffs(agentId, roomId);
         }
       }
     } finally {
@@ -2952,6 +5508,16 @@ export class Core {
     }
     this.setStatus(st, 'idle');
     this.notifyIdle();
+  }
+
+  private runtimeHeld(agentId: string): boolean {
+    const agent = this.store.getAgent(agentId);
+    return !!agent && this.registry.get(agent.runtimeKind)?.held?.() === true;
+  }
+
+  /** Lanes with queued messages try again (a runtime stopped holding them back). */
+  resumeQueues(): void {
+    for (const ln of this.lanes.values()) if (ln.queue.length) this.kick(ln);
   }
 
   private async runBatch(agentId: string, roomId: string, batch: DeliveryInfo[], signal: AbortSignal): Promise<void> {
@@ -2996,9 +5562,48 @@ export class Core {
       for (const d of [...batch, ...steered]) this.publishDelivery(this.store.updateDelivery(d.id, patch));
     };
 
+    // `/new`: no runtime call; the next turn opens a new native session.
+    const asked = source.meta?.type === 'command' ? source.meta : null;
+    if (asked && adapter.describe().capabilities.commands?.some((x) => x.name === asked.name && x.action === 'session')) {
+      const old = this.resetSession(agent.id, room.id);
+      await old?.unload?.().catch(() => {});
+      await old?.close().catch(() => {});
+      const n = N('command.newSession', { handle: agent.handle, runtime: adapter.describe().label });
+      const reply = this.store.insertMessage({
+        roomId: room.id,
+        kind: 'chat',
+        senderKind: 'agent',
+        senderId: agent.id,
+        body: zhText(n),
+        meta: { type: 'notice', notice: n },
+        status: 'complete',
+        replyTo: source.id,
+      });
+      this.bus.publish({ type: 'message.created', message: reply });
+      setBatch({ state: 'completed', replyMessageId: reply.id, stamp: 'finished' });
+      return;
+    }
+    // `/diff`: no runtime call; Harness Team reads the git changes of the member's working folder.
+    if (asked && adapter.describe().capabilities.commands?.some((x) => x.name === asked.name && x.action === 'diff')) {
+      const reply = this.store.insertMessage(await this.diffReply(agent, room, source.id));
+      this.bus.publish({ type: 'message.created', message: reply });
+      setBatch({ state: 'completed', replyMessageId: reply.id, stamp: 'finished' });
+      return;
+    }
+
+    // A blind review runs in a new native session that is closed after the turn (workflow steps are turns of their own).
+    const blind = batch.some((d) => this.workflowBlind(d));
+    const dropBlind = (s: AgentSession) => {
+      if (!blind) return;
+      // Not every session can unload (Claude's only closes): close it in any case.
+      void (async () => {
+        await s.unload?.().catch(() => {});
+        await s.close().catch(() => {});
+      })();
+    };
     let session: AgentSession;
     try {
-      session = await this.sessionFor(agent, room.id);
+      session = await this.sessionFor(agent, room.id, blind);
     } catch (err) {
       if (err instanceof SessionChoicePending) {
         // Kept `queued`; sent once the user chose what to do with the lost session (or after a restart).
@@ -3006,6 +5611,9 @@ export class Core {
         this.parked.set(key, [...(this.parked.get(key) ?? []), ...batch]);
         return;
       }
+      // Only what is still waiting for this turn fails: a step cancelled meanwhile stays as it is, a paused one queued.
+      batch = batch.map((d) => this.store.getDelivery(d.id)).filter((d): d is DeliveryInfo => d?.state === 'queued' && !this.workflowPaused(d));
+      if (!batch.length) return;
       const startFailed = L('无法启动运行时会话：{error}', 'Could not start the runtime session: {error}', { error: errorNotice(err) });
       const failed = this.store.insertMessage({
         roomId: room.id,
@@ -3025,12 +5633,16 @@ export class Core {
     // Preparing the session awaited: the member or the sender may have been switched to restricted mode (or the room
     // paused) meanwhile. Check every delivery again right before sending; what restricted mode forbids now is skipped
     // with its notice, never sent, and the rest goes out as a smaller batch (or nothing at all).
-    const still = batch.map((d) => this.store.getDelivery(d.id)).filter((d): d is DeliveryInfo => d?.state === 'queued');
+    const still = batch
+      .map((d) => this.store.getDelivery(d.id))
+      .filter((d): d is DeliveryInfo => d?.state === 'queued')
+      // Its workflow paused meanwhile: the step stays queued for the resume.
+      .filter((d) => !this.workflowPaused(d));
     this.skipRestricted(still.filter((d) => this.restrictedDelivery(d)));
     batch = withoutMissingOriginals(still.filter((d) => !this.restrictedDelivery(d)));
     agent = this.inRoom(this.store.getAgent(agentId), roomId) ?? agent;
     sources = sourcesOf(batch);
-    if (!sources.length) return;
+    if (!sources.length) return dropBlind(session);
     source = sources.at(-1)!;
 
     // A slash command runs natively on its own: no envelope, no images, the read cursors stay where they are. A skill
@@ -3065,7 +5677,7 @@ export class Core {
     const readUpTo = readSeq < cursor ? readSeq : omittedInfo.firstSeq === null ? upTo : omittedInfo.firstSeq - 1;
     const teamMcp = (this.teamBaseUrl !== null || agent.runtimeKind === 'chat') && adapter.describe().capabilities.teamMcp;
     const resetKey = `${agent.id}:${room.id}`;
-    const sessionReset = !bare && this.sessionReset.delete(resetKey);
+    const sessionReset = !bare && !blind && this.sessionReset.delete(resetKey);
     const language = this.languageOf(agent.id, room.id);
     // A bare command is sent as "/name args" (below), so no envelope is built for it.
     const text = bare
@@ -3076,10 +5688,13 @@ export class Core {
           self: agent,
           sessionReset,
           folderPeers: this.folderPeers(agent, room.id),
+          ...(room.projectDir && room.extraDirs.length ? { projectFolders: { main: room.projectDir, others: room.extraDirs } } : {}),
           members: this.store.listMembers(room.id),
+          blind,
           triggers: sources,
-          context: shown,
-          omitted,
+          // A blind review sees no chat around the step.
+          context: blind ? [] : shown,
+          omitted: blind ? 0 : omitted,
           teamMcp,
           restricted: this.isRestricted(agent),
           // A language change (or Team MCP coming or going) makes the session's standing text out of date: full rules again.
@@ -3090,7 +5705,7 @@ export class Core {
         });
     // Images of the triggering messages go to the runtime as images; everything else is only named in the text.
     // Chat members get every attachment (the adapter sends what the model accepts and names the rest).
-    const attachments = bare ? [] : this.turnAttachments(sources).filter((a) => a.kind === 'image' || agent.runtimeKind === 'chat');
+    const attachments = bare ? [] : this.turnAttachments(this.withHandoffRequests(sources, agent.id)).filter((a) => a.kind === 'image' || agent.runtimeKind === 'chat');
 
     // The "slot" is an empty placeholder shown while the agent works; the first real output fills it.
     // Every later output (another assistant message, a tool activity, an approval) becomes its own message.
@@ -3109,8 +5724,15 @@ export class Core {
     };
     let slot = newSlot();
     let slotFilled = false;
+    let quotaReached: Extract<TurnEvent, { type: 'quota.reached' }> | undefined;
     let replied = false;
-    const live: LiveTurn = { slotId: () => slot.id, steered, unreplied: [], ended: null };
+    // A read-only review (always a turn of its own) runs in the runtime's read-only mode; the next turn is back on the
+    // member's own setting. Without such a mode it fails rather than run with write access.
+    const review = sources.find((m) => readOnlyFor(m, agent.id));
+    const permissionMode = review ? (READ_ONLY_MODES[agent.runtimeKind] ?? null) : agent.permissionMode;
+    const turnDir = this.memberDir(agent, room.id);
+    const live: LiveTurn = { slotId: () => slot.id, steered, unreplied: [], ended: null, cwd: turnDir, ...(review ? { readOnly: true } : {}), ...(blind ? { blind: true } : {}), ...(bare ? { command: true } : {}) };
+    // F3: recorded on the turn's messages, for a later handoff of this turn.
     let nativeTurnId: string | undefined;
     const turnMessages = new Set<string>();
     /** The runtime's text, redacted as it arrives: `stream.shown` is what was stored and sent so far. */
@@ -3165,7 +5787,7 @@ export class Core {
       const key = itemId ?? '_';
       let t = texts.get(key);
       if (!t) {
-        const meta: MessageMeta = { type: 'chat', runtime, nativeTurnId, nativeItemId: itemId, phase: phase ?? null, billing: this.ownBilling(agent) };
+        const meta: MessageMeta = { type: 'chat', runtime, nativeTurnId, nativeItemId: itemId, phase: phase ?? null, billing: this.ownBilling(agent), cwd: turnDir };
         t = { id: claim('chat', meta, '', 'streaming'), stream: new StreamRedactor() };
         texts.set(key, t);
       }
@@ -3194,6 +5816,10 @@ export class Core {
           nativeTurnId = ev.nativeTurnId;
           // The runtime confirmed it accepted the input as a native turn.
           setBatch({ state: 'accepted', stamp: 'accepted' });
+          if (!live.started) {
+            live.started = true;
+            this.refreshSteer(this.lane(agent.id, room.id));
+          }
           return;
         case 'text.delta': {
           if (!ev.text) return;
@@ -3225,6 +5851,7 @@ export class Core {
             title: redactText(ev.title),
             detail: capActivityDetail(ev.detail ? redactText(ev.detail) : ev.detail),
             nativeStatus: ev.nativeStatus ?? null,
+            cwd: turnDir,
             ...(ev.files?.length ? { files: capFileChanges(ev.files) } : {}),
             ...(ev.label ? { label: ev.label } : {}),
           };
@@ -3284,7 +5911,7 @@ export class Core {
           notice(ev.notice ?? ev.text);
           return;
         case 'quota.reached':
-          this.quotaNotice(room.id, agent, ev.notice, ev.resetsAt, sources.map((m) => m.id), source.id);
+          quotaReached = ev;
           return;
         case 'config.effective': {
           const e = redactStrings(ev.effective);
@@ -3305,26 +5932,31 @@ export class Core {
 
     // Stored != dispatched != accepted != replied: "dispatched" only once the runtime is about to receive the turn.
     setBatch({ state: 'dispatched', replyMessageId: slot.id, stamp: 'dispatched' });
-    if (!bare) {
+    // A blind review saw none of the chat: the member's own session still gets it next time.
+    if (!bare && !blind) {
       this.store.advanceCursor(agent.id, room.id, upTo);
       this.store.advanceReadCursor(agent.id, room.id, readUpTo);
     }
     let result: TurnResult;
     const replyRef = { replyMessageId: () => slot.id, status: 'running' };
     this.lastReply.set(`${agent.id}:${room.id}`, replyRef);
-    this.lane(agent.id, room.id).live = live;
+    const lane = this.lane(agent.id, room.id);
+    lane.live = live;
+    this.refreshSteer(lane);
     const sinkKey = `${agent.id}:${room.id}`;
-    this.turnSinks.set(sinkKey, { emit: onEvent, signal });
+    this.turnSinks.set(sinkKey, { emit: onEvent, signal, permissionMode });
     try {
       // The agent's saved model/effort at turn start: adapters apply it natively before the turn, never mid-turn. A
       // native command that takes no settings leaves them pending for the next turn.
       const takesConfig = !(bare && adapter.describe().capabilities.commandsSkipConfig);
       if (takesConfig && this.configPending.delete(agent.id)) this.publishAgent(agent.id);
-      result = await session.runTurn(
+      result = review && !permissionMode
+        ? { status: 'failed', error: L('@{handle} 的运行时无法保证只读，复核没有开始', 'The runtime of @{handle} cannot guarantee read-only; the review did not start', { handle: agent.handle }) }
+        : await session.runTurn(
         {
           text: bare ? `/${command!.name}${command!.args ? ` ${command!.args}` : ''}` : text,
           messageId: source.id,
-          config: { model: agent.model, effort: agent.effort, permissionMode: agent.permissionMode, ...(agent.chrome ? { chrome: true } : {}), ...(agent.speed ? { speed: agent.speed } : {}) },
+          config: { model: agent.model, effort: agent.effort, permissionMode, ...(agent.chrome ? { chrome: true } : {}), ...(agent.speed ? { speed: agent.speed } : {}), ...(agent.contextWindow ? { contextWindow: agent.contextWindow } : {}), ...(agent.autoCompact ? { autoCompact: agent.autoCompact } : {}) },
           ...(attachments.length ? { attachments } : {}),
           ...(command
             ? { command: { name: command.name, args: command.args, ...(command.skill ? { skill: { path: this.skillPath(agent.id, command.name) } } : {}) } }
@@ -3337,6 +5969,7 @@ export class Core {
       result = { status: 'failed', error: errorText(err) };
     }
     this.turnSinks.delete(sinkKey);
+    this.onBrowserTurnEnd?.(signal);
     for (const own of [...this.ownApprovals.values()]) if (own.key === sinkKey) own.settle('cancelled');
     // What the runtime said goes into the chat, the database and the browser without secrets.
     if (result.error) result = { ...result, error: redactStrings(result.error) };
@@ -3374,7 +6007,9 @@ export class Core {
     }
     const failedText = N('turn.failed', { error: result.error ?? L('未知错误', 'unknown error') });
     const done = command ? N('command.done', { name: command.name }) : N('turn.noText');
-    if (!slotFilled) {
+    if (result.status === 'failed' && quotaReached) {
+      this.quotaNotice(room.id, agent, quotaReached.notice, quotaReached.resetsAt, sources.map((m) => m.id), source.id, turnDir, slotFilled ? undefined : slot.id);
+    } else if (!slotFilled) {
       const n = result.status === 'failed' ? failedText : result.status === 'completed' ? done : null;
       update(slot.id, n ? { body: zhText(n), status: finalStatus, meta: { type: 'notice', notice: n, billing: this.ownBilling(agent) } } : { body: '', status: finalStatus });
     } else if (result.status === 'failed') {
@@ -3383,26 +6018,33 @@ export class Core {
       // A command that only showed activity (e.g. Codex's compaction item) still says it ran.
       notice(done);
     }
-    this.lane(agent.id, room.id).live = null;
+    lane.live = null;
+    this.refreshSteer(lane);
     live.ended = { state: result.status, error: result.error ? zhOf(result.error) : null };
     setBatch({ state: result.status, error: result.error ? zhOf(result.error) : null, stamp: 'finished' });
     this.recordUsage(room, agent, slot.id, result);
-    this.saveAdapterState(agent.id, room.id, session);
-    void this.readContext(agent.id, room.id, session);
+    if (blind) dropBlind(session);
+    else {
+      this.saveAdapterState(agent.id, room.id, session);
+      void this.readContext(agent.id, room.id, session);
+    }
 
     // Route @mentions in the completed reply. Interrupted/failed turns never wake anyone automatically, and neither
     // does the output of a built-in slash command (a skill's reply is ordinary chat).
     if (session.effective) this.recordEffective(agent.id, session.effective);
     if (result.status === 'completed' && (!command || command.skill)) {
       const st = this.lane(agent.id, room.id);
-      const hop = Math.min(...batch.map((d) => d.hop)) + 1;
+      const hop = Math.max(Math.min(...batch.map((d) => d.hop)), st.turnHop) + 1;
+      // A workflow step's reply does not wake the members of its run: the workflow hands the work on to them.
+      const stepMeta = batch.map((d) => this.workflowStepOf(d)).find((x) => !!x);
+      const inRun = new Set(stepMeta ? Object.values(this.store.getWorkflowRun(stepMeta.runId)?.bindings ?? {}) : []);
       for (const id of turnMessages) {
         const m = this.store.getMessage(id);
         if (!m || m.kind !== 'chat' || m.status !== 'complete' || !m.body.trim()) continue;
         const all = this.targetsOf(room.id, m.body, agent.id);
         if (all.length) update(m.id, { mentions: all.map((a) => a.handle) });
         // Agents already woken via send_message in this turn see this reply as context on their next turn instead.
-        this.deliver(m, all.filter((a) => !st.pushed.has(a.id)), 'agent', hop);
+        this.deliver(m, all.filter((a) => !st.pushed.has(a.id) && !inRun.has(a.id)), 'agent', hop);
       }
     }
   }
@@ -3412,6 +6054,40 @@ export class Core {
    * member that may write (a permission mode other than read-only) works in the room's project folder, so it takes
    * that folder's turn like a coding member there.
    */
+  /** The reply to `/diff`: the member's uncommitted changes as a file-change card, or a notice saying why there are none. */
+  private async diffReply(member: Agent, room: Room, replyTo: string): Promise<Parameters<Store['insertMessage']>[0]> {
+    const agent = this.inRoom(member, room.id);
+    const dir = agent.workspace ?? (chatMayWrite(agent) ? (room.projectDir ?? null) : null);
+    const base = { roomId: room.id, kind: 'chat' as const, senderKind: 'agent' as const, senderId: agent.id, replyTo };
+    const notice = (n: NoticeText, status: MessageStatus = 'complete') =>
+      ({ ...base, body: zhText(n), meta: { type: 'notice' as const, notice: n, cwd: dir }, status });
+    if (!dir) return notice(N('command.diffNoFolder', { handle: agent.handle }));
+    const result = await workspaceDiff(dir).catch((err) => ({ ok: false as const, reason: 'failed' as const, error: errorText(err) }));
+    if (!result.ok) {
+      if (result.reason === 'notRepo') return notice(N('command.diffNotRepo', { handle: agent.handle, dir }));
+      return notice(N('command.diffFailed', { handle: agent.handle, error: redactText(result.error ?? '') }), 'failed');
+    }
+    if (!result.files.length) return notice(N('command.diffClean', { handle: agent.handle, dir }));
+    const paths = result.files.map((f) => f.path);
+    const list = paths.slice(0, 5).join(', ') + (paths.length > 5 ? ', …' : '');
+    const label = N('tool.files', { n: paths.length, list: redactText(list) });
+    const meta: MessageMeta = {
+      type: 'activity',
+      runtime: agent.runtimeKind,
+      // Its own "turn", so the changed-files summary groups these files under it.
+      nativeTurnId: `ht-diff:${replyTo}`,
+      nativeItemId: `ht-diff:${replyTo}`,
+      activity: 'fileChange',
+      title: zhText(label),
+      detail: null,
+      nativeStatus: 'completed',
+      cwd: dir,
+      files: capFileChanges(result.files),
+      label,
+    };
+    return { ...base, kind: 'activity', body: meta.title, meta, status: 'complete' };
+  }
+
   private workspaceKey(member: Agent | undefined, roomId: string): string | null {
     const agent = this.inRoom(member, roomId);
     if (agent?.workspace) return pathKey(agent.workspace);
@@ -3480,6 +6156,12 @@ export class Core {
       return false; // shutting down: deliveries stay queued in the store
     }
     if (ok) return true;
+    if (st.quietCancel) {
+      // Its queued work was taken back meanwhile (a workflow step cancelled or given to another member).
+      st.quietCancel = false;
+      this.setStatus(st, 'idle');
+      return false;
+    }
     // Cancelled while waiting: nothing was sent to the runtime.
     const cancelled = st.queue;
     st.queue = [];
@@ -3493,6 +6175,23 @@ export class Core {
     this.systemNotice(roomId, N('workspace.waitCancelled', { handle: me?.handle ?? agentId, n: cancelled.length }));
     this.setStatus(st, 'idle');
     return false;
+  }
+
+  /**
+   * Deliveries taken back from a member's queue (no longer `queued` / `held`) leave it; a member left with nothing to
+   * send stops waiting for the shared folder (it shows idle, and can be removed from the chat).
+   */
+  private dropWithdrawn(agentId: string, roomId: string): void {
+    const st = this.lanes.get(`${agentId}:${roomId}`);
+    if (!st) return;
+    st.queue = st.queue.filter((d) => {
+      const cur = this.store.getDelivery(d.id);
+      return cur?.state === 'queued' || cur?.state === 'held';
+    });
+    if (!st.queue.length && st.waiting) {
+      st.quietCancel = true;
+      st.waiting.abort();
+    }
   }
 
   private releaseWorkspace(st: MemberLane, key: string) {
@@ -3546,16 +6245,47 @@ export class Core {
     return closed;
   }
 
-  private async sessionFor(agent: Agent, roomId: string): Promise<AgentSession> {
+  /**
+   * The member's session in a chat (opened or resumed once, then kept). `blind`: a new native session for one turn of a
+   * blind review instead, not bound, not kept, its context not shown; the caller closes it.
+   */
+  /**
+   * The chat's project folders a member gets besides the one it works in (#18451): the main one when it works elsewhere
+   * (its own folder, a worktree), then the others. None for a member without a folder of its own (API members get them
+   * through their tools).
+   */
+  private extraDirsFor(agent: Agent, roomId: string): string[] {
+    const room = this.store.getRoom(roomId);
+    // A chat with one folder, for a member never given others there, stays as before; one that had some keeps the main
+    // one when its last other folder became it (#18976).
+    if (!room?.projectDir || !agent.workspace || (!room.extraDirs.length && !this.store.givenDirs(roomId, agent.id).length)) return [];
+    const own = pathKey(agent.workspace);
+    // The main folder too when the member works elsewhere (an other folder made the main one, its own folder), but not
+    // for a worktree of it: that member works on its own copy (#18858).
+    const main = pathKey(room.projectDir) !== own && pathKey(projectDirOf(agent.workspace)) !== pathKey(room.projectDir) ? [room.projectDir] : [];
+    return [...main, ...room.extraDirs].filter((d) => pathKey(d) !== own);
+  }
+
+  private async sessionFor(agent: Agent, roomId: string, blind = false): Promise<AgentSession> {
     const key = `${agent.id}:${roomId}`;
     const adapter = this.registry.get(agent.runtimeKind)!;
     const caps = adapter.describe().capabilities;
+    const wasAvailable = adapter.describe().available;
     const chat = agent.runtimeKind === 'chat';
     const browserOn = !chat && !!agent.browser && !!this.browserBaseUrl && caps.teamMcp;
-    const cached = this.sessions.get(key);
+    const contextKey = contextKeyOf(agent);
+    const extraDirs = this.extraDirsFor(agent, roomId);
+    const dirsKey = JSON.stringify(extraDirs);
+    const cached = blind ? undefined : this.sessions.get(key);
+    // Folders this member's sessions here were given that the chat no longer has: taken back where the runtime kept them,
+    // also after the session was closed or the app restarted (#18976).
+    const retiredDirs = this.store.givenDirs(roomId, agent.id).filter((d) => !extraDirs.some((e) => pathKey(e) === pathKey(d)));
     if (cached) {
-      // Turned on or off since it opened: reopened on the same native session (where the runtime can resume one).
-      if ((this.sessionBrowser.get(cached) ?? false) === browserOn || !caps.resume) {
+      // Turned on or off (or context settings that are set when the session opens, or the chat's other folders,
+      // changed) since it opened: reopened on the same native session (where the runtime can resume one).
+      const same = (this.sessionBrowser.get(cached) ?? false) === browserOn && (this.sessionContext.get(cached) ?? '') === contextKey &&
+        (this.sessionDirs.get(cached) ?? '[]') === dirsKey;
+      if (same || !caps.resume) {
         this.markSessionUsed(agent.id, roomId);
         return cached;
       }
@@ -3593,6 +6323,28 @@ export class Core {
     const onLateUsage = (usage: TurnUsage) => this.recordLateUsage(agent.id, roomId, usage);
     const onContext = (nativeSessionId: string, usage: ContextUsage) => this.noteContext(agent.id, roomId, nativeSessionId, usage);
     const version = instructions ? instructionsVersion(instructions) : null;
+    if (blind) {
+      const own = await adapter.openSession({
+        agent,
+        roomId,
+        teamMcp,
+        ...(browserMcp ? { browserMcp } : {}),
+        instructions,
+        readableDirs,
+        ...(extraDirs.length ? { extraDirs } : {}),
+        ...(retiredDirs.length ? { retiredDirs } : {}),
+        language,
+        billing,
+        onBilling,
+        onAdapterState: () => {},
+        onLateUsage,
+        onContext: () => {},
+      });
+      if (version !== null) this.standing.set(own, version);
+      // Recorded like any session's: a blind review's folders count for what the member had here (#19029).
+      if (extraDirs.length) this.store.addGivenDirs(roomId, agent.id, extraDirs);
+      return own;
+    }
     let session: AgentSession;
     let sessionVersion = version;
     if (binding && binding.status === 'lost' && caps.resume) {
@@ -3613,6 +6365,8 @@ export class Core {
           ...(browserMcp ? { browserMcp } : {}),
           instructions: same ? instructions : undefined,
           readableDirs,
+          ...(extraDirs.length ? { extraDirs } : {}),
+          ...(retiredDirs.length ? { retiredDirs } : {}),
           language,
           billing,
           onBilling,
@@ -3644,7 +6398,12 @@ export class Core {
         throw new SessionChoicePending();
       }
     } else {
-      session = await adapter.openSession({ agent, roomId, teamMcp, ...(browserMcp ? { browserMcp } : {}), instructions, readableDirs, language, billing, onBilling, onAdapterState, onLateUsage, onContext });
+      session = await adapter.openSession({ agent, roomId, teamMcp, ...(browserMcp ? { browserMcp } : {}), instructions, readableDirs, ...(extraDirs.length ? { extraDirs } : {}), ...(retiredDirs.length ? { retiredDirs } : {}), language, billing, onBilling, onAdapterState, onLateUsage, onContext });
+    }
+    // The runtime found its login again while opening (Claude Code logged in since detection): shown as available.
+    if (!wasAvailable && adapter.describe().available) {
+      this.runtimesChanged();
+      this.bus.publish({ type: 'runtimes.updated', runtimes: this.registry.describeAll() });
     }
     // Another session now: the old one's context is no longer shown.
     if (binding && binding.nativeSessionId !== session.nativeSessionId) this.dropContext(agent.id, roomId);
@@ -3669,6 +6428,9 @@ export class Core {
       if (!repeat) for (const w of [session.permission.mismatch, session.permission.risky]) if (w) this.systemNotice(roomId, N('turn.mismatch', { text: w }));
     }
     this.sessionBrowser.set(session, browserOn);
+    this.sessionContext.set(session, contextKey);
+    this.sessionDirs.set(session, dirsKey);
+    if (extraDirs.length) this.store.addGivenDirs(roomId, agent.id, extraDirs);
     this.sessions.set(key, session);
     this.markSessionUsed(agent.id, roomId);
     return session;
@@ -3720,17 +6482,19 @@ export class Core {
    * folder relative upload paths start in, its language, and its permission mode's kind: `full` (no approvals),
    * `auto` (the runtime's own reviewer decides) or `ask`.
    */
-  browserTarget(id: TeamIdentity): { agent: Agent; workDir: string | null; lang: AgentLanguage; mode: BrowserApprovalMode } | { refused: 'gone' | 'off' | 'noTurn' } {
+  browserTarget(id: TeamIdentity): { agent: Agent; workDir: string | null; lang: AgentLanguage; mode: BrowserApprovalMode; signal: AbortSignal } | { refused: 'gone' | 'off' | 'noTurn' } {
     const agent = this.store.getAgent(id.agentId);
     if (!agent || agent.deletedAt || !this.store.getRoom(id.roomId) || !this.store.isMember(id.roomId, id.agentId)) return { refused: 'gone' };
     if (!agent.browser) return { refused: 'off' };
-    if (!this.turnSinks.has(`${id.agentId}:${id.roomId}`)) return { refused: 'noTurn' };
-    const mode = agent.permissionMode;
+    const sink = this.turnSinks.get(`${id.agentId}:${id.roomId}`);
+    if (!sink || sink.signal.aborted) return { refused: 'noTurn' };
+    const mode = sink.permissionMode;
     return {
       agent,
       workDir: this.store.memberWorkspace(id.roomId, id.agentId) ?? agent.workspace,
       lang: this.languageOf(id.agentId, id.roomId),
       mode: browserApprovalMode(mode),
+      signal: sink.signal,
     };
   }
 
@@ -3792,13 +6556,14 @@ export class Core {
     };
   }
 
-  private handleOf(agentId: string | null): string {
-    if (!agentId) return '无';
+  /** A member's @handle (its id when unknown). */
+  handleOfAgent(agentId: string): string {
     return this.store.getAgent(agentId)?.handle ?? agentId;
   }
 
-  private actorLabel(actor: string): NoticeText | string {
-    return actor === 'user' ? N('word.user') : `@${this.handleOf(actor)}`;
+  private handleOf(agentId: string | null): string {
+    if (!agentId) return '无';
+    return this.store.getAgent(agentId)?.handle ?? agentId;
   }
 
   // ---- internals: state ----
@@ -3807,6 +6572,7 @@ export class Core {
       ...a,
       status: this.statusOf(a),
       busyIn: this.busyIn(a.id),
+      steerIn: this.steerIn(a),
       effective: this.effective.get(a.id) ?? null,
       permission: this.permission.get(a.id) ?? null,
       configPending: this.configPending.has(a.id),
@@ -3868,6 +6634,29 @@ export class Core {
     return out;
   }
 
+  /**
+   * Steer is offered for the turn it runs in this chat: once its runtime accepted it (turn.started), until it is
+   * stopped or its runtime returned (waiting for the native end); never for a read-only or blind review or a native
+   * command. steerOrQueue may still try a little earlier (Ctrl+Enter right as a turn starts): a runtime that does not
+   * take it then leaves the message queued.
+   */
+  private steerable(st: MemberLane, a: Agent): boolean {
+    const live = st.live;
+    if (!st.current || st.current.signal.aborted || !live?.started || live.readOnly || live.blind || live.command) return false;
+    return !!this.sessions.get(`${a.id}:${st.roomId}`)?.steer && !!this.registry.get(a.runtimeKind)?.describe().capabilities.steer;
+  }
+
+  /** The chats where the turn it runs now takes an added message (Steer is offered only there). */
+  private steerIn(a: Agent): string[] {
+    return this.lanesOf(a.id).filter((st) => this.steerable(st, a)).map((st) => st.roomId);
+  }
+
+  /** Tells clients when only whether its turn takes an added message changed (no status change to carry it). */
+  private refreshSteer(st: MemberLane) {
+    const agent = this.store.getAgent(st.agentId);
+    if (agent && this.steerIn(agent).join() !== this.steerShown.get(st.agentId)) this.publishStatus(st);
+  }
+
   private lane(agentId: string, roomId: string): MemberLane {
     const key = `${agentId}:${roomId}`;
     let st = this.lanes.get(key);
@@ -3878,6 +6667,8 @@ export class Core {
     return st;
   }
 
+  private readonly steerShown = new Map<string, string>();
+
   private lanesOf(agentId: string): MemberLane[] {
     return [...this.lanes.values()].filter((st) => st.agentId === agentId);
   }
@@ -3886,10 +6677,16 @@ export class Core {
     if (st.status === status) return;
     st.status = status;
     if (status === 'idle' && this.sessions.has(`${st.agentId}:${st.roomId}`)) this.markSessionUsed(st.agentId, st.roomId);
+    this.publishStatus(st);
+  }
+
+  private publishStatus(st: MemberLane) {
     const agent = this.store.getAgent(st.agentId);
     const busyIn = this.busyIn(st.agentId);
-    const overall: AgentStatus = agent ? this.statusOf(agent) : status;
-    this.bus.publish({ type: 'agent.status', agentId: st.agentId, status: overall, roomId: st.roomId, roomStatus: status, busyIn });
+    const overall: AgentStatus = agent ? this.statusOf(agent) : st.status;
+    const steerIn = agent ? this.steerIn(agent) : [];
+    this.steerShown.set(st.agentId, steerIn.join());
+    this.bus.publish({ type: 'agent.status', agentId: st.agentId, status: overall, roomId: st.roomId, roomStatus: st.status, busyIn, steerIn });
   }
 
   private publishDelivery(delivery: DeliveryInfo) {
@@ -3897,6 +6694,7 @@ export class Core {
       this.pendingUserInputs.delete(delivery.messageId);
     }
     this.bus.publish({ type: 'delivery.updated', delivery });
+    if (isTerminal(delivery.state)) this.workflowDeliveryEnded(delivery);
   }
 
   /** A system line in the room. Pass a NoticeText so the UI can show it in the user's language (the body is Chinese). */
@@ -3944,12 +6742,88 @@ export class Core {
   }
 }
 
+/** A read-only review for this member: a handoff, or a workflow review step (DETAILED_DESIGN §16, §17). */
+function readOnlyFor(m: Message, agentId: string): boolean {
+  return (m.meta?.type === 'handoff' || m.meta?.type === 'workflowStep') && m.meta.readOnly && m.meta.toAgentId === agentId;
+}
+
 function isTerminal(s: DeliveryInfo['state']): boolean {
   return s === 'completed' || s === 'failed' || s === 'interrupted' || s === 'skipped' || s === 'unknown';
 }
 
 /** Native model ids: a letter/digit first (never an option-like "-…"), then a conservative character set. */
-const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,199}$/;
+// Cursor's ids carry parameters: `gemini-3.8-flash[reasoning_effort=high]`, `gpt-5.6-sol[context=272k,reasoning=medium,fast=false]`.
+const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]=,-]{0,199}$/;
+// DeepSeek Harness names a model as a JSON pair of provider and model: `["deepseek-official","deepseek-flash"]`.
+const MODEL_TUPLE_PATTERN = /^\["[A-Za-z0-9._:/@-]{1,80}"(?:,"[A-Za-z0-9._:/@-]{1,80}"){0,3}\]$/;
+
+/** A model id as a runtime names it (see the two patterns). */
+export function isModelId(model: string): boolean {
+  return MODEL_ID_PATTERN.test(model) || MODEL_TUPLE_PATTERN.test(model);
+}
+
+/**
+ * The context settings a member's session is opened with (Codex thread config; the launch of an OpenCode, dsh or
+ * Copilot process): a change reopens the session on the same native session. Claude Code restarts its own process.
+ * OpenCode's window belongs to the model, so a new model reopens it too.
+ */
+function contextKeyOf(a: Agent): string {
+  switch (a.runtimeKind) {
+    case 'codex':
+      return `${a.contextWindow ?? ''}:${a.autoCompact ?? ''}`;
+    case 'opencode':
+      return `${a.contextWindow ?? ''}:${a.autoCompact ?? ''}:${a.contextWindow ? (a.model ?? '') : ''}`;
+    case 'dsh':
+      return `${a.autoCompact ?? ''}`;
+    case 'copilot':
+      return a.contextTier ?? '';
+    default:
+      return '';
+  }
+}
+
+/**
+ * Agent.contextWindow / Agent.autoCompact: whole numbers within the runtime's bounds (token counts, or a percentage for
+ * AUTO_COMPACT_PERCENT runtimes); Agent.contextTier: one of the runtime's tiers. null = the runtime's own.
+ */
+function checkContextSettings(
+  kind: RuntimeKind,
+  runtime: string,
+  window: unknown,
+  compact: unknown,
+  tier: unknown,
+  model: string | null,
+): { contextWindow: number | null; autoCompact: number | null; contextTier: string | null } {
+  const count = (v: unknown, range: { min: number; max: number } | undefined, what: NoticeText): number | null => {
+    if (v === undefined || v === null) return null;
+    if (!range) throw new CoreError(400, L('{runtime} 成员不能设置{what}', '{runtime} members cannot set {what}', { runtime, what }));
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < range.min || v > range.max) {
+      throw new CoreError(400, L('{what}须为 {min}–{max} 之间的整数', 'Enter {what} as a whole number from {min} to {max}', { what, min: range.min, max: range.max }));
+    }
+    return v;
+  };
+  const contextWindow = count(window, CONTEXT_WINDOW_RANGES[kind], L('上下文窗口', 'the context window'));
+  const autoCompact = count(
+    compact,
+    AUTO_COMPACT_RANGE[kind],
+    kind === 'claude' ? L('自动压缩窗口', 'the auto-compact window') : AUTO_COMPACT_PERCENT.has(kind) ? L('自动压缩比例（%）', 'the auto-compact percentage') : L('自动压缩阈值', 'the auto-compact threshold'),
+  );
+  if (contextWindow && autoCompact && !AUTO_COMPACT_PERCENT.has(kind) && autoCompact > contextWindow) {
+    throw new CoreError(400, L('自动压缩阈值不能大于上下文窗口', 'The auto-compact threshold cannot be larger than the context window'));
+  }
+  // OpenCode sets the window per model (provider.<id>.models.<id>.limit.context): it needs the member's model.
+  if (contextWindow && kind === 'opencode' && !model?.includes('/')) {
+    throw new CoreError(400, L('{runtime} 成员需要先选择模型才能设置上下文窗口', '{runtime} members need a chosen model to set the context window', { runtime }));
+  }
+  let contextTier: string | null = null;
+  if (tier !== undefined && tier !== null && tier !== '') {
+    const tiers = CONTEXT_TIERS[kind];
+    if (!tiers) throw new CoreError(400, L('{runtime} 成员不能设置上下文档位', '{runtime} members cannot set a context tier', { runtime }));
+    if (typeof tier !== 'string' || !tiers.includes(tier)) throw new CoreError(400, L('上下文档位须为 {tiers} 之一', 'The context tier must be one of {tiers}', { tiers: tiers.join(', ') }));
+    contextTier = tier;
+  }
+  return { contextWindow, autoCompact, contextTier };
+}
 
 /** A runtime that cannot be used right now (with its own reason when it gave one). */
 function browserRefused(runtime: string): CoreError {
@@ -4033,15 +6907,15 @@ function checkHandle(h: string): void {
 }
 
 /**
- * Generated handle = runtime + "-" + the ASCII letters and digits of the display name (easy to type with any input
- * method; the display name itself stays as written). Everything else becomes "-", letters are lower-cased:
+ * Generated handle = runtime prefix ("api" for API members) + "-" + the ASCII part of the display name.
+ * Everything else becomes "-", letters are lower-cased:
  * "Frontend" on Codex -> "codex-frontend", "Code Review 二号" -> "codex-code-review", full-width "ＧＰＴ" -> "gpt".
  * A name that already starts with the runtime is not prefixed twice ("Codex 修复员" -> "codex"). A name without any
  * ASCII letter or digit gets a number ("前端" -> "codex1", "!!!" -> "codex1"). Handles typed by hand may still use
  * any script.
  */
 export function handleBase(displayName: string, runtimeKind: RuntimeKind): { base: string; numbered: boolean } {
-  const prefix = runtimeKind;
+  const prefix = runtimeKind === 'chat' ? 'api' : runtimeKind;
   const slug = displayName
     .normalize('NFKC')
     .replace(/[^A-Za-z0-9_-]+/g, '-')

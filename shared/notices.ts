@@ -32,7 +32,6 @@ const T = {
   'word.off': { zh: '关', en: 'off' },
   // A Claude Code member's permission mode, with its Claude in Chrome switch (Agent.chrome) next to it.
   'perm.withChrome': { zh: '{perm} · Claude in Chrome：{state}', en: '{perm} · Claude in Chrome: {state}' },
-  'billing.metered_api': { zh: '按量计费', en: 'metered API' },
 
   // ---- rooms and collaboration ----
   'room.paused': {
@@ -53,11 +52,6 @@ const T = {
   'delivery.restricted': {
     zh: 'Antigravity 受限模式：#{seq} 未自动投递给 {who}。受限模式下只有用户 @ 能唤醒 Antigravity，它的发言也不会自动唤醒其他成员。',
     en: 'Antigravity restricted mode: #{seq} was not delivered to {who} automatically. In restricted mode only you can wake Antigravity with an @mention, and what it says does not wake other members.',
-  },
-  // No longer sent (chat members wake any member like other agents do); kept so notices already in chats still render.
-  'delivery.chatGate': {
-    zh: '#{seq} 未自动投递给 {who}：聊天成员只能唤醒你在本群 @ 过的编程成员。需要时请由你 @ 对方一次。',
-    en: '#{seq} was not delivered to {who}: chat members can only wake coding members you have @mentioned in this chat. @mention them once yourself if needed.',
   },
   'delivery.held': {
     zh: '自动协作已暂停：#{seq} 发给 {who} 的消息已保留，恢复后投递。',
@@ -84,6 +78,10 @@ const T = {
   'agent.configSaved': {
     zh: '@{handle} 的配置已保存（模型：{model} · Effort：{effort} · 权限模式：{perm}）。{when}，继续使用同一原生会话。',
     en: '@{handle}’s settings were saved (model: {model} · effort: {effort} · permission mode: {perm}). {when}, in the same native session.',
+  },
+  'agent.longContext': {
+    zh: '@{handle} 的上下文窗口设为 {window}：单次请求输入超过 {above} tokens 时，整次请求按长上下文费率计费。',
+    en: '@{handle}’s context window is now {window}: a request with more than {above} input tokens is billed at the long-context rate as a whole.',
   },
   // Permission modes (Agent.permissionMode). The native name stays visible so it can be matched with the runtime's own docs.
   'perm.follow': { zh: '跟随我的设置', en: 'Follow my settings' },
@@ -134,14 +132,6 @@ const T = {
   'command.memberNotice': { zh: '@{handle}：{text}', en: '@{handle}: {text}' },
   'command.allSkipped': { zh: '/compact 没有发给 {who}：{runtimes} 没有 /compact。', en: '/compact was not sent to {who}: /compact is not available in {runtimes}.' },
 
-  // ---- tasks ----
-  'task.created': { zh: '{actor} 创建了任务 #{id}「{title}」{assignee}', en: '{actor} created task #{id} “{title}”{assignee}' },
-  'task.assignee': { zh: '，负责人 @{handle}', en: ', assigned to @{handle}' },
-  'task.updated': { zh: '{actor} 更新了任务 #{id}「{title}」：{changes}', en: '{actor} updated task #{id} “{title}”: {changes}' },
-  'task.changeStatus': { zh: '状态 {from} → {to}', en: 'status {from} → {to}' },
-  'task.changeAssignee': { zh: '负责人 {from} → {to}', en: 'assignee {from} → {to}' },
-  'task.changeTitle': { zh: '标题改为「{title}」', en: 'renamed to “{title}”' },
-
   // ---- turns ----
   'turn.settled': {
     zh: '@{handle} 的上一回合已由运行时确认结束{released}，可继续派发。',
@@ -156,6 +146,18 @@ const T = {
   'turn.failed': { zh: '运行失败：{error}', en: 'Run failed: {error}' },
   'turn.noText': { zh: '（本轮没有文字输出）', en: '(No text output this turn)' },
   'command.done': { zh: '已执行 /{name}', en: 'Ran /{name}' },
+  'command.newSession': {
+    zh: '@{handle} 在这个群聊里将从下一条消息起使用新的原生会话；旧会话仍在 {runtime} 的会话列表里。',
+    en: '@{handle} starts a new native session in this chat with its next message; the old one stays in the {runtime} session list.',
+  },
+  'command.diffClean': { zh: '@{handle} 的工作目录没有未提交的改动：{dir}', en: 'No uncommitted changes in @{handle}’s working folder: {dir}' },
+  'command.diffNoFolder': { zh: '@{handle} 在这个群聊里没有工作目录，没有可显示的改动。', en: '@{handle} has no working folder in this chat, so there are no changes to show.' },
+  'command.diffNotRepo': { zh: '@{handle} 的工作目录不在 Git 仓库里：{dir}', en: '@{handle}’s working folder is not in a Git repository: {dir}' },
+  'command.diffFailed': { zh: '读取 @{handle} 的 git 改动失败：{error}', en: 'Could not read the git changes of @{handle}: {error}' },
+  'codex.approved': {
+    zh: '已告诉 Codex 你批准了被审核代理拒绝的操作：{action}。下一回合它可以照原样执行这一次。',
+    en: 'Codex was told you approved the action its auto-review denied: {action}. It may run it as it was, once, in its next turn.',
+  },
   'turn.mismatch': { zh: '⚠ {text}', en: '⚠ {text}' },
   'workspace.wait': {
     zh: '@{me} 与 @{holder} 使用同一工作目录（{path}），将在对方当前回合结束后再开始（同一目录默认顺序执行）。可中断 @{me} 取消等待。',
@@ -167,10 +169,6 @@ const T = {
   },
 
   // ---- sessions ----
-  'session.lost': {
-    zh: '@{handle} 的原生会话 `{id}` 无法恢复（{error}）。已标记为丢失，并为该成员新建会话；旧会话的上下文不会带入。',
-    en: '@{handle}’s native session `{id}` could not be resumed ({error}). It is marked lost and a new session was started; the old context is not carried over.',
-  },
   'session.choiceArchived': {
     zh: '@{handle} 的 {runtime} 对话已在 {runtime} 应用里归档，无法续接。发给 @{handle} 的消息会先等待，请选择：恢复原对话（在 {runtime} 里取消归档，上下文保留），或新开会话（之前的上下文不会带入）。\n会话 ID：{id}\n原因：{error}',
     en: '@{handle}’s {runtime} conversation was archived in the {runtime} app, so it cannot be continued. Messages to @{handle} wait until you choose: restore it (unarchives it in {runtime} and keeps the context) or start a new session (the earlier context is not carried over).\nSession ID: {id}\nReason: {error}',
@@ -190,6 +188,7 @@ const T = {
   'session.choiceUnknown': { zh: '上次续接失败（程序重启前）', en: 'resuming failed before the app restarted' },
   'err.sessionChoiceNotFound': { zh: '找不到这条会话选择', en: 'This session choice was not found' },
   'err.sessionChoiceDone': { zh: '已经选择过了', en: 'Already decided' },
+  'err.handoffChanged': { zh: '交接内容已变化，请看过新的内容后再发送', en: 'The handoff content changed; check the new content, then send again' },
   'err.sessionChoiceOption': { zh: '这里不能选「{choice}」', en: '“{choice}” is not an option here' },
   'err.sessionChoiceStale': {
     zh: '这条提示已过期：成员已删除，或会话已经换过。',
@@ -199,6 +198,7 @@ const T = {
   'session.info': { zh: '@{handle} 会话信息\n{lines}', en: '@{handle} session info\n{lines}' },
   'session.id': { zh: '会话 ID：{id}', en: 'Session ID: {id}' },
   'session.cwd': { zh: '工作目录：{path}', en: 'Folder: {path}' },
+  'session.extraDirs': { zh: '群聊的其他项目目录：{dirs}', en: "The chat's other project folders: {dirs}" },
   'session.instructions': { zh: '项目/用户指令：{list}', en: 'Project/user instructions: {list}' },
   'codex.threadNew': { zh: '已新建 Codex 线程', en: 'New Codex thread' },
   'codex.threadResumed': { zh: '已恢复 Codex 线程', en: 'Resumed Codex thread' },
@@ -279,16 +279,13 @@ const T = {
     en: 'Claude subscription limit reached ({type}{reset}). Harness Team will not switch to an API key or any other paid method.',
   },
   'quota.resendPrompt': {
-    zh: '订阅额度已经重置，请继续之前因额度上限中断的任务。',
-    en: 'The plan limit has reset. Please continue the task that stopped when the limit was reached.',
+    zh: '额度已经重置，请继续之前因额度上限中断的任务。',
+    en: 'The quota has reset. Please continue the task that stopped when the limit was reached.',
   },
   'quota.handoffHead': {
-    zh: '{to} 请接手 {from} 的任务：{from} 的订阅额度已达上限，暂时不能继续。',
-    en: '{to}, please take over {from}’s task: {from} reached its plan limit and cannot go on for now.',
+    zh: '{to} 请接手 {from} 的任务：{from} 的额度已达上限，暂时不能继续。',
+    en: '{to}, please take over {from}’s task: {from} reached its quota and cannot go on for now.',
   },
-  'quota.handoffTask': { zh: '任务：', en: 'Task:' },
-  'quota.handoffFiles': { zh: '{from} 改动过的文件：', en: 'Files {from} changed:' },
-  'quota.handoffOpen': { zh: '未完成事项：', en: 'Unfinished items:' },
   'err.quotaNotFound': { zh: '找不到这条额度提示', en: 'This limit notice was not found' },
   'err.quotaMemberGone': { zh: '这个成员已不存在', en: 'This member no longer exists' },
   'err.quotaNoReset': { zh: '不知道额度何时重置，无法定时再发', en: 'The reset time is unknown, so it cannot be sent again then' },
@@ -361,6 +358,7 @@ const T = {
   'approval.permissions': { zh: '请求额外权限', en: 'Wants additional permissions' },
   'approval.question': { zh: '需要用户回答问题', en: 'Needs your answer' },
   'approval.mcpInput': { zh: 'MCP「{server}」请求用户输入', en: 'MCP “{server}” asks for input' },
+  'approval.mcpLogin': { zh: '登录 MCP 服务「{server}」', en: 'Sign in to the MCP server “{server}”' },
   'approval.patch': { zh: '请求应用补丁', en: 'Wants to apply a patch' },
   'approval.reason': { zh: '原因：{reason}', en: 'Reason: {reason}' },
   'approval.grantRoot': { zh: '申请对 {path} 的写权限', en: 'Asks for write access to {path}' },

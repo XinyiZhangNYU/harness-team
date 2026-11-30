@@ -1,17 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { pathKey } from '../../path-key.ts';
 import { type CliLaunch, cliFromPath, findCli, olderThan, parseVersion, versionLabel } from '../cli-path.ts';
 import {
   type ActivityKind,
   type AgentLanguage,
-  type Agent,
   type ApprovalAnswers,
   type ApprovalDecision,
   type ApprovalField,
   type ApprovalForm,
   codexImplicitEffort,
+  type CodexDesktopUpdate,
   type CodexPermissionMode,
+  codexCompactAt,
+  codexDefaultWindow,
   PERMISSION_MODES,
   type PermissionMode,
   type PermissionModeAvailability,
@@ -26,7 +31,7 @@ import {
   type ContextUsage,
   type PlanUsage,
 } from '../../../../shared/protocol.ts';
-import { L, type Localized, N, NoticeError, type NoticeText, zhText } from '../../../../shared/notices.ts';
+import { L, type Localized, localized, N, NoticeError, type NoticeText, zhText } from '../../../../shared/notices.ts';
 import {
   type AgentSession,
   type ApprovalAnswer,
@@ -59,7 +64,9 @@ import {
 import { JsonRpcProcess, type RpcId, RpcError } from './rpc.ts';
 import { codexContextUsage, codexPlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
 import { choiceTexts, elicitationContent, fieldsFromSchema } from '../forms.ts';
-import type { ChildProcessTracker } from '../../child-processes.ts';
+import { type ChildProcessTracker, descendantsOf, processInfo, type ProcessInfo } from '../../child-processes.ts';
+import { defaultKillTree } from '../claude/process.ts';
+import { blockedInstalls, compareVersions, configPackages, inFolder, newestPackage, readDeploymentLog } from './desktop-update.ts';
 
 /**
  * Codex runtime through the official `codex app-server` (stdio JSON-RPC, protocol v2).
@@ -105,7 +112,41 @@ export interface CodexAdapterOptions {
   alwaysApps?: AlwaysApprovals;
   /** Records each app-server while it runs, so the next start ends one a crashed run left holding threads. */
   processes?: ChildProcessTracker;
+  /** Codex's models_cache.json, for each model's largest window (the default window); absent = not read. */
+  modelsCache?: string | null;
+  /**
+   * The shared app-server (and the programs it started) is ended once no member thread has been open and nothing used
+   * it for this long, and no thread has a command left running in the background; the next use starts it again and
+   * the threads are resumed. Absent / 0 = kept running (set on Windows, where a running program cannot be replaced, so
+   * Codex and its app could not update while Harness Team keeps them in use).
+   */
+  idleReleaseMs?: number;
+  /**
+   * Windows: watches for an update of the Codex app that Windows could not install because Harness Team's Codex process
+   * uses the old version (CodexDesktopUpdate). `codexHome`: Codex's folder with config.toml.
+   */
+  desktopUpdates?: { codexHome: string; readLog?: () => Promise<string>; checkEveryMs?: number } | null;
+  /**
+   * Where a release the user asked for is kept while messages wait for the app's update, so a restart of Harness Team
+   * keeps them waiting (no Codex is started until the app was updated or the user chose Keep using).
+   */
+  holdFile?: string;
+  /** Restore full launch options when HT restarted during an update without a CLI. */
+  restoreLaunch?: () => Promise<void>;
+  /** Tests only: how the programs a released app-server started are found and ended. */
+  releaseTree?: {
+    descendants(pid: number): Promise<Map<number, ProcessInfo>>;
+    probe(pids: number[]): Promise<Map<number, ProcessInfo>>;
+    kill(pid: number): void;
+  };
 }
+
+/** How often the idle app-server and the Codex app's update are looked at. */
+const WATCH_MS = 60_000;
+/** How often Windows' install log is read while Harness Team's Codex process runs. */
+const DESKTOP_CHECK_MS = 60 * 60_000;
+/** After ending a released app-server, how long its programs get to exit before they are counted. */
+const RELEASE_SETTLE_MS = 1500;
 
 export interface AlwaysApprovals {
   allows(key: string): boolean;
@@ -213,10 +254,41 @@ function firstLine(e: unknown): string {
 
 function findCodexBinary(env: NodeJS.ProcessEnv): CliLaunch | null {
   if (env.HT_CODEX_PATH) return cliFromPath(env.HT_CODEX_PATH, env);
-  const found = findCli('codex', env);
-  if (found) return found;
-  // The Codex desktop app keeps its CLI in a versioned folder: take the newest.
-  if (process.platform === 'win32' && env.LOCALAPPDATA) {
+  const onPath = findCli('codex', env, codexInstallDirs(env));
+  // The copy inside the Codex app's Windows package (on PATH when HT is started from a Codex session) cannot start
+  // sandboxed commands outside that app ("registered Core launch requires an installed app"): the app's own CLI folder
+  // is taken first.
+  if (onPath && isPackagedCodex(onPath.path)) return codexFromDesktopApp(env) ?? onPath;
+  return onPath ?? codexFromDesktopApp(env);
+}
+
+/** Where OpenAI's install script puts the CLI on Windows (it updates itself; not on PATH for an app started before). */
+export function codexInstallDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string[] {
+  return platform === 'win32' && env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin')] : [];
+}
+
+/** A codex.exe inside a Windows app package (C:\Program Files\WindowsApps\…). */
+export function isPackagedCodex(path: string | undefined): boolean {
+  return !!path && /[\\/]WindowsApps[\\/][^\\/]+[\\/]/i.test(path);
+}
+
+/**
+ * The Codex CLI that a desktop app carries, for when none is on PATH: the Codex app on Windows keeps it in a versioned
+ * folder (the newest is taken), ChatGPT for Mac inside its bundle. `appDirs` (macOS): where apps are installed.
+ */
+export function codexFromDesktopApp(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+  appDirs: string[] = ['/Applications', join(homedir(), 'Applications')],
+): CliLaunch | null {
+  if (platform === 'darwin') {
+    for (const dir of appDirs) {
+      const found = cliFromPath(join(dir, 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'CodexCLI.app', 'Contents', 'MacOS', 'codex'), env);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (platform === 'win32' && env.LOCALAPPDATA) {
     const root = join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
     if (existsSync(root)) {
       const candidates = readdirSync(root)
@@ -264,10 +336,14 @@ class CodexConnection {
   private readonly listeners = new Map<string, ThreadListener>();
   /** Notifications that belong to no thread (e.g. `skills/changed`). */
   onGlobal: ((method: string, params: any) => void) | null = null;
+  /** Further listeners for notifications that belong to no thread (an /mcp-login waiting for its completion). */
+  readonly globalWatchers = new Set<(method: string, params: any) => void>();
   alive = true;
   exitReason: string | null = null;
   /** Whether thread/resume may send `excludeTurns` (EXCLUDE_TURNS_SINCE). */
   readonly excludeTurns: boolean;
+  /** Threads opened on this process: asked for commands left running in the background before it is released. */
+  readonly threads = new Set<string>();
 
   constructor(opts: CodexAdapterOptions) {
     this.excludeTurns = !olderThan(opts.version, EXCLUDE_TURNS_SINCE);
@@ -278,7 +354,10 @@ class CodexConnection {
         onNotification: (method, params) => {
           const tid = threadIdOf(params);
           if (tid) this.listeners.get(tid)?.onNotification(method, params);
-          else this.onGlobal?.(method, params);
+          else {
+            this.onGlobal?.(method, params);
+            for (const w of this.globalWatchers) w(method, params);
+          }
         },
         onServerRequest: (id, method, params) => {
           const tid = threadIdOf(params);
@@ -517,6 +596,13 @@ export class CodexAdapter implements RuntimeAdapter {
     if (!set) this.threadApprovals.set(threadId, (set = new Set()));
     return set;
   }
+  /** Thread id -> what Codex's auto-review denied there, newest first (`item/autoApprovalReview/completed`), for `/approve`. */
+  private readonly threadDenials = new Map<string, unknown[]>();
+  denialsOf(threadId: string): unknown[] {
+    let list = this.threadDenials.get(threadId);
+    if (!list) this.threadDenials.set(threadId, (list = []));
+    return list;
+  }
   private conn: CodexConnection | null = null;
   private starting: Promise<CodexConnection> | null = null;
   /** cwd ('' = none) -> catalog; config/read is cwd-specific (project config layers). */
@@ -524,8 +610,33 @@ export class CodexAdapter implements RuntimeAdapter {
   /** cwd -> enabled skills from `skills/list` (cleared on `skills/changed`). */
   private readonly skillLists = new Map<string, { at: number; value: Promise<SkillList> }>();
 
+  /** Member threads open now (opened, not yet unloaded or closed). */
+  private readonly openSessions = new Set<CodexSession>();
+  /** Work that needs the connection, including dispatched deliveries still opening a session. */
+  private activeUses = 0;
+  /** Member threads being opened now (a turn follows at once). */
+  private opening = 0;
+  /** Last time anything used the app-server (idleReleaseMs). */
+  private lastUse = Date.now();
+  private watchTimer: ReturnType<typeof setInterval> | null = null;
+  private watching: Promise<void> | null = null;
+  /** The Codex app's update this Harness Team keeps from installing, and its release (desktopUpdates). */
+  private desktop: CodexDesktopUpdate | null = null;
+  /** "from>to" of the update notice the user closed or went on from: not shown again for the same versions. */
+  private dismissed: string | null = null;
+  private lastDesktopCheck = 0;
+  private releasing: Promise<void> | null = null;
+  private releaseDetailsPending = false;
+  /** What describe() shows changed on its own (the desktop update), or messages held for it may go out again. */
+  onStateChange?: () => void;
+
   constructor(opts: CodexAdapterOptions) {
     this.opts = opts;
+    this.desktop = opts.desktopUpdates ? readHold(opts.holdFile) : null;
+    if (opts.idleReleaseMs || opts.desktopUpdates) {
+      this.watchTimer = setInterval(() => void this.watch(), WATCH_MS);
+      this.watchTimer.unref?.();
+    }
   }
 
   describe(): RuntimeDescriptor {
@@ -536,7 +647,7 @@ export class CodexAdapter implements RuntimeAdapter {
       label: 'Codex',
       isMock: false,
       available: !problem,
-      installed: true,
+      installed: !!this.opts.command,
       problem,
       note: problem ? L('不可用：{problem}', 'Not available: {problem}', { problem }) : L(
         '{version} · {login}。沙箱与审批策略沿用你的 Codex 配置；审批人是你，选了「自动审批（auto-review）」权限模式的成员除外（由 Codex 的审核代理决定，结果显示在群聊中）。需要你确认的请求显示在群聊中，只有你在群内点选才会批准。',
@@ -546,6 +657,7 @@ export class CodexAdapter implements RuntimeAdapter {
       requiresWorkspace: true,
       version: this.opts.version ?? null,
       billing: problem ? null : (this.opts.billing ?? null),
+      desktopUpdate: this.shownDesktopUpdate(),
       capabilities: {
         streaming: true,
         nativeTools: true,
@@ -573,6 +685,10 @@ export class CodexAdapter implements RuntimeAdapter {
   /** Shared app-server connection; restarted after a crash (threads are then re-resumed by id). */
   async connection(): Promise<CodexConnection> {
     if (this.opts.problem) throw new NoticeError(this.opts.problem);
+    this.lastUse = Date.now();
+    if (this.held() && !this.conn?.alive) {
+      throw new NoticeError(L('Codex 已为更新桌面版而暂停：更新完成或点「继续使用」后恢复', 'Codex is paused for the Codex app’s update: it goes on once the app was updated, or when you choose Keep using'));
+    }
     if (this.conn?.alive) {
       await this.conn.ready;
       return this.conn;
@@ -687,15 +803,39 @@ export class CodexAdapter implements RuntimeAdapter {
     console.log(`Codex runtime re-detected after the old executable disappeared: ${found.version} (${found.command})`);
   }
 
+  /** Agent.contextWindow, else the default window for the model and this login (codexDefaultWindow). */
+  contextFor(model: string | null | undefined, contextWindow: number | null | undefined, autoCompact: number | null | undefined): CodexContextConfig {
+    if (contextWindow) return { contextWindow, autoCompact };
+    const max = this.opts.billing === 'metered_api' ? null : maxContextOf(readMaxContexts(this.opts.modelsCache), model);
+    return { contextWindow: codexDefaultWindow(this.opts.billing, max), autoCompact };
+  }
+
   async openSession(args: OpenSessionArgs): Promise<AgentSession> {
     const cwd = args.agent.workspace;
     if (!cwd) throw new NoticeError(L('Codex 成员需要工作目录（workspace）', 'Codex members need a working folder (workspace)'));
+    this.opening++;
+    try {
+      return await this.openSessionNow(args, cwd);
+    } finally {
+      this.opening--;
+      this.lastUse = Date.now();
+      if (this.desktop?.state === 'releasing') void this.finishRelease();
+    }
+  }
+
+  private async openSessionNow(args: OpenSessionArgs, cwd: string): Promise<AgentSession> {
     const conn = await this.connection();
     await this.checkBilling(conn, args);
     const want = codexMode(args.agent.permissionMode);
-    const res = await openThread(conn, cwd, args.resumeNativeSessionId, args.teamMcp, args.instructions, want, want ? 'user' : await this.ownReviewer(cwd), args.browserMcp);
+    const context = this.contextFor(args.agent.model, args.agent.contextWindow, args.agent.autoCompact);
+    const res = await openThread(conn, cwd, args.resumeNativeSessionId, args.teamMcp, args.instructions, want, want ? 'user' : await this.ownReviewer(cwd), args.browserMcp, context);
     const s = new CodexSession(this, conn, res.threadId, cwd, res.info, this.opts.interruptTimeoutMs ?? 20_000, args.teamMcp, args.instructions);
+    conn.threads.add(res.threadId);
+    this.openSessions.add(s);
+    this.lastUse = Date.now();
     s.browserMcp = args.browserMcp;
+    s.extraDirs = args.extraDirs ?? [];
+    s.retiredDirs = args.retiredDirs ?? [];
     if (args.language) s.language = args.language;
     if (args.onContext) s.onContext = args.onContext;
     const source = args.resumeNativeSessionId ? RESUME_SOURCE : L('Codex thread/start 响应', 'Codex thread/start response');
@@ -881,6 +1021,7 @@ export class CodexAdapter implements RuntimeAdapter {
     try {
       const conn = await this.connection();
       const models: RuntimeModelOption[] = [];
+      const maxes = readMaxContexts(this.opts.modelsCache);
       // Every model this Codex build knows, hidden ones included (a configured hidden model still runs).
       const known = new Set<string>();
       let cursor: string | null = null;
@@ -902,6 +1043,7 @@ export class CodexAdapter implements RuntimeAdapter {
             defaultEffort: typeof m.defaultReasoningEffort === 'string' ? m.defaultReasoningEffort : null,
             isDefault: !!m.isDefault,
             speeds: codexSpeeds(m.serviceTiers),
+            maxContext: maxes.get(id) ?? null,
           });
         }
         cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null;
@@ -953,11 +1095,305 @@ export class CodexAdapter implements RuntimeAdapter {
     }
   }
 
+  // ---- Releasing the shared app-server (Windows: so Codex and the Codex app can update) ----
+
+  /** Messages to Codex members wait (stay queued) while the old Codex app is being released for its update. */
+  held(): boolean {
+    return this.desktop?.state === 'releasing' || this.desktop?.state === 'released';
+  }
+
+  private shownDesktopUpdate(): CodexDesktopUpdate | null {
+    const d = this.desktop;
+    if (!d) return null;
+    if ((d.state === 'blocked' || d.state === 'stale') && this.dismissed === `${d.from}>${d.to ?? ''}`) return null;
+    return { ...d };
+  }
+
+  private setDesktop(next: CodexDesktopUpdate | null): void {
+    if (JSON.stringify(next) === JSON.stringify(this.desktop)) return;
+    this.desktop = next;
+    this.onStateChange?.();
+  }
+
+  /** A session's turn started or ended, or a session was opened or closed. */
+  noteTurn(delta: 1 | -1 | 0): void {
+    this.activeUses = Math.max(0, this.activeUses + delta);
+    this.lastUse = Date.now();
+    if (delta <= 0 && this.desktop?.state === 'releasing') void this.finishRelease();
+  }
+
+  /** The session's thread is no longer open (unloaded when idle, or closed). */
+  sessionGone(s: CodexSession): void {
+    this.openSessions.delete(s);
+    this.lastUse = Date.now();
+  }
+
+  /** The member's thread was opened again on a new app-server (after one was released or crashed). */
+  sessionReopened(s: CodexSession, conn: CodexConnection): void {
+    conn.threads.add(s.nativeSessionId);
+    this.openSessions.add(s);
+  }
+
+  private busy(): boolean {
+    return this.activeUses > 0 || this.opening > 0 || [...this.openSessions].some((s) => s.busy);
+  }
+
+  reserveDelivery(): () => void {
+    this.noteTurn(1);
+    return () => this.noteTurn(-1);
+  }
+
+  /**
+   * Looks at the idle app-server and at the Codex app's update (every minute; tests call it with their own time). An
+   * app-server nothing used for idleReleaseMs, with no member thread open, is ended.
+   */
+  watch(now = Date.now()): Promise<void> {
+    this.watching ??= (async () => {
+      try {
+        await this.checkDesktop(now);
+        if (this.desktop?.state === 'releasing') await this.finishRelease();
+        else if (!this.held()) await this.releaseIfIdle(now);
+      } finally {
+        this.watching = null;
+      }
+    })();
+    return this.watching;
+  }
+
+  private async releaseIfIdle(now: number): Promise<void> {
+    const ms = this.opts.idleReleaseMs ?? 0;
+    const c = this.conn;
+    if (!ms || !c?.alive || this.starting || this.openSessions.size || this.busy() || now - this.lastUse < ms) return;
+    if (!(await this.nothingInBackground(c))) return;
+    // Something used it while the threads were asked.
+    if (this.conn !== c || this.openSessions.size || this.busy() || this.lastUse > now) return;
+    await this.releaseConnection(c);
+  }
+
+  /**
+   * No thread on `c` has a command left running in the background (a dev server a turn started): ending the app-server
+   * would end those. A thread Codex already unloaded (it does about a minute after Harness Team let go of it, ending its
+   * background commands) is no longer found. Any other answer, or none, keeps the app-server.
+   */
+  private async nothingInBackground(c: CodexConnection): Promise<boolean> {
+    for (const threadId of [...c.threads]) {
+      try {
+        const res: any = await c.rpc.request('thread/backgroundTerminals/list', { threadId, cursor: null, limit: 1 }, 10_000);
+        if (Array.isArray(res?.data) && res.data.length) return false;
+      } catch (e) {
+        if (/thread not found/i.test((e as Error).message)) {
+          c.threads.delete(threadId);
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Ends app-server `c` and every program it started (the computer-use plugin's programs from the Codex app's folder
+   * included), and returns how many of those are still running afterwards (null: could not be looked at). Members'
+   * threads are resumed on the next app-server when they run again.
+   */
+  private async releaseConnection(c: CodexConnection): Promise<number | null> {
+    if (this.conn === c) this.conn = null;
+    const tree = this.opts.releaseTree ?? { descendants: descendantsOf, probe: processInfo, kill: defaultKillTree };
+    const pid = c.rpc.pid;
+    const below = pid ? await tree.descendants(pid).catch(() => null) : null;
+    await c.close().catch(() => {});
+    if (!below) return null;
+    const running = async () => {
+      const now = await tree.probe([...below.keys()]);
+      return [...now].filter(([p, info]) => {
+        const was = below.get(p);
+        return was && Math.abs(info.startedAt - was.startedAt) <= 1 && info.exe === was.exe;
+      }).map(([p]) => p);
+    };
+    try {
+      let left = await running();
+      if (!left.length) return 0;
+      for (const p of left) tree.kill(p);
+      await new Promise((r) => setTimeout(r, RELEASE_SETTLE_MS));
+      left = await running();
+      return left.length;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The Codex app's update, as far as Codex's settings and Windows' install log tell (desktopUpdates):
+   * - `stale`: config.toml points into an app version that is no longer installed (the app updated, but was not opened
+   *   since, so the computer-use plugin's programs are not found);
+   * - `blocked`: while Harness Team's app-server runs, Windows logged that a newer app could not be installed because the
+   *   version config.toml points into was in use;
+   * - `released`: done once config.toml points into another installed version (the updated app was opened).
+   */
+  private async checkDesktop(now: number): Promise<void> {
+    const opt = this.opts.desktopUpdates;
+    if (!opt) return;
+    const d = this.desktop;
+    const pkgs = configPackages(opt.codexHome);
+    if (d?.state === 'released') {
+      if (this.releaseDetailsPending) this.releaseDetailsPending = !writeHold(this.opts.holdFile, d);
+      if (pkgs.length && pkgs.every((p) => p.version !== d.from && existsSync(p.root))) await this.endHold(true);
+      return;
+    }
+    if (d?.state === 'releasing') return;
+    const gone = pkgs.find((p) => !existsSync(p.root));
+    if (gone) return this.setDesktop({ state: 'stale', from: gone.version, to: null });
+    const from = newestPackage(pkgs);
+    if (!from || !this.conn?.alive) return this.setDesktop(null);
+    if (d?.state === 'stale') this.setDesktop(null);
+    if (this.lastDesktopCheck && now - this.lastDesktopCheck < (opt.checkEveryMs ?? DESKTOP_CHECK_MS)) return;
+    this.lastDesktopCheck = now;
+    const observed = this.desktop;
+    const conn = this.conn;
+    const current = () => this.desktop === observed && this.conn === conn && conn.alive;
+    let xml: string;
+    try {
+      xml = await (opt.readLog ?? readDeploymentLog)();
+    } catch {
+      if (current()) {
+        this.lastDesktopCheck = 0;
+        this.setDesktop(null);
+      }
+      return;
+    }
+    if (!current()) return;
+    const to = blockedInstalls(xml).filter((b) => compareVersions(b.version, from.version) > 0).sort((a, b) => compareVersions(b.version, a.version))[0];
+    if (!to || !this.conn?.alive) return this.setDesktop(null);
+    // Only when a program Harness Team's app-server started runs from that version (a thread's computer-use plugin).
+    // When the processes cannot be looked at, nothing is claimed: the next check looks again.
+    const pid = conn.rpc.pid;
+    const below = pid ? await (this.opts.releaseTree?.descendants ?? descendantsOf)(pid).catch(() => null) : null;
+    if (!current()) return;
+    if (!below) {
+      this.lastDesktopCheck = 0;
+      return this.setDesktop(null);
+    }
+    if (![...below.values()].some((p) => inFolder(p.exe, from.root))) return this.setDesktop(null);
+    this.setDesktop(this.conn?.alive ? { state: 'blocked', from: from.version, to: to.version } : null);
+  }
+
+  /**
+   * "Release and update": no new turn starts for Codex members (their messages wait), the running ones finish, then the
+   * app-server and everything it started is ended. Returns false when there is nothing to release.
+   */
+  startRelease(): boolean {
+    const d = this.shownDesktopUpdate();
+    if (d?.state !== 'blocked' || !this.conn?.alive) return false;
+    const hold: CodexDesktopUpdate = { state: 'releasing', from: d.from, to: d.to };
+    if (!writeHold(this.opts.holdFile, hold)) {
+      throw new NoticeError(L('无法保存 Codex 暂停记录，请重试。', 'Could not save the Codex pause. Please retry.'));
+    }
+    this.setDesktop(hold);
+    void this.finishRelease();
+    return true;
+  }
+
+  private finishRelease(): Promise<void> {
+    if (this.releasing || this.desktop?.state !== 'releasing' || this.busy()) return this.releasing ?? Promise.resolve();
+    this.releasing = (async () => {
+      try {
+        const c = this.conn;
+        const left = c ? await this.releaseConnection(c) : 0;
+        const d = this.desktop;
+        if (d?.state !== 'releasing') return;
+        // null: what it started could not be looked at, so it is not known whether all of it ended.
+        const released: CodexDesktopUpdate = { state: 'released', from: d.from, to: d.to, ...(left ? { left } : {}), ...(left === null ? { unverified: true } : {}) };
+        // If this detail cannot be saved, the durable 'releasing' record still holds the queue on restart.
+        this.releaseDetailsPending = !writeHold(this.opts.holdFile, released);
+        this.setDesktop(released);
+        // Already updated meanwhile (the app was opened): go on at once.
+        await this.checkDesktop(Date.now());
+      } finally {
+        this.releasing = null;
+      }
+    })();
+    return this.releasing;
+  }
+
+  /**
+   * Messages to Codex members go out again: the app was updated (`updated`: the Codex CLI is looked for again, the
+   * app's new copy included), or the user chose to keep using Codex without waiting (that update's notice is not shown
+   * again). The user closing the notice of a blocked or stale update (`dismiss`) hides it the same way.
+   */
+  async endHold(updated = false): Promise<void> {
+    const d = this.desktop;
+    if (!d || d.state !== 'released') return;
+    const usable = await this.checkHeldLaunch(d);
+    if (this.desktop !== d) return;
+    if (!usable) {
+      if (updated) return;
+      throw new NoticeError(L('暂未检测到可用的 Codex CLI。消息仍在排队，CLI 恢复后请再点「继续使用」。', 'No usable Codex CLI was detected. Messages are still queued. Try Keep using again when the CLI is available.'));
+    }
+    if (!writeHold(this.opts.holdFile, null)) {
+      if (updated) return;
+      throw new NoticeError(L('无法清除 Codex 暂停记录。消息仍在排队，请稍后重试。', 'Could not clear the Codex pause. Messages are still queued. Please retry.'));
+    }
+    this.releaseDetailsPending = false;
+    if (!updated) this.dismissed = `${d.from}>${d.to ?? ''}`;
+    this.lastDesktopCheck = 0;
+    this.setDesktop(null);
+  }
+
+  private async checkHeldLaunch(hold: CodexDesktopUpdate): Promise<boolean> {
+    if (!this.opts.command) {
+      await this.opts.restoreLaunch?.().catch(() => {});
+    } else if (this.opts.redetect) {
+      const found = await this.opts.redetect().catch(() => null);
+      if (this.desktop !== hold || !found?.command || !found.version || found.problem || found.error || !existsSync(found.command)) return false;
+      this.update({ command: found.command, argsPrefix: found.argsPrefix ?? [], version: found.version, loginStatus: found.loginStatus, billing: found.billing ?? null, problem: null });
+    }
+    return !!this.opts.command && !this.opts.problem && !!this.opts.version && existsSync(this.opts.command);
+  }
+
+  /** The user closed the notice of a blocked or stale update: not shown again for these versions. */
+  dismissDesktopUpdate(): void {
+    const d = this.desktop;
+    if (!d || (d.state !== 'blocked' && d.state !== 'stale')) return;
+    this.dismissed = `${d.from}>${d.to ?? ''}`;
+    this.onStateChange?.();
+  }
+
   async dispose(): Promise<void> {
     if (this.planTimer) clearTimeout(this.planTimer);
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = null;
     const c = this.conn;
     this.conn = null;
     if (c) await c.close();
+  }
+}
+
+/** A release kept from before a restart (CodexAdapterOptions.holdFile): Codex stays released until the update. */
+export function readHold(file: string | undefined): CodexDesktopUpdate | null {
+  if (!file) return null;
+  try {
+    const v = JSON.parse(readFileSync(file, 'utf8'));
+    if (typeof v?.from !== 'string' || !(typeof v.to === 'string' || v.to === null)) return null;
+    return {
+      state: 'released', from: v.from, to: v.to,
+      ...(Number.isSafeInteger(v.left) && v.left > 0 ? { left: v.left } : {}),
+      ...(v.unverified === true || v.state !== 'released' ? { unverified: true } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeHold(file: string | undefined, hold: CodexDesktopUpdate | null): boolean {
+  if (!file) return true;
+  try {
+    if (hold) {
+      writeFileSync(`${file}.tmp`, JSON.stringify(hold));
+      renameSync(`${file}.tmp`, file);
+    } else rmSync(file, { force: true });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -985,22 +1421,57 @@ export function codexSpeeds(tiers: unknown): RuntimeSpeedOption[] {
  * Codex builds that do not know the key ignore it. Codex warns about enabled under-development features on every
  * thread start, so that warning is turned off with it.
  */
+export type CodexContextConfig = { contextWindow?: number | null; autoCompact?: number | null };
+
+/** Where Codex keeps its model list (written by Codex itself; no credentials). */
+export const codexModelsCache = () => join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'models_cache.json');
+
+/** Each model's largest window from models_cache.json (`max_context_window`); empty when it cannot be read. */
+export function readMaxContexts(file: string | null | undefined): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!file) return out;
+  try {
+    const j = JSON.parse(readFileSync(file, 'utf8'));
+    for (const m of Array.isArray(j?.models) ? j.models : []) {
+      const n = m?.max_context_window;
+      if (typeof m?.slug === 'string' && Number.isInteger(n) && n > 0) out.set(m.slug, n);
+    }
+  } catch {
+    // no cache yet, or a format this build does not know: Codex's own window
+  }
+  return out;
+}
+
+/** The model's largest window; with no model (Codex's own default) or one not listed, the value every model shares. */
+function maxContextOf(maxes: Map<string, number>, model: string | null | undefined): number | null {
+  const own = model ? maxes.get(model) : undefined;
+  if (own) return own;
+  const all = new Set(maxes.values());
+  return all.size === 1 ? [...all][0]! : null;
+}
+
 export const CODEX_THREAD_CONFIG: Record<string, unknown> = {
   'features.default_mode_request_user_input': true,
   suppress_unstable_features_warning: true,
 };
 
-export function codexThreadConfig(team: TeamMcpConfig | undefined, browser?: TeamMcpConfig): Record<string, unknown> {
+// Team terminal and browser calls may wait for a user decision as well as for the operation itself.
+const MCP_TOOL_TIMEOUT_SECONDS = 3_600;
+
+export function codexThreadConfig(team: TeamMcpConfig | undefined, browser?: TeamMcpConfig, context?: CodexContextConfig): Record<string, unknown> {
   return {
     config: {
       ...CODEX_THREAD_CONFIG,
+      // Agent.contextWindow / Agent.autoCompact; absent = the user's own config.toml or the model's defaults.
+      ...(context?.contextWindow ? { model_context_window: context.contextWindow } : {}),
+      ...(context?.autoCompact ? { model_auto_compact_token_limit: context.autoCompact } : {}),
       ...(team
         ? {
             [`mcp_servers.${team.serverName}`]: {
               url: team.url,
               required: false,
               startup_timeout_sec: 20,
-              tool_timeout_sec: 60,
+              tool_timeout_sec: MCP_TOOL_TIMEOUT_SECONDS,
               default_tools_approval_mode: 'approve',
             },
           }
@@ -1013,7 +1484,7 @@ export function codexThreadConfig(team: TeamMcpConfig | undefined, browser?: Tea
               url: browser.url,
               required: false,
               startup_timeout_sec: 20,
-              tool_timeout_sec: 3600,
+              tool_timeout_sec: MCP_TOOL_TIMEOUT_SECONDS,
               default_tools_approval_mode: 'approve',
             },
           }
@@ -1077,16 +1548,16 @@ export async function codexModeAvailability(conn: CodexConnection): Promise<Perm
     const spec = CODEX_MODES[id as CodexPermissionMode];
     const off = (reason: Localized): PermissionModeAvailability => ({ id, available: false, reason });
     if (sandboxes && !sandboxes.includes(spec.sandbox)) {
-      return off(L('你的 Codex 管理要求（requirements.toml）不允许沙箱模式 {v}', 'Your Codex requirements (requirements.toml) do not allow the sandbox mode {v}', { v: spec.sandbox }));
+      return off(L('管理策略（requirements.toml）禁止沙箱模式 {v}。', 'Managed policy (requirements.toml) disallows sandbox mode {v}.', { v: spec.sandbox }));
     }
     if (policies && !policies.includes(spec.approvalPolicy)) {
-      return off(L('你的 Codex 管理要求（requirements.toml）不允许审批策略 {v}', 'Your Codex requirements (requirements.toml) do not allow the approval policy {v}', { v: spec.approvalPolicy }));
+      return off(L('管理策略（requirements.toml）禁止审批策略 {v}。', 'Managed policy (requirements.toml) disallows approval policy {v}.', { v: spec.approvalPolicy }));
     }
     if (spec.reviewer === 'auto_review') {
       if (req?.featureRequirements?.guardian_approval === false) {
-        return off(L('你的 Codex 管理要求（requirements.toml）关闭了 auto-review（guardian_approval）', 'Your Codex requirements (requirements.toml) turn off auto-review (guardian_approval)'));
+        return off(L('管理策略（requirements.toml）已禁用自动审核（guardian_approval）。', 'Managed policy (requirements.toml) disables auto-review (guardian_approval).'));
       }
-      if (autoReview === false) return off(L('Codex 的 auto-review 功能（guardian_approval）没有开启', 'Codex’s auto-review feature (guardian_approval) is not turned on'));
+      if (autoReview === false) return off(L('Codex 未启用自动审核（guardian_approval）。', 'Codex auto-review (guardian_approval) is disabled.'));
     }
     return { id, available: true, reason: null };
   });
@@ -1159,7 +1630,7 @@ export function codexPermission(
           b: neverAsks ? L('Codex 报告当前的审批策略是 never：不会在群里向你请求审批。', 'Codex reports the approval policy never: it will not ask you for approval in the chat. ') : null,
         })
       : null;
-  return { native, mode, source, mismatch, risky };
+  return { native, mode, source, mismatch, risky, ...(type === 'readOnly' ? { nativeReadOnly: true } : {}) };
 }
 
 async function openThread(
@@ -1171,6 +1642,7 @@ async function openThread(
   perm?: CodexPermissionMode | null,
   followReviewer: CodexReviewer = 'user',
   browser?: TeamMcpConfig,
+  context?: CodexContextConfig,
 ): Promise<{ threadId: string; info: NoticeText[]; model: string | null; effort: string | null; sandbox: unknown; approvalPolicy: unknown; reviewer: string }> {
   let res: any;
   // The approver: the one of the chosen mode (Codex's own reviewer for auto-review, otherwise the user), or for
@@ -1179,7 +1651,7 @@ async function openThread(
   // developerInstructions: the official per-thread option for extra developer instructions (the Harness Team rules).
   // A chosen permission mode is the official sandbox / approvalPolicy thread option; nothing is sent for "follow".
   const extra = {
-    ...codexThreadConfig(team, browser),
+    ...codexThreadConfig(team, browser, context),
     ...(instructions ? { developerInstructions: instructions } : {}),
     ...(perm ? { sandbox: CODEX_MODES[perm].sandbox, approvalPolicy: CODEX_MODES[perm].approvalPolicy } : {}),
   };
@@ -1364,6 +1836,10 @@ class CodexSession implements AgentSession {
   permission: EffectivePermission | null = null;
   /** The sandbox policy object Codex last reported (its writable roots / network are reused for workspace-write). */
   private sandbox: unknown = null;
+  /** The chat's other project folders: writable too where the sandbox lets the member write in its folder (#18451). */
+  extraDirs: string[] = [];
+  /** Folders the chat gave the previous session of this thread and no longer has: taken out of its writable roots. */
+  retiredDirs: string[] = [];
   /** The approver Codex last reported for this thread (`user`, or `auto_review` when that mode was chosen). */
   private reviewer: string = 'user';
   /** What Codex used before any override: the user's own setting (known when the thread was opened without one). */
@@ -1399,12 +1875,15 @@ class CodexSession implements AgentSession {
     }
     if (signal.aborted) return { status: 'interrupted' }; // nothing was sent
     this.running = true;
+    this.adapter.noteTurn(1);
     try {
       if (!this.conn.alive) {
         // app-server restarted: resume this exact thread on the new process (never "most recent").
         this.conn = await this.adapter.connection();
+        this.adapter.sessionReopened(this, this.conn);
         const want = codexMode(input.config?.permissionMode);
-        const r = await openThread(this.conn, this.cwd, this.nativeSessionId, this.teamMcp, this.instructions, want, want ? 'user' : await this.adapter.ownReviewer(this.cwd), this.browserMcp);
+        const context = this.adapter.contextFor(input.config?.model, input.config?.contextWindow, input.config?.autoCompact);
+        const r = await openThread(this.conn, this.cwd, this.nativeSessionId, this.teamMcp, this.instructions, want, want ? 'user' : await this.adapter.ownReviewer(this.cwd), this.browserMcp, context);
         this.current = { model: r.model, effort: r.effort, source: RESUME_SOURCE };
         this.notePermission(r.sandbox, r.approvalPolicy, want, RESUME_SOURCE, r.reviewer);
         if (want) this.overridden = true;
@@ -1413,6 +1892,9 @@ class CodexSession implements AgentSession {
       // A slash command's method takes no model or permission override: a changed setting goes with the next turn.
       // A skill is an ordinary turn with the skill's own input item next to the text.
       const command = input.command && !input.command.skill ? input.command : null;
+      if (command?.name === 'approve') return await this.approveDenied(command.args, sink);
+      if (command?.name === 'reload') return await this.reload(sink);
+      if (command?.name === 'mcp-login') return await this.mcpLogin(command.args.trim(), sink, signal);
       let skill: { name: string; path: string } | null = null;
       if (input.command?.skill) {
         let path = input.command.skill.path;
@@ -1435,7 +1917,7 @@ class CodexSession implements AgentSession {
       }
       if (overrides.note) sink(noticeEvent(overrides.note));
       const want = codexMode(input.config?.permissionMode);
-      const perm: { approvalPolicy?: unknown; sandboxPolicy?: unknown; approvalsReviewer?: CodexReviewer; note?: NoticeText } = command ? {} : await this.permissionOverrides(want);
+      const perm: { approvalPolicy?: unknown; sandboxPolicy?: unknown; approvalsReviewer?: CodexReviewer; note?: NoticeText } = command ? {} : await this.withExtraRoots(await this.permissionOverrides(want));
       if (perm.note) sink(noticeEvent(perm.note));
       const requested = overrides.model || overrides.effort ? { model: overrides.model ?? null, effort: overrides.effort ?? null } : null;
       const turn = new TurnRun(this.conn, this.nativeSessionId, sink, signal, this.interruptTimeoutMs, {
@@ -1449,7 +1931,13 @@ class CodexSession implements AgentSession {
         permission:
           perm.approvalPolicy !== undefined
             ? { approvalPolicy: perm.approvalPolicy, sandboxPolicy: perm.sandboxPolicy, approvalsReviewer: perm.approvalsReviewer ?? 'user' }
-            : null,
+            : perm.sandboxPolicy !== undefined
+              ? { sandboxPolicy: perm.sandboxPolicy }
+              : null,
+        // Only the sandbox changed (the chat's other folders added, #18451): kept once Codex took it, so it is not sent again.
+        onSandbox: (sandbox) => {
+          this.sandbox = sandbox;
+        },
         onPermission: (sandbox, approvalPolicy, source, reviewer) => {
           this.notePermission(sandbox, approvalPolicy, want, source, reviewer);
           sink({ type: 'permission.effective', permission: this.permission! });
@@ -1459,12 +1947,23 @@ class CodexSession implements AgentSession {
         model: () => this.current?.model ?? null,
         onTotal: (t) => (this.usageTotal = t),
         onContext: (c) => {
-          this.context = c;
-          this.onContext?.(this.nativeSessionId, c);
+          const configured = input.config?.autoCompact;
+          const usage: ContextUsage = {
+            ...c,
+            compactAt: configured ?? codexCompactAt(c.maxTokens),
+            compactAtSource: configured == null ? 'estimate' : 'setting',
+          };
+          this.context = usage;
+          this.onContext?.(this.nativeSessionId, usage);
         },
       });
       turn.language = this.language;
       turn.remembered = { session: this.sessionApprovals, always: this.adapter.alwaysApps };
+      turn.onDenied = (p) => {
+        const list = this.adapter.denialsOf(this.nativeSessionId);
+        list.unshift(p);
+        list.splice(MAX_DENIALS);
+      };
       this.turn = turn;
       const result = await turn.run(input.text, requested, input.attachments ?? [], command, skill);
       const settled = result.nativeSettled;
@@ -1472,6 +1971,7 @@ class CodexSession implements AgentSession {
         this.unsettled = settled;
         void settled.then(() => {
           if (this.unsettled === settled) this.unsettled = null;
+          this.adapter.noteTurn(0);
         });
       }
       return result;
@@ -1480,12 +1980,239 @@ class CodexSession implements AgentSession {
     } finally {
       this.turn = null;
       this.running = false;
+      this.adapter.noteTurn(-1);
     }
   }
 
+  /** A turn runs, or Codex has not confirmed yet that the last one ended. */
+  get busy(): boolean {
+    return this.running || !!this.unsettled;
+  }
+
+  /**
+   * `/approve [n]`: tells Codex the user approves the n-th most recent action its auto-review denied on this thread
+   * (thread/approveGuardianDeniedAction, as the Codex TUI's /approve). Codex adds that approval to the thread without
+   * starting a turn; the action may then be run once, as it was, in the next turn.
+   */
+  private async approveDenied(args: string, sink: TurnEventSink): Promise<TurnResult> {
+    const list = this.adapter.denialsOf(this.nativeSessionId);
+    const raw = args.trim();
+    const n = raw ? Number(raw) : 1;
+    if (!Number.isInteger(n) || n < 1) return { status: 'failed', error: L('/approve 后面只能跟序号（1 = 最近一次拒绝）', '/approve takes only a number (1 = the latest denial)') };
+    const p = list[n - 1] as any;
+    if (!p) {
+      return {
+        status: 'failed',
+        error: list.length
+          ? L('这个会话最近只有 {count} 次被审核代理拒绝的操作', 'This session has only {count} recent auto-review denials', { count: String(list.length) })
+          : L('这个会话最近没有被 Codex 审核代理拒绝的操作', 'Codex auto-review has denied nothing in this session recently'),
+      };
+    }
+    await this.conn.rpc.request('thread/approveGuardianDeniedAction', { threadId: this.nativeSessionId, event: guardianDenialEvent(p) });
+    list.splice(n - 1, 1);
+    sink(noticeEvent(N('codex.approved', { action: autoReviewAction(p.action) })));
+    return { status: 'completed' };
+  }
+
   respondApproval(nativeRequestId: string, decision: ApprovalDecision, answers?: ApprovalAnswers): ApprovalAnswer {
+    const card = this.loginCard;
+    if (card && card.id === nativeRequestId) {
+      if (decision !== 'allow' && decision !== 'deny') return { ok: false, error: L('这张卡片只能选「已完成」或「拒绝」', 'This card takes only Done or Decline') };
+      this.loginCard = null;
+      card.resolve(decision);
+      return { ok: true, nativeDecision: decision === 'allow' ? 'done' : 'cancel' };
+    }
     if (!this.turn) return { ok: false, error: NO_TURN };
     return this.turn.respond(nativeRequestId, decision, answers);
+  }
+
+  /** /mcp-login's card waiting for the user (Harness Team's own: no request of Codex's waits on it). */
+  private loginCard: { id: string; resolve: (decision: 'allow' | 'deny') => void } | null = null;
+
+  /** This thread's MCP servers as Codex reports them (mcpServerStatus/list, every page). */
+  private async mcpStatus(): Promise<CodexMcpServer[]> {
+    const out: CodexMcpServer[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 10; page++) {
+      const r: any = await this.conn.rpc.request('mcpServerStatus/list', { threadId: this.nativeSessionId, detail: 'toolsAndAuthOnly', ...(cursor ? { cursor } : {}) }, 20_000);
+      for (const s of Array.isArray(r?.data) ? r.data : []) {
+        if (typeof s?.name === 'string') {
+          out.push({
+            name: s.name,
+            authStatus: s.authStatus ?? null,
+            runtimeStatus: s.runtimeStatus ?? null,
+            tools: s.tools && typeof s.tools === 'object' ? Object.keys(s.tools).length : 0,
+            toolsError: typeof s.toolsError === 'string' ? s.toolsError : s.toolsError ? JSON.stringify(s.toolsError) : null,
+          });
+        }
+      }
+      cursor = typeof r?.nextCursor === 'string' && r.nextCursor ? r.nextCursor : null;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
+  /**
+   * /reload: Codex reads its MCP server config again (config/mcpServer/reload) and the skill folders (skills/list with
+   * forceReload); the thread and its conversation stay. No model request.
+   */
+  private async reload(sink: TurnEventSink): Promise<TurnResult> {
+    const zh = this.language() !== 'en';
+    await this.conn.rpc.request('config/mcpServer/reload', undefined, 60_000);
+    const skills = await this.adapter.listSkills({ cwd: this.cwd, refresh: true });
+    const servers = await this.mcpStatus().catch((e: Error) => e);
+    const list = servers instanceof Error
+      ? zh ? `读取失败（${servers.message}）` : `could not be read (${servers.message})`
+      : servers.map((s) => `${s.name}（${s.runtimeStatus ?? s.authStatus ?? '?'}）`).join('、') || (zh ? '无' : 'none');
+    const text = zh
+      ? `已重新读取 MCP 服务配置和 Skills。MCP 服务：${list}；Skills：${skills.error ? `读取失败（${localized(skills.error, 'zh')}）` : `${skills.skills.length} 个`}。`
+      : `Reloaded the MCP server config and the skills. MCP servers: ${list}; skills: ${skills.error ? `could not be read (${localized(skills.error, 'en')})` : skills.skills.length}.`;
+    sink({ type: 'text.done', itemId: `reload:${randomUUID()}`, text });
+    return { status: 'completed' };
+  }
+
+  /**
+   * /mcp-login [server]: signs in to an MCP server that needs it (the one named, else each one Codex reports as needing
+   * sign-in). Codex's mcpServer/oauth/login gives the sign-in page; a card opens it, and the turn waits until Codex
+   * reports the server signed in (its own local callback takes the browser's redirect), the user declines, the turn
+   * stops, or 10 minutes pass; then Codex reads its MCP config again so this thread uses it. No model request.
+   */
+  private async mcpLogin(wanted: string, sink: TurnEventSink, signal: AbortSignal): Promise<TurnResult> {
+    const zh = this.language() !== 'en';
+    const lines: string[] = [];
+    const needs = (s: { authStatus: string | null; runtimeStatus: string | null }) => s.runtimeStatus === 'authenticationRequired' || s.authStatus === 'notLoggedIn';
+    const signedIn = (s: { authStatus: string | null; runtimeStatus: string | null }) => s.authStatus === 'oAuth' || s.authStatus === 'bearerToken' || s.runtimeStatus === 'connected';
+    const servers = await this.mcpStatus();
+    const named = wanted ? servers.filter((s) => s.name === wanted || s.name.endsWith(`:${wanted}`)) : servers.filter(needs);
+    const list = servers.map((s) => `${s.name}（${s.runtimeStatus ?? s.authStatus ?? '?'}）`).join('、') || (zh ? '无' : 'none');
+    if (!named.length) {
+      lines.push(
+        wanted
+          ? zh ? `这个会话里没有名为「${wanted}」的 MCP 服务。现有：${list}` : `This session has no MCP server named “${wanted}”. It has: ${list}`
+          : zh ? `没有需要登录的 MCP 服务。现有：${list}` : `No MCP server needs sign-in. It has: ${list}`,
+      );
+    }
+    for (const server of named) {
+      if (signal.aborted) return { status: 'interrupted' };
+      if (!needs(server) && signedIn(server)) {
+        lines.push(zh ? `「${server.name}」已经登录，不用再登录。` : `“${server.name}” is already signed in.`);
+        continue;
+      }
+      if (server.authStatus === 'unsupported') {
+        lines.push(zh ? `「${server.name}」不支持 OAuth 登录。` : `“${server.name}” does not support OAuth sign-in.`);
+        continue;
+      }
+      // Codex's own word on this sign-in (mcpServer/oauthLogin/completed for this server and thread). One that comes
+      // before this attempt's loginId is known may be an earlier attempt's (its timeout): kept until the id is known,
+      // then only the one for this attempt counts.
+      type Completion = { loginId: string | null; success: boolean; error: string | null };
+      let loginId: string | null = null;
+      let started = false;
+      const early: Completion[] = [];
+      let completed: Completion | null = null;
+      const onCompleted = (method: string, p: any) => {
+        if (method !== 'mcpServer/oauthLogin/completed' || p?.name !== server.name) return;
+        if (p.threadId && p.threadId !== this.nativeSessionId) return;
+        const c: Completion = { loginId: typeof p.loginId === 'string' ? p.loginId : null, success: p.success === true, error: typeof p.error === 'string' && p.error ? p.error : null };
+        if (!started) early.push(c);
+        else if (!loginId || !c.loginId || c.loginId === loginId) completed = c;
+      };
+      const unlisten = this.conn.listen(this.nativeSessionId, { onNotification: onCompleted, onServerRequest: () => false, onExit: () => {} });
+      this.conn.globalWatchers.add(onCompleted);
+      try {
+      let res: any;
+      try {
+        res = await this.conn.rpc.request('mcpServer/oauth/login', { name: server.name, threadId: this.nativeSessionId }, 60_000);
+      } catch (e) {
+        lines.push(zh ? `「${server.name}」无法开始登录：${(e as Error).message}` : `Could not start sign-in to “${server.name}”: ${(e as Error).message}`);
+        continue;
+      }
+      loginId = typeof res?.loginId === 'string' ? res.loginId : null;
+      started = true;
+      // With an id, only its own completion; an older Codex says no id: the latest one is taken.
+      completed = (loginId ? early.find((c) => c.loginId === loginId) : early.at(-1)) ?? null;
+      const url = typeof res?.authorizationUrl === 'string' && /^https:\/\//i.test(res.authorizationUrl) ? res.authorizationUrl : null;
+      if (!url) {
+        lines.push(zh ? `「${server.name}」没有给出登录页面。` : `“${server.name}” gave no sign-in page.`);
+        continue;
+      }
+      const id = `mcp-login:${randomUUID()}`;
+      let decided: 'allow' | 'deny' | null = null;
+      this.loginCard = { id, resolve: (d) => (decided = d) };
+      sink({
+        type: 'approval.requested',
+        nativeRequestId: id,
+        nativeMethod: 'mcpServer/oauth/login',
+        itemId: null,
+        ...titled(N('approval.mcpLogin', { server: server.name })),
+        reason: null,
+        detail: url,
+        options: ['allow', 'deny'],
+        form: { fields: [], url },
+      });
+      // Until Codex says how this sign-in ended, the user declines, the turn stops, or 10 minutes pass. With a loginId
+      // only Codex's completion for it counts (an older sign-in may still be stored while a new one is asked for);
+      // without one (an older Codex), the server turning from not signed in to signed in, or connecting, counts.
+      const until = Date.now() + 10 * 60_000;
+      let authorized = false;
+      let status = server.runtimeStatus ?? server.authStatus ?? '?';
+      const wasSignedIn = server.authStatus === 'oAuth' || server.authStatus === 'bearerToken';
+      while (!signal.aborted && decided !== 'deny' && !completed && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 1500));
+        if (signal.aborted || completed) break;
+        if (loginId) continue;
+        const now = (await this.mcpStatus().catch(() => [])).find((s) => s.name === server.name);
+        if (now) status = now.runtimeStatus ?? now.authStatus ?? status;
+        if (now && (now.runtimeStatus === 'connected' || (!wasSignedIn && (now.authStatus === 'oAuth' || now.authStatus === 'bearerToken')))) {
+          authorized = true;
+          break;
+        }
+      }
+      const outcome = completed as { success: boolean; error: string | null } | null;
+      if (outcome?.success) authorized = true;
+      if (this.loginCard?.id === id) {
+        this.loginCard = null;
+        sink({ type: 'approval.resolved', nativeRequestId: id, decision: authorized ? 'allow' : 'cancelled' });
+      }
+      if (signal.aborted) return { status: 'interrupted' };
+      if (!authorized) {
+        lines.push(
+          outcome && !outcome.success
+            ? zh ? `「${server.name}」登录失败：${outcome.error ?? '授权没有完成'}` : `Sign-in to “${server.name}” failed: ${outcome.error ?? 'not authorized'}`
+            : decided === 'deny'
+              ? zh ? `「${server.name}」的登录已取消。` : `Sign-in to “${server.name}” was cancelled.`
+              : zh ? `「${server.name}」还没登录成功（状态：${status}）。可以再发一次 /mcp-login ${server.name}。` : `“${server.name}” is not signed in yet (${status}). Send /mcp-login ${server.name} again.`,
+        );
+        continue;
+      }
+      // Signed in: the thread reads the MCP config again and connects; only a connected server is said usable.
+      let reloadError: string | null = null;
+      await this.conn.rpc.request('config/mcpServer/reload', undefined, 60_000).catch((e: Error) => { reloadError = e.message; });
+      let now: CodexMcpServer | undefined;
+      for (let i = 0; i < 10 && !signal.aborted; i++) {
+        now = (await this.mcpStatus().catch(() => [])).find((s) => s.name === server.name);
+        if (!now || now.runtimeStatus === 'connected' || now.runtimeStatus === 'failed') break;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      if (signal.aborted) return { status: 'interrupted' };
+      if (now?.runtimeStatus === 'connected') {
+        lines.push(zh
+          ? `「${server.name}」已登录并连上，本会话现在就能用它的工具（${now.tools} 个）。`
+          : `Signed in to “${server.name}” and connected: its tools (${now.tools}) work in this session now.`);
+      } else {
+        const why = [reloadError && (zh ? `重新读取配置失败：${reloadError}` : `reading the config again failed: ${reloadError}`), now?.toolsError]
+          .filter(Boolean).join(zh ? '；' : '; ');
+        lines.push(zh
+          ? `「${server.name}」已授权，但还没连上（状态：${now?.runtimeStatus ?? '未知'}${why ? `；${why}` : ''}）。`
+          : `“${server.name}” is authorized but not connected (${now?.runtimeStatus ?? 'unknown'}${why ? `; ${why}` : ''}).`);
+      }
+      } finally {
+        unlisten();
+        this.conn.globalWatchers.delete(onCompleted);
+      }
+    }
+    sink({ type: 'text.done', itemId: `mcp-login:${randomUUID()}`, text: lines.join('\n') });
+    return { status: 'completed' };
   }
 
   steer(input: SteerInput): Promise<SteerAnswer> {
@@ -1507,6 +2234,30 @@ class CodexSession implements AgentSession {
    * was opened without an override, else from config.toml); when neither is known the thread keeps its current
    * permissions and the chat says so.
    */
+  /**
+   * The chat's other project folders added to the writable roots of a workspace-write sandbox (the one asked for now,
+   * else the one Codex reported), once: Codex keeps them for the thread. A read-only sandbox can read them already.
+   */
+  private async withExtraRoots<T extends { sandboxPolicy?: unknown }>(perm: T): Promise<T> {
+    if (!this.extraDirs.length && !this.retiredDirs.length) return perm;
+    let sandbox = perm.sandboxPolicy ?? this.sandbox;
+    if (sandboxType(sandbox) !== 'workspaceWrite' || !sandbox) return perm;
+    const has = (list: readonly string[], d: string) => list.some((r) => pathKey(r) === pathKey(d));
+    const listed = typeof sandbox === 'object' ? (sandbox as { writableRoots?: unknown }).writableRoots : undefined;
+    const roots = Array.isArray(listed) ? listed.map(String) : [];
+    // The user's own settings only when needed: a folder to take back is there, or the sandbox was reported by name.
+    const own = typeof sandbox !== 'object' || this.retiredDirs.some((d) => has(roots, d)) ? await this.adapter.workspaceWriteDefaults(this.cwd) : null;
+    // Reported by name only: the user's workspace-write settings (or the defaults) as the base.
+    if (typeof sandbox !== 'object') sandbox = own ?? workspaceWritePolicy(null);
+    const ownRoots = Array.isArray(own?.writableRoots) ? (own.writableRoots as unknown[]).map(String) : [];
+    // A folder the chat gave it before and no longer has goes again, also on a thread resumed with it (#18858); one the
+    // user set in config.toml stays. Then the chat's folders now.
+    const kept = roots.filter((r) => !has(this.retiredDirs, r) || has(this.extraDirs, r) || has(ownRoots, r));
+    const want = [...kept, ...this.extraDirs.filter((d) => !has(kept, d))];
+    if (want.length === roots.length && want.every((d) => has(roots, d))) return perm;
+    return { ...perm, sandboxPolicy: { ...(sandbox as Record<string, unknown>), writableRoots: want } };
+  }
+
   private async permissionOverrides(
     want: CodexPermissionMode | null,
   ): Promise<{ approvalPolicy?: unknown; sandboxPolicy?: unknown; approvalsReviewer?: CodexReviewer; note?: NoticeText }> {
@@ -1544,11 +2295,15 @@ class CodexSession implements AgentSession {
     return this.current;
   }
 
-  /** Unloaded to be opened again (idle, or reopened with other settings): its background commands keep running. */
+  /**
+   * Unloaded to be opened again (idle, or reopened with other settings). Harness Team does not end its background
+   * commands; Codex itself unloads a thread nobody is subscribed to about a minute later, which ends them (Codex 0.167).
+   */
   private unloaded = false;
 
   async unload(): Promise<void> {
     this.unloaded = true;
+    this.adapter.sessionGone(this);
     // thread/resume on a thread the app-server still has loaded keeps that thread's MCP servers; unsubscribed, the
     // thread is unloaded and the next thread/resume starts it with the new ones.
     if (!this.conn.alive || this.running) return;
@@ -1563,6 +2318,7 @@ class CodexSession implements AgentSession {
     // The shared process is owned by the adapter; the thread stays resumable on disk. Closed for good (the member left
     // the chat or was deleted, the chat was deleted, the app quits): the commands its turns left running in the
     // background are ended. A Codex without the method refuses it and they keep running, as before.
+    this.adapter.sessionGone(this);
     if (this.unloaded || !this.conn.alive) return;
     await this.conn.rpc.request('thread/backgroundTerminals/clean', { threadId: this.nativeSessionId }, 10_000).catch(() => {});
   }
@@ -1589,7 +2345,10 @@ interface TurnSettingsHooks {
   explicit: boolean;
   onSettings(e: EffectiveModel): void;
   /** Sandbox / approval policy turn/start carries (null = nothing; Codex keeps the thread's own). */
-  permission?: { approvalPolicy: unknown; sandboxPolicy: unknown; approvalsReviewer: CodexReviewer } | null;
+  /** approvalPolicy / approvalsReviewer absent: only the sandbox is sent (the approval stays as it is). */
+  permission?: { approvalPolicy?: unknown; sandboxPolicy: unknown; approvalsReviewer?: CodexReviewer } | null;
+  /** turn/start took a sandbox sent without an approval policy. */
+  onSandbox?: (sandbox: unknown) => void;
   onPermission?(sandbox: unknown, approvalPolicy: unknown, source: Localized, reviewer?: unknown): void;
   /** The service tier for this turn only (serviceTierForTurn; "default" = standard). Omitted: the thread's own tier. */
   serviceTier?: string | null;
@@ -1698,6 +2457,8 @@ class TurnRun {
   language: () => AgentLanguage = () => 'zh';
   /** Set by the session: approvals the user already answered with "for this session" / "always". */
   remembered: RememberedApprovals | null = null;
+  /** An action Codex's auto-review denied in this turn (the raw notification), kept for `/approve`. */
+  onDenied: ((notification: unknown) => void) | null = null;
   /** A slash command's turn (`/review`, `/compact`): Codex takes no added input there. */
   private command = false;
 
@@ -1749,9 +2510,9 @@ class TurnRun {
             ...(this.settings?.serviceTier ? { serviceTierForTurn: this.settings.serviceTier } : {}),
             ...(this.settings?.permission
               ? {
-                  approvalPolicy: this.settings.permission.approvalPolicy,
+                  ...(this.settings.permission.approvalPolicy !== undefined ? { approvalPolicy: this.settings.permission.approvalPolicy } : {}),
                   sandboxPolicy: this.settings.permission.sandboxPolicy,
-                  approvalsReviewer: this.settings.permission.approvalsReviewer,
+                  ...(this.settings.permission.approvalsReviewer ? { approvalsReviewer: this.settings.permission.approvalsReviewer } : {}),
                 }
               : {}),
           },
@@ -1777,7 +2538,8 @@ class TurnRun {
             this.settings.onSettings({ model: overrides.model, effort: overrides.effort, source: L('turn/start 参数（已被 Codex 接受）', 'turn/start parameters (accepted by Codex)') });
           }
           const perm = this.settings?.permission;
-          if (perm && !this.permissionReported) {
+          if (perm && perm.approvalPolicy === undefined) this.settings!.onSandbox?.(perm.sandboxPolicy);
+          else if (perm && !this.permissionReported) {
             this.settings!.onPermission?.(perm.sandboxPolicy, perm.approvalPolicy, L('turn/start 参数（已被 Codex 接受）', 'turn/start parameters (accepted by Codex)'), perm.approvalsReviewer);
           }
         })
@@ -2020,6 +2782,7 @@ class TurnRun {
       case 'item/autoApprovalReview/completed': {
         // Codex's own reviewer decided (auto-review): shown in the chat, since no approval card comes to the user.
         if (this.turnId && p.turnId && p.turnId !== this.turnId) return;
+        if (p.review?.status === 'denied' && p.reviewId) this.onDenied?.(p);
         const key = AUTO_REVIEW_NOTICE[String(p.review?.status ?? '')];
         if (!key) return;
         this.emit(
@@ -2144,6 +2907,9 @@ class TurnRun {
 }
 
 /** Slash commands of a Codex member, each the app-server method the Codex TUI uses for it. */
+/** An MCP server of a thread as mcpServerStatus/list reports it. */
+type CodexMcpServer = { name: string; authStatus: string | null; runtimeStatus: string | null; tools: number; toolsError: string | null };
+
 const CODEX_COMMANDS: RuntimeCommand[] = [
   { name: 'compact', action: 'native', description: L('压缩本会话的上下文（Codex thread/compact/start）', 'Compact this session’s context (Codex thread/compact/start)') },
   {
@@ -2152,9 +2918,59 @@ const CODEX_COMMANDS: RuntimeCommand[] = [
     args: L('[base <分支> | commit <sha> | 审查要求]', '[base <branch> | commit <sha> | instructions]'),
     description: L('审查代码改动（Codex review/start）；不带参数 = 未提交的改动', 'Review code changes (Codex review/start); no argument = uncommitted changes'),
   },
+  {
+    name: 'approve',
+    action: 'native',
+    args: L('[序号]', '[number]'),
+    description: L('批准审核代理刚拒绝的操作，允许重试一次（Codex /approve）', 'Approve an action auto-review just denied, for one retry (Codex /approve)'),
+  },
+  { name: 'new', action: 'session', description: L('开始新会话，旧会话留在 Codex 的会话列表里', 'Start a new session; the old one stays in Codex’s session list') },
+  { name: 'clear', action: 'session', description: L('同 /new：开始新会话', 'Same as /new: start a new session') },
+  {
+    name: 'reload',
+    action: 'native',
+    description: L('重新读取 MCP 服务配置和 Skills，会话保留（Codex config/mcpServer/reload、skills/list）', 'Read the MCP server config and the skills again; the session stays (Codex config/mcpServer/reload, skills/list)'),
+  },
+  {
+    name: 'mcp-login',
+    action: 'native',
+    args: L('[服务名]', '[server]'),
+    description: L('登录需要授权的 MCP 服务，登录后在本会话直接可用（Codex mcpServer/oauth/login）', 'Sign in to an MCP server that needs it; usable in this session right away (Codex mcpServer/oauth/login)'),
+  },
   { name: 'model', action: 'settings', description: L('更换模型（成员设置）', 'Change the model (member settings)') },
   { name: 'effort', action: 'settings', description: L('更换 Effort（成员设置）', 'Change the effort (member settings)') },
+  { name: 'fast', action: 'settings', description: L('更换速度（成员设置）', 'Change the speed (member settings)') },
+  { name: 'autocompact', action: 'settings', description: L('更换自动压缩阈值（成员设置）', 'Change when the context is compacted (member settings)') },
+  { name: 'diff', action: 'diff', description: L('显示成员工作目录的 git 改动（含未跟踪文件）', 'Show the git changes in the member’s working folder (untracked files included)') },
 ];
+
+const MAX_DENIALS = 10;
+
+/**
+ * The denial as Codex's own GuardianAssessmentEvent (snake_case fields and enum values), built from the app-server's
+ * camelCase `item/autoApprovalReview/completed` notification the way the Codex TUI builds it for /approve.
+ */
+export function guardianDenialEvent(p: any): Record<string, unknown> {
+  const snake = (s: string) => s.replace(/[A-Z]/g, (m) => '_' + m.toLowerCase());
+  const keys = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(keys) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [snake(k), keys(x)])) : v;
+  const action = (keys(p.action ?? {}) ?? {}) as Record<string, unknown>;
+  for (const f of ['type', 'source', 'protocol']) if (typeof action[f] === 'string') action[f] = snake(action[f] as string);
+  const review = p.review ?? {};
+  return {
+    id: p.reviewId,
+    ...(p.targetItemId ? { target_item_id: p.targetItemId } : {}),
+    turn_id: p.turnId ?? '',
+    started_at_ms: p.startedAtMs ?? 0,
+    ...(p.completedAtMs != null ? { completed_at_ms: p.completedAtMs } : {}),
+    status: 'denied',
+    ...(review.riskLevel ? { risk_level: review.riskLevel } : {}),
+    ...(review.userAuthorization ? { user_authorization: review.userAuthorization } : {}),
+    ...(review.rationale != null ? { rationale: review.rationale } : {}),
+    ...(p.decisionSource ? { decision_source: snake(String(p.decisionSource)) } : {}),
+    action,
+  };
+}
 
 /** The app-server request behind a slash command. */
 export function codexCommandRequest(threadId: string, command: { name: string; args: string }): { method: string; params: Record<string, unknown> } {

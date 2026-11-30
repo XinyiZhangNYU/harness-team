@@ -2,7 +2,7 @@
  * API list prices for runtimes that report tokens but no cost (Codex, Antigravity) and for chat members whose model has
  * no price of its own. Claude Code reports its own estimate, which is used as is. Rates are USD per 1M tokens, standard
  * tier, short context, as published by the model vendors:
- *   OpenAI     https://developers.openai.com/api/docs/pricing  (checked 2026-11-07; ≤272K input tokens per request;
+ *   OpenAI     https://developers.openai.com/api/docs/pricing  (checked 2026-11-07, long rates 2026-11-19; ≤272K input tokens per request;
  *                                                              cache write = 30-minute write)
  *   Google     https://aistudio.google.com/docs/pricing        (checked 2026-11-14; paid tier, ≤200K prompts; implicit
  *                                                              caching has no write fee, so cache writes count as input;
@@ -13,6 +13,10 @@
  *   Zhipu GLM  https://docs.z.ai/guides/overview/pricing      (checked 2026-11-10; the USD list price of Z.ai, also used
  *                                                              for open.bigmodel.cn, which bills in CNY at its own rates;
  *                                                              cache storage is free for now and left out)
+ *   Qwen       https://www.alibabacloud.com/help/en/model-studio/model-pricing (checked 2026-11-22; regional USD
+ *                                                              standard rates, implicit reads and standard cache writes)
+ *   Kimi       https://platform.kimi.ai/ (checked 2026-11-22; official international API only).
+ * Web searches (Kimi, GLM, Qwen) are billed per search by the vendors and are not in these token rates.
  * Antigravity also offers Claude models (priced at Anthropic's list price) and GPT-OSS 120B, which has no first-party
  * price and stays unpriced. Runtimes report usage summed per turn, not per request, so long-context surcharges apply only
  * where one request's usage is priced (chat members); elsewhere the estimate is a lower bound for very long prompts.
@@ -34,21 +38,25 @@ export interface PricedTokens {
 
 /**
  * `until` is the first local date (YYYY-MM-DD) the rate no longer applies; the last period has none. `offPeak` is the
- * rate outside the vendor's peak hours (DeepSeek); `rate` is then the peak rate. `long`: a request whose input (cached
- * or not) is over `above` tokens has its input and cache rates multiplied by `input` and its output rate by `output`.
+ * rate outside the vendor's peak hours (DeepSeek); `rate` is then the peak rate. `long` applies to the entire request
+ * above the input threshold, using either a separate rate or input/cache and output multipliers.
  */
-type Period = { until?: string; rate: TokenRate; offPeak?: TokenRate; long?: { above: number; input: number; output: number } };
+type LongRate = { above: number } & ({ input: number; output: number } | { rate: TokenRate });
+type Period = { until?: string; rate: TokenRate; offPeak?: TokenRate; long?: LongRate };
 
 const r = (input: number, output: number, cacheRead: number, cacheWrite = input): TokenRate => ({ input, output, cacheRead, cacheWrite });
 
-/** GPT-6.2 over 272K input tokens in a request: the whole request at 2x input and cache, 1.5x output. */
-const GPT_62_LONG = { above: 272_000, input: 2, output: 1.5 };
+/**
+ * GPT-6.2 Sol / Astra, GPT-6.1 Sol and GPT-6 Astra over 272K input tokens in a request: the whole request at 2x input
+ * and cache, 1.5x output (6.1 Sol and 6 Astra listed with long rates when checked 2026-11-19).
+ */
+const GPT_LONG = { above: 272_000, input: 2, output: 1.5 };
 
 const OPENAI: Record<string, Period[]> = {
-  'gpt-6.2-sol': [{ rate: r(2, 10, 0.1, 2.5), long: GPT_62_LONG }],
-  'gpt-6.2-astra': [{ rate: r(8, 40, 0.4, 10), long: GPT_62_LONG }],
-  'gpt-6-astra': [{ rate: r(10, 50, 1, 12.5) }],
-  'gpt-6.1-sol': [{ rate: r(2, 10, 0.1, 2.5) }],
+  'gpt-6.2-sol': [{ rate: r(2, 10, 0.1, 2.5), long: GPT_LONG }],
+  'gpt-6.2-astra': [{ rate: r(8, 40, 0.4, 10), long: GPT_LONG }],
+  'gpt-6-astra': [{ rate: r(10, 50, 1, 12.5), long: GPT_LONG }],
+  'gpt-6.1-sol': [{ rate: r(2, 10, 0.1, 2.5), long: GPT_LONG }],
   'gpt-6.1-terra': [{ rate: r(1, 5, 0.05, 1.25) }],
   'gpt-6-luna': [{ rate: r(0.1, 0.5, 0.01, 0.125) }],
   'gpt-6-sol': [{ rate: r(2, 10, 0.2, 2.5) }],
@@ -72,6 +80,8 @@ const GEMINI: Record<string, Period[]> = {
   'gemini-4-carbon': [{ until: '2026-12-01', rate: r(2, 10, 0.1) }, { rate: r(4, 20, 0.2) }],
   // Flat over the whole 1M context (checked 2026-11-14).
   'gemini-4-hydrogen': [{ rate: r(1.5, 7.5, 0.075) }],
+  // Standard tier, no free tier, no promotional period (checked 2026-11-19).
+  'gemini-4-neon': [{ rate: r(3, 15, 0.15) }],
   'gemini-3.8-flash': [{ until: '2027-01-01', rate: r(0.75, 3.75, 0.075) }, { rate: r(1.5, 7.5, 0.15) }],
   'gemini-3.6-flash': [{ until: '2027-01-01', rate: r(0.75, 3.75, 0.075) }, { rate: r(1.5, 7.5, 0.15) }],
   'gemini-3.5-flash-lite': [{ rate: r(0.3, 2.5, 0.03) }],
@@ -101,6 +111,54 @@ const GLM: Record<string, Period[]> = {
   'glm-4.5': [{ rate: r(0.6, 2.2, 0.11) }],
   'glm-4.5-air': [{ rate: r(0.2, 1.1, 0.03) }],
 };
+
+type StudioRates = { beijing: Period; singapore: Period };
+const QWEN_38_MAX: StudioRates = {
+  beijing: { rate: r(1.65, 4.951, 0.206, 2.063) },
+  singapore: { rate: r(2, 6, 0.25, 2.5) },
+};
+const QWEN_37_PLUS: StudioRates = {
+  beijing: { rate: r(0.276, 1.101, 0.056, 0.344), long: { above: 256_000, rate: r(0.826, 3.301, 0.166, 1.032) } },
+  singapore: { rate: r(0.4, 1.6, 0.08, 0.5), long: { above: 256_000, rate: r(1.2, 4.8, 0.24, 1.5) } },
+};
+const QWEN: Record<string, StudioRates> = {
+  'qwen4-max': {
+    beijing: { rate: r(1.413, 4.24, 0.071, 1.767) },
+    singapore: { rate: r(1.5, 4.5, 0.075, 1.875) },
+  },
+  'qwen3.7-plus': QWEN_37_PLUS,
+  'qwen3.7-plus-2026-05-26': QWEN_37_PLUS,
+  'qwen3.8-max': QWEN_38_MAX,
+  'qwen3.8-max-0902': QWEN_38_MAX,
+  'qwen3.8-flash': {
+    beijing: { rate: r(0.113, 0.382, 0.014, 0.177) },
+    singapore: { rate: r(0.15, 0.47, 0.016, 0.2) },
+  },
+};
+
+const KIMI_USD: Record<string, Period> = {
+  'kimi-k3.1-pro': { rate: r(2, 10, 0.2, 2) },
+  'kimi-k3.1-pro-highspeed': { rate: r(4, 20, 0.2, 4) },
+  'kimi-k3': { rate: r(3, 15, 0.3, 3) },
+};
+
+function pricingHost(baseUrl?: string): string {
+  if (!baseUrl) return '';
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === 'https:' ? url.hostname.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+function qwenRegion(model: string, host: string): Period | null {
+  const rates = QWEN[model];
+  if (!rates) return null;
+  if (host === 'dashscope.aliyuncs.com' || host.endsWith('.cn-beijing.maas.aliyuncs.com')) return rates.beijing;
+  if (host === 'dashscope-intl.aliyuncs.com' || host.endsWith('.ap-southeast-1.maas.aliyuncs.com')) return rates.singapore;
+  return null;
+}
 
 /**
  * DeepSeek's peak hours: 01:00-04:00 and 06:00-10:00 UTC (09:00-12:00 and 14:00-18:00 Beijing time), Monday to Friday.
@@ -179,15 +237,20 @@ export function priceModelKey(runtimeKind: string, model: string): string {
  * The list rate for a model on a local date (YYYY-MM-DD), or null when the table has no price for it. With the moment
  * `at`, an off-peak rate applies outside peak hours; without it the peak rate does.
  */
-export function listRate(runtimeKind: string, model: string | null, date: string, at?: Date): TokenRate | null {
-  const p = period(runtimeKind, model, date);
+export function listRate(runtimeKind: string, model: string | null, date: string, at?: Date, baseUrl?: string): TokenRate | null {
+  const p = period(runtimeKind, model, date, baseUrl);
   if (!p) return null;
   return p.offPeak && at && !deepSeekPeak(at) ? p.offPeak : p.rate;
 }
 
-function period(runtimeKind: string, model: string | null, date: string): Period | null {
+function period(runtimeKind: string, model: string | null, date: string, baseUrl?: string): Period | null {
   if (!model) return null;
   const key = priceModelKey(runtimeKind, model);
+  if (runtimeKind === 'chat') {
+    const host = pricingHost(baseUrl);
+    if (Object.hasOwn(QWEN, key)) return qwenRegion(key, host);
+    if (Object.hasOwn(KIMI_USD, key)) return host === 'api.moonshot.ai' ? KIMI_USD[key]! : null;
+  }
   for (const table of TABLES[runtimeKind] ?? []) {
     const periods = table[key];
     if (periods) return periods.find((x) => !x.until || date < x.until) ?? periods[periods.length - 1]!;
@@ -205,12 +268,13 @@ export function localDate(d = new Date()): string {
  * USD at list price for tokens used on `date` (at the moment `at`, when known); null when the model has no price here.
  * `oneRequest`: the tokens are one request's, so a long-input rate applies when the request is over its threshold.
  */
-export function estimateCostUsd(runtimeKind: string, model: string | null, date: string, t: PricedTokens, at?: Date, oneRequest = false): number | null {
-  const rate = listRate(runtimeKind, model, date, at);
+export function estimateCostUsd(runtimeKind: string, model: string | null, date: string, t: PricedTokens, at?: Date, oneRequest = false, baseUrl?: string): number | null {
+  let rate = listRate(runtimeKind, model, date, at, baseUrl);
   if (!rate) return null;
-  const long = oneRequest ? period(runtimeKind, model, date)?.long : undefined;
+  const long = oneRequest ? period(runtimeKind, model, date, baseUrl)?.long : undefined;
   const over = !!long && t.input + t.cacheRead + t.cacheWrite > long.above;
-  const fin = over ? long.input : 1;
-  const fout = over ? long.output : 1;
+  if (over && 'rate' in long) rate = long.rate;
+  const fin = over && 'input' in long ? long.input : 1;
+  const fout = over && 'output' in long ? long.output : 1;
   return (fin * (t.input * rate.input + t.cacheRead * rate.cacheRead + t.cacheWrite * rate.cacheWrite) + fout * t.output * rate.output) / 1_000_000;
 }

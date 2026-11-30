@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import type { AgentWithStatus, AttachmentInfo, DeliveryInfo, Message, Room, RuntimeDescriptor, SteerSkip } from '../../../shared/protocol.ts';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import type { AgentWithStatus, DeliveryInfo, HandoffRequest, Message, Room, RuntimeDescriptor, SteerSkip, WorkflowStartRequest } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
-import { ATTACH_FILES_EVENT, useAttachmentDrafts } from '../attachments.ts';
+import type { WorkflowAttention } from '../attention.ts';
+import { isOpenCodeFreeModel } from '../model-groups.ts';
 import { usePrefs, useT } from '../i18n.tsx';
 import { sentHistory } from '../composer-logic.ts';
 import { Composer } from './Composer.tsx';
+import { canEditQueuedCopy, withdrawForEdit } from '../queued-copies.ts';
+import { MessageDeliveryChips } from './DeliveryChips.tsx';
 import { HelpTip } from './HelpTip.tsx';
+import type { HandoffSelection } from './Handoff.tsx';
 import { Icon } from './Icon.tsx';
 import { MessageItem } from './MessageItem.tsx';
 import { ActivityGroup, foldsIntoGroup } from './RuntimeEvents.tsx';
@@ -99,13 +103,15 @@ function groupRows(messages: Message[]): Row[] {
 export function ChatView(props: {
   room: Room;
   messages: Message[] | null;
+  queuedBeforePage?: Message[];
   agents: Record<string, AgentWithStatus>;
   members: AgentWithStatus[];
   deliveries: DeliveryInfo[];
   runtimes: RuntimeDescriptor[];
   /** Opens a member's settings (from the slash-command list). */
   onOpenMember?: (agentId: string) => void;
-  onSend: (body: string, clientMessageId: string, attachmentIds: string[], steer: boolean, quotedFrom: string[]) => Promise<SteerSkip[]>;
+  onSend: (body: string, clientMessageId: string, attachmentIds: string[], steer: boolean, quotedFrom: string[], handoff?: HandoffRequest, workflow?: WorkflowStartRequest) => Promise<{ message: Message; queued?: SteerSkip[] }>;
+  workflowTemplatesRevision?: number;
   onError: (err: unknown) => void;
   /** Loads the page before `beforeSeq` into the chat; resolves whether there may be more before it. */
   onLoadOlder?: (beforeSeq: number) => Promise<boolean>;
@@ -114,25 +120,24 @@ export function ChatView(props: {
   /** Small windows: the chat list and the members are drawers opened from the header. */
   onOpenRooms?: () => void;
   onOpenMembers?: () => void;
+  onOpenBrowser?: () => void;
+  /** Opens this chat in a window of its own (absent in that window). */
+  onOpenWindow?: () => void;
+  browserOpen?: boolean;
+  onOpenTerminal?: () => void;
+  terminalOpen?: boolean;
   /** Approvals waiting in other chats (shown on the chat-list button when the list is hidden). */
   pendingElsewhere?: number;
   /** Scrolls to this approval card when `n` changes (application menu → Next approval). */
   focusApproval?: { seq: number; n: number } | null;
+  workflowsWaiting?: WorkflowAttention[];
 }) {
-  const { t, lang } = usePrefs();
+  const { t, lang, showWorkflowShortcut } = usePrefs();
+  const workflowPicker = useRef<(() => void) | null>(null);
+  const workflowPickerButton = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
-  const attachments = useAttachmentDrafts(props.room.id, t, props.onError);
-  // "Attach to Message" on a cited file (the file's right-click menu in the desktop app).
-  const addAttachments = attachments.add;
-  useEffect(() => {
-    const onAttach = (e: Event) => {
-      const files = (e as CustomEvent<File[]>).detail;
-      if (Array.isArray(files) && files.length) addAttachments(files);
-    };
-    window.addEventListener(ATTACH_FILES_EVENT, onAttach);
-    return () => window.removeEventListener(ATTACH_FILES_EVENT, onAttach);
-  }, [addAttachments]);
+  const addAttachmentsRef = useRef<((files: File[]) => void) | null>(null);
   // Read only when ↑ is pressed (not on every streamed update of the message list).
   const messagesRef = useRef(props.messages);
   messagesRef.current = props.messages;
@@ -158,7 +163,7 @@ export function ChatView(props: {
       if (!hasFiles(e)) return;
       e.preventDefault();
       setDragDepth(0);
-      attachments.add(Array.from(e.dataTransfer.files));
+      addAttachmentsRef.current?.(Array.from(e.dataTransfer.files));
     },
   };
 
@@ -167,10 +172,22 @@ export function ChatView(props: {
   const fromSeq = from?.roomId === props.room.id ? from.seq : null;
   const windowRef = useRef<{ start: number; ranges: SeqRange[] }>({ start: 0, ranges: [] });
 
+  // Scrolled away from the newest message: the jump-to-latest button shows.
+  const [atBottom, setAtBottom] = useState(true);
+  const toLatest = () => {
+    const el = listRef.current;
+    if (!el) return;
+    stickRef.current = true;
+    setAtBottom(true);
+    if (fromSeq !== null) setFrom(null);
+    el.scrollTop = el.scrollHeight;
+  };
+
   const onScroll = () => {
     const el = listRef.current;
     if (!el) return;
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    setAtBottom(stickRef.current);
     // At the newest message: only the newest rows again. Scrolled up: the rendered rows stay while new ones arrive.
     const w = windowRef.current;
     if (stickRef.current) {
@@ -183,6 +200,7 @@ export function ChatView(props: {
   // Another chat starts at its newest message (a layout effect, so it runs before the two below).
   useLayoutEffect(() => {
     stickRef.current = true;
+    setAtBottom(true);
   }, [props.room.id]);
 
   useLayoutEffect(() => {
@@ -229,6 +247,7 @@ export function ChatView(props: {
       });
   };
   const rows = useMemo(() => groupRows(props.messages ?? []), [props.messages]);
+  const lastUserMessageSeq = useMemo(() => props.messages?.findLast((m) => m.kind === 'chat' && m.senderKind === 'user')?.seq ?? 0, [props.messages]);
   const ranges = useMemo(() => rows.map(rowRange), [rows]);
   const start = windowStart(ranges, fromSeq);
   windowRef.current = { start, ranges };
@@ -258,9 +277,40 @@ export function ChatView(props: {
     stickRef.current = false;
     card.scrollIntoView({ block: 'center' });
   });
+  const workflowFocus = useRef<{ roomId: string; seq: number; keyboard: boolean } | null>(null);
+  const [, refreshFocus] = useState(0);
+  const focusWorkflow = (seq: number, keyboard: boolean) => {
+    workflowFocus.current = { roomId: room.id, seq, keyboard };
+    refreshFocus((n) => n + 1);
+  };
+  useLayoutEffect(() => {
+    const request = workflowFocus.current;
+    if (!request || request.roomId !== props.room.id) return;
+    const card = listRef.current?.querySelector<HTMLElement>(`article[data-seq="${request.seq}"] .workflow-card`);
+    if (!card) {
+      if (firstSeq !== undefined && request.seq < firstSeq && props.messages?.some((m) => m.seq === request.seq)) {
+        setFrom({ roomId: props.room.id, seq: request.seq });
+      }
+      return;
+    }
+    workflowFocus.current = null;
+    stickRef.current = false;
+    if (request.keyboard) card.focus({ preventScroll: true });
+    card.scrollIntoView({ block: 'start' });
+  });
 
   const hasMock = props.members.some((m) => m.isMock);
-  const metered = props.members.filter((m) => m.billing === 'metered_api');
+  // The Codex app's update that Harness Team's Codex process keeps from installing (Windows), in chats with Codex members.
+  const desktopUpdate = props.members.some((m) => m.runtimeKind === 'codex') ? (props.runtimes.find((r) => r.kind === 'codex')?.desktopUpdate ?? null) : null;
+  const [desktopBusy, setDesktopBusy] = useState(false);
+  const desktopAction = (action: 'release' | 'resume' | 'dismiss') => {
+    setDesktopBusy(true);
+    void api
+      .codexDesktopUpdate(action)
+      .catch(props.onError)
+      .finally(() => setDesktopBusy(false));
+  };
+  const metered = props.members.filter((m) => m.billing === 'metered_api' && !isOpenCodeFreeModel(m.runtimeKind, m.model ?? m.effective?.model));
   const meteredKey = metered.map((m) => m.id).join(',');
   const [, setClosedTick] = useState(0);
   // Shown again after a restart, or once the billed members change.
@@ -274,6 +324,34 @@ export function ChatView(props: {
     }
     return map;
   }, [props.deliveries]);
+  const queuedMessages = useMemo(() => {
+    const queuedIds = new Set(props.deliveries.filter((d) => d.state === 'queued' || d.state === 'held').map((d) => d.messageId));
+    if (!queuedIds.size) return [];
+    const messages = new Map<string, Message>();
+    for (const m of [...(props.queuedBeforePage ?? []), ...(props.messages ?? [])]) {
+      if (queuedIds.has(m.id) && m.kind === 'chat' && m.senderKind !== 'system' && m.meta?.type !== 'withdrawn') messages.set(m.id, m);
+    }
+    return [...messages.values()].sort((a, b) => a.seq - b.seq);
+  }, [props.deliveries, props.messages, props.queuedBeforePage]);
+  const queueListId = useId();
+  const hasMultipleQueued = queuedMessages.length > 1;
+  const [expandedQueueRoom, setExpandedQueueRoom] = useState<string | null>(null);
+  const queueExpanded = hasMultipleQueued && expandedQueueRoom === props.room.id;
+  useEffect(() => {
+    setExpandedQueueRoom(null);
+  }, [props.room.id, hasMultipleQueued]);
+  const pendingApprovals = useMemo(() => new Set((props.messages ?? []).flatMap((message) =>
+    message.replyTo && message.meta?.type === 'approval' && message.meta.state === 'pending' ? [message.replyTo] : [],
+  )), [props.messages]);
+  const reviewReplies = useMemo(() => {
+    const replies = new Map<string, string>();
+    for (const message of props.messages ?? []) {
+      if (message.replyTo && message.kind === 'chat' && message.senderKind === 'agent' && message.status === 'complete' && message.body.trim()) {
+        replies.set(`${message.replyTo}:${message.senderId}`, message.body.trim());
+      }
+    }
+    return replies;
+  }, [props.messages]);
   // Where a message without an @mention goes (as the server routes it): the room's one default responder, else the
   // member that last posted a chat message. Several default responders: none (a command goes to one member).
   const defaultMemberId = useMemo(() => {
@@ -309,20 +387,26 @@ export function ChatView(props: {
 
   // Text selected in the messages can be quoted into the composer.
   const quoteRef = useRef<((text: string, from: string[]) => void) | null>(null);
+  const handoffRef = useRef<HandoffSelection | null>(null);
+  const selectHandoff = useCallback<HandoffSelection>((...args) => handoffRef.current?.(...args), []);
   // A queued message of the user's can be taken back; with "edit" its text and attachments return to the composer.
-  const editRef = useRef<((body: string, attachments: AttachmentInfo[]) => void) | null>(null);
   const onErrorNow = useRef(props.onError);
   onErrorNow.current = props.onError;
   const withdraw = useCallback(async (m: Message, edit: boolean) => {
+    if (edit && !canEditQueuedCopy(m.roomId)) {
+      onErrorNow.current(new Error(t('queue.ordinaryDraftFirst')));
+      return;
+    }
     try {
-      const r = await api.withdrawMessage(m.id);
-      if (!r.removed) return;
-      if (edit && editRef.current) editRef.current(r.body, r.attachments);
-      else for (const a of r.attachments) void api.deleteAttachment(a.id).catch(() => {});
+      if (edit) await withdrawForEdit(m);
+      else {
+        const r = await api.withdrawMessage(m.id);
+        if (r.removed) for (const a of r.attachments) void api.deleteAttachment(a.id).catch(() => {});
+      }
     } catch (err) {
       onErrorNow.current(err);
     }
-  }, []);
+  }, [t]);
   // A queued message (the user's, or one a member handed on) can be added to the running turn; members it cannot go to are shown by the composer.
   const steerSkipsRef = useRef<((skips: SteerSkip[]) => void) | null>(null);
   const steerQueued = useCallback(async (m: Message) => {
@@ -389,6 +473,28 @@ export function ChatView(props: {
             </span>
           )}
         </div>
+        {showWorkflowShortcut && n > 0 && (
+          <button ref={workflowPickerButton} type="button" className="icon-btn workflow-shortcut" title={t('flow.shortcutLabel')} aria-label={t('flow.shortcutLabel')}
+            onClick={() => workflowPicker.current?.()}><Icon name="list" /></button>
+        )}
+        {props.onOpenTerminal && (
+          <button type="button" className={`icon-btn chat-terminal-btn${props.terminalOpen ? ' is-on' : ''}`}
+            aria-pressed={!!props.terminalOpen} aria-label={t('terminal.title')} title={t('terminal.title')} onClick={props.onOpenTerminal}>
+            <Icon name="terminal" />
+          </button>
+        )}
+        {props.onOpenBrowser && (
+          <button
+            type="button"
+            className={`icon-btn chat-browser-btn${props.browserOpen ? ' is-on' : ''}`}
+            aria-pressed={!!props.browserOpen}
+            aria-label={t('settings.browserEmbedded')}
+            title={t('settings.browserEmbedded')}
+            onClick={props.onOpenBrowser}
+          >
+            <Icon name="globe" />
+          </button>
+        )}
         {/* Agent-to-agent relay only matters once two agents share the room. */}
         {(n >= 2 || room.autoPaused) && (
           <div className="relay">
@@ -420,6 +526,11 @@ export function ChatView(props: {
               <Icon name={room.autoPaused ? 'play' : 'pause'} />
             </button>
           </div>
+        )}
+        {props.onOpenWindow && (
+          <button type="button" className="icon-btn" aria-label={t('chat.openWindow')} title={t('chat.openWindow')} onClick={props.onOpenWindow}>
+            <Icon name="external" />
+          </button>
         )}
         {props.onOpenMembers && (
           <button
@@ -482,6 +593,38 @@ export function ChatView(props: {
           {t('chat.mock')}
         </div>
       )}
+      {desktopUpdate && (
+        <div className={`banner${desktopUpdate.state === 'releasing' ? '' : ' banner-row'}${desktopUpdate.state === 'blocked' || desktopUpdate.state === 'stale' ? ' banner-closable' : ''}`} role="status">
+          <span>
+            {desktopUpdate.state === 'blocked'
+              ? t('codexUpdate.blocked', { from: desktopUpdate.from, to: desktopUpdate.to ?? '' })
+              : desktopUpdate.state === 'releasing'
+                ? t('codexUpdate.releasing')
+                : desktopUpdate.state === 'released'
+                  ? desktopUpdate.left
+                    ? t('codexUpdate.releasedLeft', { n: desktopUpdate.left })
+                    : desktopUpdate.unverified
+                      ? t('codexUpdate.releasedUnverified')
+                      : t('codexUpdate.released')
+                  : t('codexUpdate.stale')}
+          </span>
+          {desktopUpdate.state === 'blocked' && (
+            <button type="button" disabled={desktopBusy} onClick={() => desktopAction('release')}>
+              {t('codexUpdate.release')}
+            </button>
+          )}
+          {desktopUpdate.state === 'released' && (
+            <button type="button" disabled={desktopBusy} onClick={() => desktopAction('resume')}>
+              {t('codexUpdate.resume')}
+            </button>
+          )}
+          {(desktopUpdate.state === 'blocked' || desktopUpdate.state === 'stale') && (
+            <button type="button" className="icon-btn" title={t('common.close')} aria-label={t('common.close')} disabled={desktopBusy} onClick={() => desktopAction('dismiss')}>
+              <Icon name="x" size={14} />
+            </button>
+          )}
+        </div>
+      )}
       <div className="messages" ref={listRef} onScroll={onListScroll} onMouseUp={pickQuote} onKeyUp={pickQuote} onTouchEnd={pickQuote}>
         {props.messages === null && <div className="empty-room">{t('common.loading')}</div>}
         {props.messages?.length === 0 && (
@@ -515,10 +658,31 @@ export function ChatView(props: {
               showAvatar={showAvatar}
               onWithdraw={withdraw}
               onSteer={steerQueued}
+              onHandoff={n > 1 ? selectHandoff : undefined}
+              onActionError={props.onError}
+              offline={props.offline}
+              templatesRevision={props.workflowTemplatesRevision}
+              compactResume={m.meta?.type === 'notice' && !!m.meta.resume && m.seq < lastUserMessageSeq}
+              workflowActivity={m.meta?.type === 'workflow' ? { deliveries: byMessage, pendingApprovals, reviewReplies } : undefined}
             />,
             ...changesAfter([m]),
           ];
         })}
+        {!atBottom && (
+          <div className="jump-latest">
+            <button type="button" className="jump-latest-btn" title={t('chat.toLatest')} aria-label={t('chat.toLatest')} onClick={toLatest}>
+              {busyMembers > 0 ? (
+                <span className="working-dots" aria-hidden="true">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              ) : (
+                <Icon name="chevronDown" size={16} />
+              )}
+            </button>
+          </div>
+        )}
       </div>
       {quotePop && (
         <QuotePop
@@ -531,20 +695,60 @@ export function ChatView(props: {
           onClose={closeQuote}
         />
       )}
+      {!!props.workflowsWaiting?.length && <ul className="workflow-attention" aria-live="polite">
+        {props.workflowsWaiting.map(({ seq, name, reason }) => <li key={seq}>
+          <span>{t('flow.pendingNotice', { name, reason: t(`flow.hold.${reason}`) })}</span>
+          <button type="button" className="chip-btn" onClick={() => focusWorkflow(seq, true)}>{t('flow.openRun')}</button>
+        </li>)}
+      </ul>}
+      {queuedMessages.length > 0 && (
+        <section className="composer-queue" aria-label={t('chat.queued', { n: queuedMessages.length })}>
+          {hasMultipleQueued && <span className="composer-queue-count" title={t('chat.queued', { n: queuedMessages.length })}>{queuedMessages.length}</span>}
+          <ul id={queueListId} className={`composer-queue-list${queueExpanded ? ' is-expanded' : ''}`}>
+            {(queueExpanded ? queuedMessages : queuedMessages.slice(-1)).map((message) => {
+              const files = message.attachments?.map((a) => a.name).join(', ') ?? '';
+              return (
+                <li key={message.id}>
+                  {files && <span className="composer-queue-files" title={files}><Icon name="paperclip" size={12} />{message.attachments!.length}</span>}
+                  <span className="composer-queue-preview" title={message.body || files}>{message.body || files}</span>
+                  <MessageDeliveryChips message={message} deliveries={byMessage.get(message.id)} agents={props.agents}
+                    onWithdraw={withdraw} onSteer={steerQueued} compact />
+                </li>
+              );
+            })}
+          </ul>
+          {hasMultipleQueued && (
+            <button type="button" className="composer-queue-toggle" aria-controls={queueListId}
+              aria-expanded={queueExpanded} aria-label={t(queueExpanded ? 'chat.collapseQueue' : 'chat.expandQueue')}
+              title={t(queueExpanded ? 'chat.collapseQueue' : 'chat.expandQueue')}
+              onClick={() => setExpandedQueueRoom(queueExpanded ? null : room.id)}>
+              <Icon name="chevronDown" size={14} />
+            </button>
+          )}
+        </section>
+      )}
       <Composer
         key={room.id}
         quoteRef={quoteRef}
-        editRef={editRef}
+        handoffRef={handoffRef}
+        workflowPickerRef={workflowPicker}
+        workflowPickerButtonRef={workflowPickerButton}
         steerSkipsRef={steerSkipsRef}
         roomId={room.id}
+        lastUserSeq={props.messages?.findLast((message) => message.senderKind === 'user')?.seq}
         history={history}
         roomName={room.name}
+        workflowTemplatesRevision={props.workflowTemplatesRevision}
         members={props.members}
-        attachments={attachments}
+        memberWorkspaces={room.memberWorkspaces}
+        addAttachmentsRef={addAttachmentsRef}
         runtimes={props.runtimes}
         defaultMemberId={defaultMemberId}
         onOpenMember={props.onOpenMember}
         onSend={props.onSend}
+        onMessageSent={(message) => {
+          if (message.meta?.type === 'workflow') focusWorkflow(message.seq, false);
+        }}
         onError={props.onError}
         offline={props.offline}
       />

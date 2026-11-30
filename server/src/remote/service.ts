@@ -112,10 +112,17 @@ const HANDSHAKE_MS = 15_000;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const NAME_MAX = 64;
 const PLATFORMS = new Set(['ios', 'android', 'windows', 'mac', 'linux', 'other']);
-const METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 /** How long the other computers stay connected after the Remote dialog last asked (it asks again while open). */
 const WATCH_MS = 45_000;
 const OWN_PLATFORM = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'mac' : process.platform === 'linux' ? 'linux' : 'other';
+
+/** Dictation on a device (open, send audio, end, drop): like transcribing, the recording is the device's own. */
+function dictationCall(method: string, p: string): boolean {
+  if (p === '/api/voice/dictations') return method === 'POST';
+  if (/^\/api\/voice\/dictations\/[\w-]+$/.test(p)) return method === 'DELETE';
+  return method === 'POST' && /^\/api\/voice\/dictations\/[\w-]+\/(?:audio|end)$/.test(p);
+}
 
 /** What a paired device may ask the local server for. */
 export function remotePathAllowed(method: string, path: string): boolean {
@@ -129,7 +136,7 @@ export function remotePathAllowed(method: string, path: string): boolean {
   } catch {
     return false;
   }
-  if (method === 'GET' && (p === '/' || p === '/index.html' || p === '/favicon.svg' || /^\/assets\/[\w.-]+$/.test(p))) return true;
+  if ((method === 'GET' || method === 'HEAD') && (p === '/' || p === '/index.html' || p === '/favicon.svg' || /^\/assets\/[\w.-]+$/.test(p))) return true;
   // The server routes on the non-empty segments, so "/api//chat-providers" would reach the same handler as
   // "/api/chat-providers": only a path written the one way is checked below. (It does not decode the segments it
   // routes on, so an escaped name reaches no handler.)
@@ -140,6 +147,12 @@ export function remotePathAllowed(method: string, path: string): boolean {
   // The open pairing's code and QR secret are for this computer's own screen.
   if (p.startsWith('/api/remote/pairing')) return false;
   if (p.startsWith('/api/chat-providers') && method !== 'GET') return false;
+  // Terminals: a device sees the tabs, types into them, opens and closes them (it can already approve members' commands
+  // and change their permissions); the shell setting and the tabs' size are this computer's.
+  if (p.startsWith('/api/terminal/') && method !== 'GET') return false;
+  if (/^\/api\/rooms\/[^/]+\/terminals\/[^/]+\/resize$/.test(p)) return false;
+  // Voice input: a device records and has it transcribed; installing or removing the component is this computer's.
+  if ((p === '/api/voice' || p.startsWith('/api/voice/')) && method !== 'GET' && !(method === 'POST' && p === '/api/voice/transcribe') && !dictationCall(method, p)) return false;
   return true;
 }
 
@@ -177,6 +190,20 @@ export class RemoteService {
 
   get available(): boolean {
     return !!this.opts.relayUrl && !!this.opts.appUrl;
+  }
+
+  /** The relay's site for share links (its origin), whether or not remote access is on; null without one. */
+  shareSite(): string | null {
+    try {
+      return this.opts.appUrl ? new URL(this.opts.appUrl).origin : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Signs a share link request with this computer's own key (shares.ts). */
+  signShare(message: Uint8Array): { pub: string; sig: string } {
+    return { pub: b64u(edPublic(this.identity.ed)), sig: b64u(edSign(this.identity.ed, message)) };
   }
 
   start(): void {
@@ -257,8 +284,8 @@ export class RemoteService {
     }
   }
 
-  private saveDevices() {
-    this.writeFile('devices.json', JSON.stringify(this.devices, null, 2));
+  private saveDevices(list = this.devices) {
+    this.writeFile('devices.json', JSON.stringify(list, null, 2));
   }
 
   private writeFile(name: string, text: string) {
@@ -295,8 +322,8 @@ export class RemoteService {
     }
   }
 
-  private saveComputers() {
-    this.writeFile('computers.json', JSON.stringify(this.computers, null, 2));
+  private saveComputers(list = this.computers) {
+    this.writeFile('computers.json', JSON.stringify(list, null, 2));
   }
 
   /**
@@ -331,8 +358,13 @@ export class RemoteService {
         (c) => {
           if (this.closed) return;
           if (c.desktopId === this.desktopId) return fail("that is this computer's own code", '这是本机的验证码');
-          this.computers = [...this.computers.filter((x) => x.desktopId !== c.desktopId), c];
-          this.saveComputers();
+          const next = [...this.computers.filter((x) => x.desktopId !== c.desktopId), c];
+          try {
+            this.saveComputers(next);
+          } catch {
+            return fail('could not save the computer', '无法保存这台电脑');
+          }
+          this.computers = next;
           if (this.watchTimer) this.watchOne(c);
         },
         (err) => {
@@ -401,11 +433,12 @@ export class RemoteService {
 
   forgetComputer(desktopId: string): RemoteState {
     if (!this.computers.some((c) => c.desktopId === desktopId)) throw new RemoteError(404, 'no such computer', '没有这台电脑');
+    const rest = this.computers.filter((c) => c.desktopId !== desktopId);
+    this.saveComputers(rest);
+    this.computers = rest;
     const s = this.watched.get(desktopId);
     this.watched.delete(desktopId);
     s?.close();
-    this.computers = this.computers.filter((c) => c.desktopId !== desktopId);
-    this.saveComputers();
     this.changed();
     return this.state();
   }
@@ -428,16 +461,18 @@ export class RemoteService {
     if (!d) throw new RemoteError(404, 'no such device', '没有这个设备');
     const n = name.trim().slice(0, NAME_MAX);
     if (!n) throw new RemoteError(400, 'name required', '名称不能为空');
-    d.name = n;
-    this.saveDevices();
+    const next = this.devices.map((x) => (x === d ? { ...x, name: n } : x));
+    this.saveDevices(next);
+    this.devices = next;
     this.changed();
     return this.state();
   }
 
   async removeDevice(id: string): Promise<RemoteState> {
     if (!this.devices.some((x) => x.id === id)) throw new RemoteError(404, 'no such device', '没有这个设备');
-    this.devices = this.devices.filter((x) => x.id !== id);
-    this.saveDevices();
+    const rest = this.devices.filter((x) => x.id !== id);
+    this.saveDevices(rest);
+    this.devices = rest;
     // Tell its open connections before closing them (and the relay connection, when no device is left). From now on
     // they get nothing more: no events, and their requests are not run (onSessionMessage checks the list).
     const open = [...this.conns.values()].filter((c) => c.deviceId === id);
@@ -669,11 +704,7 @@ export class RemoteService {
   }
 
   private connGone(c: Conn) {
-    const d = this.devices.find((x) => x.id === c.deviceId);
-    if (d) {
-      d.lastSeenAt = new Date().toISOString();
-      this.saveDevices();
-    }
+    this.seen(c);
     this.changed();
   }
 
@@ -857,12 +888,20 @@ export class RemoteService {
     c.stage = 'open';
     // The relay counts this connection's traffic against this computer from now on (before, only its own small budget).
     this.sendControl({ t: 'authed', conn: c.id });
-    const d = this.devices.find((x) => x.id === c.deviceId);
-    if (d) {
-      d.lastSeenAt = new Date().toISOString();
-      this.saveDevices();
-    }
+    this.seen(c);
     this.changed();
+  }
+
+  /** When the device was last online: shown in the list, saved when it can be (a failed write does not end anything). */
+  private seen(c: Conn) {
+    const d = this.devices.find((x) => x.id === c.deviceId);
+    if (!d) return;
+    d.lastSeenAt = new Date().toISOString();
+    try {
+      this.saveDevices();
+    } catch {
+      // kept here; saved with the next change
+    }
   }
 
   private onSessionMessage(c: Conn, raw: unknown) {

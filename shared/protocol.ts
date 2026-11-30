@@ -5,7 +5,7 @@ export type { Localized, NoticeText } from './notices.ts';
 // Keep this file free of runtime dependencies so both sides can import it.
 
 /** `chat` = a chat member: Harness Team calls a model API with the user's own key (no external harness). */
-export type RuntimeKind = 'mock' | 'codex' | 'claude' | 'antigravity' | 'dsh' | 'opencode' | 'cursor' | 'grok' | 'kimi' | 'copilot' | 'chat';
+export type RuntimeKind = 'mock' | 'codex' | 'claude' | 'antigravity' | 'dsh' | 'opencode' | 'cursor' | 'grok' | 'kimi' | 'copilot' | 'codebuddy' | 'chat';
 
 /**
  * How far other members may orchestrate an Antigravity member (an automatic-orchestration permission, not an auth or
@@ -20,6 +20,35 @@ export type CollabMode = 'restricted' | 'full';
 export const COLLAB_WARNING_VERSION = 'ag-full-2026-11-07';
 /** Antigravity terms page linked from the warning. */
 export const ANTIGRAVITY_TERMS_URL = 'https://antigravity.google/terms';
+
+/**
+ * Alibaba Cloud Bailian's Token Plan (and Coding Plan) subscriptions may only be used interactively in the coding tools
+ * Alibaba lists, not by automation or other applications (Token Plan permissions page, read 2026-11-22). Harness Team
+ * does not take them: only pay-as-you-go API keys.
+ */
+export const BAILIAN_TOKEN_PLAN_TERMS_URL = 'https://help.aliyun.com/zh/model-studio/token-plan-permissions-and-usage';
+
+/** A Base URL of a Bailian subscription plan (token-plan.<region>.maas.aliyuncs.com, coding.dashscope.aliyuncs.com, …). */
+export function isBailianPlanUrl(baseUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return host.endsWith('.aliyuncs.com') && /^(token-plan|coding)[.-]/.test(host);
+}
+
+/** A Bailian subscription key (Token Plan keys start with sk-sp-) for a Bailian Base URL. */
+export function isBailianPlanKey(baseUrl: string, key: string): boolean {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return host.endsWith('.aliyuncs.com') && key.trim().startsWith('sk-sp-');
+}
 
 export type SenderKind = 'user' | 'agent' | 'system';
 
@@ -50,6 +79,11 @@ export interface Room {
   autoHopLimit: number | null;
   /** Project folder the room is grouped under in the sidebar; members added from other chats work here by default. */
   projectDir: string | null;
+  /**
+   * More project folders of this chat, after the main one (`projectDir`): members get them too, besides the folder
+   * they work in (#18451). Empty without a main one.
+   */
+  extraDirs: string[];
   /** Shown first in its group. */
   pinned: boolean;
   /** Moved to the archived section of the sidebar. Display only: the room keeps working. */
@@ -58,7 +92,7 @@ export interface Room {
   agentLanguage: AgentLanguage;
   /**
    * Members of this chat that share a working folder start their turns without waiting for each other; each turn is
-   * told who else is working in that folder. Default false: one member at a time per folder.
+   * told who else is working in that folder. Enabled by default for new chats.
    */
   parallelInFolder: boolean;
   /**
@@ -70,20 +104,29 @@ export interface Room {
   memberWorkspaces: Record<string, string>;
 }
 
+export const DEFAULT_ROOM_PARALLEL_IN_FOLDER = true;
+/** Project folders a chat may have besides its main one. */
+export const ROOM_EXTRA_DIRS_MAX = 10;
+
 export interface RoomPatch {
   /** 1-80 characters after trimming. */
   name?: string;
   autoPaused?: boolean;
   autoHopLimit?: number | null;
-  /** null = not grouped under a project. */
+  /** null = not grouped under a project (the extra folders go too). */
   projectDir?: string | null;
+  /** The chat's other project folders, in order; at most ROOM_EXTRA_DIRS_MAX. */
+  extraDirs?: string[];
+  /**
+   * With `extraDirs`: the list as the window showed it. Then only what was added and taken out against it changes; a
+   * folder another window added or took out meanwhile stays so (#18858). Without it, `extraDirs` is the whole list.
+   */
+  extraDirsBase?: string[];
   pinned?: boolean;
   archived?: boolean;
   agentLanguage?: AgentLanguage;
   parallelInFolder?: boolean;
 }
-
-export type TaskStatus = 'todo' | 'doing' | 'done';
 
 /** Token counts summed over turns. Disjoint: total = input + cacheRead + cacheWrite + output (reasoning is part of output). */
 export interface UsageTotals {
@@ -106,13 +149,17 @@ export interface UsageTotals {
 }
 
 export interface UsageGroup extends UsageTotals {
-  /** Project folder, model id, agent id or local date (YYYY-MM-DD); null = unknown. */
+  /** Project folder, room id, model id, agent id or local date (YYYY-MM-DD); null = unknown. */
   key: string | null;
-  /** Display text where the key alone is not readable (agents: "@handle"). */
+  /** Display text where the key alone is not readable (room name or "@handle"). */
   label?: string;
   /** byModel: the runtime that reported the model. */
   runtimeKind?: string;
 }
+
+export const USAGE_GROUPS = ['project', 'room', 'model', 'member'] as const;
+export type UsageGroupBy = typeof USAGE_GROUPS[number];
+export type UsageFilter = { group: UsageGroupBy; key: string | null; runtimeKind?: string };
 
 /** Only turns run by members inside Harness Team; usage from the CLIs used elsewhere is not counted. */
 export interface UsageSummary {
@@ -120,6 +167,7 @@ export interface UsageSummary {
   to: string | null;
   totals: UsageTotals;
   byProject: UsageGroup[];
+  byRoom: UsageGroup[];
   byModel: UsageGroup[];
   byAgent: UsageGroup[];
   /** Local calendar days, oldest first; days without usage are omitted. */
@@ -137,23 +185,6 @@ export const cacheHitRate = (u: Pick<UsageTotals, 'input' | 'cacheRead' | 'cache
 
 export const usageTotal =(u: Pick<UsageTotals, 'input' | 'cacheRead' | 'cacheWrite' | 'output'>): number =>
   u.input + u.cacheRead + u.cacheWrite + u.output;
-
-export interface Task {
-  id: number;
-  roomId: string;
-  title: string;
-  /** This stored title replaced source content; omitted on unchanged data. */
-  titleRedacted?: true;
-  /** A pre-provenance row contains a replacement marker of unknown origin. */
-  titleRedactionUncertain?: true;
-  status: TaskStatus;
-  /** Agent id of the assignee, or null when unassigned. */
-  assigneeId: string | null;
-  /** 'user' or the creating agent's id. Assigned by the Core from the trusted identity, never by the caller. */
-  createdBy: string;
-  createdAt: string;
-  updatedAt: string;
-}
 
 /**
  * When a scheduled task runs, in the local time of the machine the server runs on. `time` is "HH:MM" (24 h); `days`
@@ -308,6 +339,20 @@ export interface Agent {
    * API members: one of the model's ChatModelFields.speeds; null = the standard speed (nothing is sent).
    */
   speed: string | null;
+  /**
+   * The context window in tokens (CONTEXT_WINDOW_RANGES runtimes). Codex: model_context_window; Codex keeps it within
+   * the model's largest window, and with an API key input past LONG_CONTEXT_TOKENS is billed at the long-context rate (a
+   * subscription's quota has no such rate). OpenCode: the chosen model's limit.context. null = the model's own window.
+   */
+  contextWindow: number | null;
+  /**
+   * When the runtime compacts the conversation (AUTO_COMPACT_RANGE runtimes). Codex: the token count
+   * (model_auto_compact_token_limit). Claude Code: the auto-compact window (autoCompactWindow). OpenCode and dsh
+   * (AUTO_COMPACT_PERCENT): the percentage of the window. null = the runtime's own setting.
+   */
+  autoCompact: number | null;
+  /** Copilot members: the context tier (one of CONTEXT_TIERS.copilot, `--context`). null = Copilot's own setting. */
+  contextTier: string | null;
 }
 
 /** A member avatar: a base64 WebP / PNG / JPEG data URL, as the page makes it (128 px square). */
@@ -317,12 +362,67 @@ export const AGENT_AVATAR_MAX = 120_000;
 export const isAgentAvatar = (v: unknown): v is string => typeof v === 'string' && v.length <= AGENT_AVATAR_MAX && AGENT_AVATAR_RE.test(v);
 
 /** Runtimes that can have a default member avatar: shown for that runtime's members without a picture of their own. */
-export const AVATAR_DEFAULT_KINDS = ['claude', 'codex', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot'] as const;
+export const AVATAR_DEFAULT_KINDS = ['claude', 'codex', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy'] as const;
 export type AvatarDefaultKind = (typeof AVATAR_DEFAULT_KINDS)[number];
 /** Chat members take their default avatar per saved model provider: `chat:<ChatProvider.id>`. */
 export type AvatarDefaultKey = AvatarDefaultKind | `chat:${string}`;
 /** Default avatar per runtime or model provider (data URLs, see AGENT_AVATAR_RE); a missing key = the letter mark. Display only. */
 export type AvatarDefaults = Partial<Record<AvatarDefaultKey, string>>;
+/**
+ * How an @mention from one member reaches another that is working on a turn in the same chat: `queue` = with its next
+ * turn; `steer` = into the running turn when its runtime can take it (otherwise queued). Idle members start a turn
+ * either way, and messages from the user are not affected.
+ */
+export type RelayDelivery = 'queue' | 'steer';
+export const RELAY_DELIVERIES: readonly RelayDelivery[] = ['queue', 'steer'];
+/** Settings of the team as a whole, kept by the computer (`team-settings.json` in the data folder). */
+export interface TeamSettings {
+  relayDelivery: RelayDelivery;
+}
+export const DEFAULT_TEAM_SETTINGS: TeamSettings = { relayDelivery: 'queue' };
+
+/**
+ * Voice input (docs/VOICE_INPUT_DESIGN.md): an optional component of the computer that turns speech into text on the
+ * computer itself. `absent` = not installed; `downloading` (with `progress`); `ready`; `error` (with `error`).
+ * `wanted` = the user asked for it (installer checkbox or Settings); removing it turns this off. `supported` = this
+ * computer's platform has the speech runtime. Clients show the microphone only when the status is `ready`.
+ */
+export type VoiceStatus = 'absent' | 'downloading' | 'ready' | 'error';
+export interface VoiceState {
+  status: VoiceStatus;
+  wanted: boolean;
+  supported: boolean;
+  model: { name: string; license: string; bytes: number };
+  progress: { received: number; total: number } | null;
+  error: NoticeText | null;
+}
+/** What the computer turned a recording into: the text, the recording's length and how long recognition took. */
+export interface VoiceTranscript {
+  text: string;
+  audioMs: number;
+  ms: number;
+}
+/** Recordings sent for transcription: 16 kHz mono 16-bit PCM, at most this long. */
+export const VOICE_SAMPLE_RATE = 16000;
+export const VOICE_MAX_SECONDS = 60;
+/**
+ * Dictation (words appear while the user speaks): `POST /api/voice/dictations` opens one; the page sends what it
+ * recorded since its last request (16 kHz mono 16-bit PCM, `?offset=` = samples sent before, so a retry is not counted
+ * twice) and gets the words so far back; `…/end` waits for the last words. At most this long.
+ */
+export const VOICE_DICTATION_MAX_SECONDS = 600;
+export interface VoiceDictationStart {
+  id: string;
+  maxSeconds: number;
+}
+/** `text`: words of the pauses already reached (settled); `partial`: what is being said now (may still change). */
+export interface VoiceDictationState {
+  text: string;
+  partial: string;
+  /** Samples the computer has (the offset of the next request). */
+  received: number;
+}
+
 /**
  * The user's own look of the app (language, theme, colors, name and picture), kept by the computer so every window
  * and every paired device shows the same. Display only: agents never see the name or the picture.
@@ -336,6 +436,27 @@ export interface UiPrefs {
   userName: string;
   /** A data URL (see AGENT_AVATAR_RE), or null for the letter mark. */
   userAvatar: string | null;
+  /** Default for API members' thinking rows. Older preferences omit it and use expanded. */
+  expandApiReasoning?: boolean;
+  /** The workflow button next to Relay in chats (#2316). Older preferences omit it: hidden. */
+  showWorkflowShortcut?: boolean;
+}
+/**
+ * The order the user dragged the chat list into (#17141): project groups by key (the folder, lowercased and without
+ * trailing slashes; "" for chats without one) and chats by id. Those not listed (new ones) come after the listed ones,
+ * groups by name; within a group pinned chats stay first.
+ */
+export interface SidebarOrder {
+  groups: string[];
+  rooms: string[];
+}
+export const SIDEBAR_ORDER_LIMITS = { groups: 1000, groupKey: 4096, rooms: 10000, roomId: 100 } as const;
+export interface UiPrefsSnapshot {
+  prefs: UiPrefs | null;
+  /** Where it stands among the events (read, saved or sent at): the newer of two is the one with the higher. */
+  eventSeq?: number;
+  /** The host desktop's current OS appearance, independent of the saved theme choice. */
+  systemTheme?: 'light' | 'dark';
 }
 export const UI_USER_NAME_MAX = 40;
 export const isAvatarDefaultKind = (v: unknown): v is AvatarDefaultKind => (AVATAR_DEFAULT_KINDS as readonly unknown[]).includes(v);
@@ -444,6 +565,7 @@ export const PERMISSION_MODES: Record<RuntimeKind, readonly PermissionMode[]> = 
   grok: [],
   kimi: ['default', 'plan', 'auto', 'yolo'],
   copilot: ['agent', 'plan', 'autopilot'],
+  codebuddy: ['default'],
   mock: [],
   chat: ['read-only', 'manual', 'acceptEdits', 'full-access'],
 };
@@ -502,6 +624,11 @@ export interface AgentWithStatus extends Agent {
   status: AgentStatus;
   /** The chats it is working or waiting in now (a member runs one turn at a time per chat). */
   busyIn?: Record<string, 'working' | 'waiting'>;
+  /**
+   * The chats where the turn it runs now takes an added message (Steer): not while that turn is being prepared or
+   * stopped, in a read-only or blind review, or with a runtime that cannot steer.
+   */
+  steerIn?: string[];
   /** Latest config reported by the native runtime in this server run; null until a session reported it. */
   effective?: AgentEffectiveConfig | null;
   /** Permission mode the native runtime last reported in this server run; null until a session reported it. */
@@ -528,8 +655,12 @@ export interface RuntimeModelOption {
   isDefault: boolean;
   /** How this model is billed when the runtime's model id tells (absent = the runtime's billing). */
   billing?: RuntimeBilling | null;
+  /** Known standard input and output rates in USD per million tokens, where the provider rate is known. */
+  rates?: { input: number; output: number };
   /** Faster tiers the runtime offers for this model on this account (Codex model/list serviceTiers, Claude Code fast mode). */
   speeds?: RuntimeSpeedOption[];
+  /** The model's largest context window, when the runtime records it (Codex models_cache.json). */
+  maxContext?: number | null;
 }
 
 /** Standard speed chosen explicitly: sent as such, so a faster tier in the runtime's own configuration is not used. */
@@ -537,6 +668,52 @@ export const STANDARD_SPEED = 'standard';
 
 /** Runtimes whose members can choose a speed (Agent.speed). */
 export const SPEED_RUNTIMES: ReadonlySet<RuntimeKind> = new Set<RuntimeKind>(['codex', 'claude']);
+
+/** Agent.contextWindow bounds per runtime; Codex itself keeps the window within the model's largest one. */
+export const CONTEXT_WINDOW_RANGES: Partial<Record<RuntimeKind, { min: number; max: number }>> = {
+  chat: { min: 1_000, max: 10_000_000 },
+  codex: { min: 32_000, max: 1_000_000 },
+  opencode: { min: 8_000, max: 2_000_000 },
+};
+/** Agent.autoCompact bounds per runtime; Claude Code refuses an auto-compact window under 100k. */
+export const AUTO_COMPACT_RANGE: Partial<Record<RuntimeKind, { min: number; max: number }>> = {
+  chat: { min: 1_000, max: 10_000_000 },
+  codex: { min: 10_000, max: 1_000_000 },
+  claude: { min: 100_000, max: 1_000_000 },
+  opencode: { min: 30, max: 95 },
+  dsh: { min: 30, max: 95 },
+};
+/** Runtimes whose Agent.autoCompact is a percentage of the window, not a token count. */
+export const AUTO_COMPACT_PERCENT: ReadonlySet<RuntimeKind> = new Set<RuntimeKind>(['opencode', 'dsh']);
+/** dsh compacts at 80% of the window when nothing is set (dsh-compaction-basic thresholdRatio 0.8). */
+export const DSH_COMPACT_DEFAULT = 80;
+/** Agent.contextTier values per runtime: Copilot's `--context` tiers. */
+export const CONTEXT_TIERS: Partial<Record<RuntimeKind, readonly string[]>> = {
+  copilot: ['default', 'long_context'],
+};
+/** Codex: input past this many tokens is billed at the long-context rate. */
+export const LONG_CONTEXT_TOKENS = 272_000;
+
+/**
+ * The window a Codex member without Agent.contextWindow gets: LONG_CONTEXT_TOKENS with an API key (no long-context
+ * rate), else the model's largest one. Null = not known: nothing is sent and Codex uses its own.
+ */
+export function codexDefaultWindow(billing: RuntimeBilling | null | undefined, maxContext: number | null | undefined): number | null {
+  return billing === 'metered_api' ? LONG_CONTEXT_TOKENS : maxContext || null;
+}
+/** HT's estimate of Codex's default threshold, also used in member settings. */
+export const codexCompactAt = (window: number) => Math.floor((window * 9) / 10);
+/** Effective API member compaction threshold, leaving room for output. */
+export function chatCompactAt(model: Pick<ChatModelFields, 'contextTokens' | 'maxOutputTokens' | 'compactAt'>, override?: number | null): number {
+  const { contextTokens, maxOutputTokens, compactAt } = model;
+  const inputBudget = contextTokens - Math.min(maxOutputTokens, contextTokens / 4);
+  return Math.floor(Math.min(inputBudget, Math.max(1_024, override ?? compactAt * contextTokens)));
+}
+/** Claude Code member without Agent.autoCompact: the largest window; Claude Code keeps it within the model's own. */
+export const CLAUDE_AUTO_COMPACT_DEFAULT = 1_000_000;
+/** The model's window as Claude Code 2.1.328 reports it: 200K for Haiku 4.5, Opus 4.6 and Sonnet 4.6, else 1M. */
+export const claudeMaxContext = (model: string | null | undefined) =>
+  /haiku-4-5|opus-4-6|sonnet-4-6/.test(model ?? '') ? 200_000 : CLAUDE_AUTO_COMPACT_DEFAULT;
 
 /** A faster tier, as the runtime itself reports it. */
 export interface RuntimeSpeedOption {
@@ -708,27 +885,508 @@ export interface QuotaChoice {
   resetsAt: string | null;
   /** The messages the member was answering. */
   sourceIds: string[];
-  state: 'pending' | 'scheduled' | 'handedOff';
+  state: 'pending' | 'scheduled' | 'resent' | 'handedOff';
   scheduleId?: string;
   toAgentId?: string;
+  /** The folder the stopped turn ran in. */
+  cwd?: string | null;
+  /** Handoffs withdrawn because their receiver left before getting them: the next one has its own id. */
+  attempt?: number;
+  /** The stopped turn was a workflow step: it is handled on the run card (sending again or handing off here is refused). */
+  workflow?: boolean;
 }
 
 /**
  * Members whose turn stopped because Harness Team quit or stopped: "continue" sends them a message to go on in their
  * resumed session. `auto`: the user chose to continue when quitting; it is sent at the next start.
+ * `ignored`: the user dismissed the prompt without sending a continuation.
  */
 export interface ResumeChoice {
   agentIds: string[];
-  state: 'pending' | 'auto' | 'sent';
+  state: 'pending' | 'auto' | 'sent' | 'ignored';
+}
+
+/**
+ * Handing a member's turn to another member of the same chat (DETAILED_DESIGN §16). `takeover` = go on with the work,
+ * `review` = check it. The record is the user's handoff message itself (its id is the handoff id).
+ */
+export type HandoffMode = 'takeover' | 'review';
+/** What to do when the source member is still working in this chat: wait for its turn to end, or stop it first. */
+export type HandoffWhenBusy = 'wait' | 'stop';
+
+export interface HandoffRequest {
+  /** A reply of the source member in this chat (any message of the turn). */
+  sourceMessageId: string;
+  /** The only member the handoff message goes to; @mentions in the body do not route it. */
+  toAgentId: string;
+  mode: HandoffMode;
+  /** Default `wait`. Only matters while the source member is working in this chat. */
+  whenBusy?: HandoffWhenBusy;
+  /** `review` only: run the reviewer's turn in its runtime's read-only mode. Refused (409) when not available. */
+  readOnly?: boolean;
+  /**
+   * `snapshot` of the preview the user saw. When the source turn has ended and the package would now differ (its Git
+   * state changed), the send is refused (409, notice code `err.handoffChanged`) so the new content can be shown first.
+   */
+  snapshot?: string;
+}
+
+/**
+ * `waiting` = held until the source member's turn in this chat ends; `confirm` = that turn's outcome is unknown (the
+ * app stopped during it): sent only when the user says so; `sent` = delivered (its delivery shows the progress).
+ */
+export type HandoffState = 'waiting' | 'confirm' | 'sent';
+
+export interface HandoffMeta {
+  type: 'handoff';
+  fromAgentId: string;
+  toAgentId: string;
+  sourceMessageId: string;
+  mode: HandoffMode;
+  whenBusy: HandoffWhenBusy;
+  readOnly: boolean;
+  state: HandoffState;
+  /** What the receiver gets after the user's text; filled when it is sent (null while waiting). */
+  package: string | null;
+}
+
+export interface HandoffPreviewRequest {
+  sourceMessageId: string;
+  toAgentId: string;
+  mode: HandoffMode;
+  /** `review`: preview the read-only variant (default: read-only when available). */
+  readOnly?: boolean;
+}
+
+export interface HandoffPreview {
+  fromAgentId: string;
+  /** The package as it would be sent now. While `sourceBusy`, the final reply and changes are added when it is sent. */
+  package: string;
+  /** Identifies `package`; sent back as `HandoffRequest.snapshot`. */
+  snapshot: string;
+  /** The source member is running a turn in this chat now. */
+  sourceBusy: boolean;
+  /** Whether the receiver can run a read-only review turn; when not, why (for the greyed option). */
+  readOnlyAvailable: boolean;
+  readOnlyReason: NoticeText | null;
+  /** Working folders of both members in this chat (null = none). */
+  fromWorkspace: string | null;
+  toWorkspace: string | null;
+}
+
+/**
+ * Workflows (DETAILED_DESIGN §17): a template of steps HT runs, each member step a message to the member bound to its
+ * role. Version 1 is the segment-A audit loop (its structure fixed); version 2 (segment B) is any list of steps:
+ * - `task`: a member does something; goes on to `next` once its turn ended normally.
+ * - `review`: a member gives a verdict (`workflow_result`); `onPass` / `onNeedsFix` (a new round).
+ * - `wait`: the run stops until the user goes on from the card; `prompt` is the note shown to the user.
+ * - `parallel`: its `branches` run at the same time; once every branch has ended the run goes on to `next`.
+ * Prompts can use variables (`{{task}}`, `{{steps.<key>.reply}}`…, see WORKFLOW_VARIABLES), checked when saved.
+ */
+export type WorkflowStepKind = 'task' | 'review' | 'wait' | 'parallel';
+/**
+ * Variables a prompt (or a wait note) may use. `<key>` is another step's key; a step that has not run yet gives an
+ * empty value marked as such. `reply`: the last reply of that step's latest attempt that ended normally; `summary` /
+ * `findings`: a review's verdict; `brief`: a task step's brief (scope, checks, design; the notes too when not blind).
+ * A blind review cannot use `reply` or `brief`.
+ */
+export const WORKFLOW_VARIABLES = ['task', 'steps.<key>.reply', 'steps.<key>.summary', 'steps.<key>.findings', 'steps.<key>.brief'] as const;
+/** Limits of a version-2 template. */
+export const WORKFLOW_LIMITS = { roles: 8, steps: 30, branches: 6, stepsPerBranch: 10 } as const;
+/** `required`: the run starts only when the member can run read-only; `preferred`: read-only when it can. */
+export type WorkflowReadOnly = 'required' | 'preferred' | 'off';
+
+export interface WorkflowRoleDef {
+  key: string;
+  name: string;
+}
+
+/** A branch of a `parallel` step: its steps run in order (a null `next` / `onPass` ends the branch). */
+export interface WorkflowBranchDef {
+  key: string;
+  name: string;
+  /** The first one starts the branch. `task`, `review` and `wait` only; transitions stay inside the branch. */
+  steps: WorkflowStepDef[];
+}
+
+export interface WorkflowStepDef {
+  /** Unique in the template (branch steps included): letters, digits, `-` and `_`, ≤40. */
+  key: string;
+  name: string;
+  kind: WorkflowStepKind;
+  /** `task` / `review`: key of the role whose member runs the step ('' for `wait` / `parallel`). */
+  role: string;
+  /** `task` / `review`: sent to the member with the task and the previous turn's handoff package. `wait`: the note on the card. */
+  prompt: string;
+  /** `parallel` only: 2 to WORKFLOW_LIMITS.branches branches. */
+  branches?: WorkflowBranchDef[];
+  /** `wait` only: go on by itself after this many minutes (1-10080); the user can go on before. Absent: only the user. */
+  minutes?: number;
+  /** Review steps only. */
+  readOnly?: WorkflowReadOnly;
+  /**
+   * Review steps only: a blind review. The member gets the task, what changed and the scope and checks of the brief, not
+   * the previous member's reply, its name or the chat around; the turn runs in a new native session of its own.
+   */
+  blind?: boolean;
+  /** Wait for the user's approval on the run card before the step is sent. */
+  confirmBefore?: boolean;
+  /** `task`, `wait`, `parallel`: the step that follows (null = the run, or the branch, is done). */
+  next?: string | null;
+  /** Review steps: where `pass` and `needs_fix` go (null = done). `needs_fix` starts a new round. */
+  onPass?: string | null;
+  onNeedsFix?: string | null;
+}
+
+export interface WorkflowDef {
+  /** 1: the segment-A audit loop (structure fixed). 2: any steps. Templates saved from now on are 2; older runs and templates keep 1. */
+  version: 1 | 2;
+  name: string;
+  roles: WorkflowRoleDef[];
+  /** The first step starts the run. */
+  steps: WorkflowStepDef[];
+  /** Fix rounds (a review's `needs_fix` sending the work back). Default 3. */
+  maxRounds: number;
+  /** Member turns per run, retries included. Default 12. */
+  maxTurns: number;
+}
+
+/**
+ * Roles whose reviews must come from different members: the first review reached in each branch of a parallel step
+ * that decides by them (`onPass` set), as in the cross-audit (also in a copy of it). One list per such step.
+ * Preserve repeated roles so validation can reject a single role in two branches.
+ */
+export function independentReviewRoles(def: Pick<WorkflowDef, 'steps'>): string[][] {
+  const out: string[][] = [];
+  for (const s of def.steps) {
+    if (s.kind !== 'parallel' || s.onPass === undefined) continue;
+    const roles = firstReviewRoles(s);
+    if (roles.length > 1) out.push(roles);
+  }
+  return out;
+}
+
+/** The role of the first review reached in each branch of a parallel step, in branch order (one per branch that has one). */
+export function firstReviewRoles(s: WorkflowStepDef): string[] {
+  const roles: string[] = [];
+  for (const { steps } of s.branches ?? []) {
+    let review: WorkflowStepDef | undefined = steps[0];
+    // Non-review steps have one route. The bound also covers a draft with an invalid cycle.
+    for (let hops = 0; review && hops < steps.length; hops++) {
+      if (review.kind === 'review') {
+        roles.push(review.role);
+        break;
+      }
+      const next = review.next;
+      review = next ? steps.find((step) => step.key === next) : undefined;
+    }
+  }
+  return roles;
+}
+
+export interface WorkflowTemplate {
+  /** `builtin:audit-loop`, or the id of a saved template (usable in every chat). */
+  id: string;
+  builtIn: boolean;
+  /** Always null: saved templates are shared by all chats (the field is kept for clients that read it). */
+  roomId: string | null;
+  /** Saved templates and edited built-in ones: goes up on every save (0: a built-in one as shipped). */
+  revision: number;
+  def: WorkflowDef;
+  updatedAt: string;
+  /** A built-in template the user edited: "restore default" brings back the one shipped (in the chat's language). */
+  modified?: boolean;
+  /** The chats it is offered in, to the user and to members (null or absent: every chat). */
+  rooms?: string[] | null;
+  /** Goes up whenever those chats are changed (0: never). */
+  roomsRevision?: number;
+}
+
+export interface WorkflowTemplateList {
+  templates: WorkflowTemplate[];
+  /** The role bindings (role key -> agent id) and template of the last run started in this chat. */
+  last: { templateId: string; bindings: Record<string, string>; roles?: WorkflowRoleDef[] } | null;
+  /** Members of the chat whose runtime can run a read-only turn (the rest cannot take a `required` review step). */
+  readOnlyAgentIds: string[];
+  /** Members whose runtime can open a session of its own for one turn (the rest cannot take a blind review step). */
+  blindAgentIds: string[];
+}
+
+export interface SaveWorkflowTemplateRequest {
+  def: WorkflowDef;
+  /** Overwrite this saved or built-in template (409 when `revision` is not its current one); absent = save as new. */
+  id?: string;
+  /** The chats it is offered in (null: every chat; absent: unchanged, every chat for a new one). */
+  rooms?: string[] | null;
+  /** With `rooms` for an existing template: the revision of its chats the user saw (409 when changed meanwhile). */
+  roomsRevision?: number;
+  revision?: number;
+}
+
+export interface WorkflowStartRequest {
+  templateId: string;
+  /** The template as edited in the block, unsaved (same steps as the template; checked by the server). */
+  def?: WorkflowDef;
+  /** Role key -> agent id; every role bound to a member of the chat. */
+  bindings: Record<string, string>;
+  /** The member's proposal this start takes up (still pending, in this chat): its card then shows the run. */
+  proposalMessageId?: string;
+}
+
+export interface WorkflowVerdict {
+  verdict: 'pass' | 'needs_fix' | 'blocked';
+  summary: string;
+  findings: string[];
+  /** Doubts about the design itself or better ways; they do not change the verdict (see the `adopt` action). */
+  suggestions?: string[];
+  /**
+   * A review after a fix: items of what the fix was to handle (1-based) that the fixer disputed or did in part, and the
+   * reviewer still holds after reading why. Any of them holds the run for the user (`dispute`).
+   */
+  upheld?: { item: number; reason: string }[];
+}
+
+/** How the fixer answered one item it was to handle. */
+export interface WorkflowResponse {
+  /** 1-based, as numbered in the step message. */
+  item: number;
+  stance: 'fixed' | 'disputed' | 'partial';
+  note: string;
+}
+
+/** An item the fixer disputed (or did in part) and the reviewer still holds: the user settles it on the card. */
+export interface WorkflowDispute {
+  item: number;
+  text: string;
+  stance: 'disputed' | 'partial';
+  /** Why the fixer did not (fully) make it. */
+  fixer: string;
+  /** Why the reviewer holds it. */
+  reviewer: string;
+}
+
+/** What the member of a task step leaves for the review (`workflow_brief`); each part may be empty. */
+export interface WorkflowBrief {
+  /** Files, commit range, what is not part of it. */
+  scope: string;
+  /** How to build and check it. */
+  verify: string;
+  /** Build: what it was meant to do; fix: how each problem was handled. */
+  intent: string;
+  /** What was not checked or is known not done. */
+  gaps: string;
+  /** Where the design is written: documents and sections, decisions made (given in a blind review too). */
+  design: string;
+  /** Fix steps: an answer to each item it was to handle. */
+  responses?: WorkflowResponse[];
+}
+
+/**
+ * `pending`: not sent yet (waits for an approval or a limit decision); `running`: sent, the member's turn is not over;
+ * then how that turn ended. `skipped`: never sent (the run was cancelled, or the member left first).
+ */
+export type WorkflowAttemptState = 'pending' | 'running' | 'completed' | 'interrupted' | 'failed' | 'unknown' | 'skipped';
+
+export interface WorkflowAttempt {
+  id: string;
+  stepKey: string;
+  /** 0 for the first pass; each `needs_fix` adds one. */
+  round: number;
+  /** 1-based count of attempts of this step in this round (a retry is a new attempt). */
+  n: number;
+  agentId: string;
+  readOnly: boolean;
+  /** The step message (null while pending). */
+  messageId: string | null;
+  state: WorkflowAttemptState;
+  /** The verdict the run went on by. Given by the user, it has no summary or findings of its own (see `reported`). */
+  verdict: WorkflowVerdict | null;
+  /** Who gave the verdict: the member through `workflow_result`, or the user on the card. */
+  verdictBy: 'agent' | 'user' | null;
+  /** The member's own verdict through `workflow_result` (kept when the user decides); null when it gave none. */
+  reported?: WorkflowVerdict | null;
+  /** Task steps: the member's brief for the review (null: none). */
+  brief?: WorkflowBrief | null;
+  /** Review steps: indexes of `reported.suggestions` the user adopted. */
+  adopted?: number[];
+  /**
+   * Suggestions the user adopted that this attempt carries: the indexes in `adoptFrom`'s reported suggestions. They go on
+   * past waits, reviews and parallel steps until a task step makes them (that one has them too; the steps after it not).
+   */
+  adopt?: number[];
+  /** The review attempt `adopt` refers to (older records: the review the attempt goes on from). */
+  adoptFrom?: string;
+  /** Review steps: the disputes it held the run for. */
+  disputes?: WorkflowDispute[];
+  /** Review steps: the disputed items the user chose to have fixed (the rest are not; [] = none). */
+  ruling?: number[];
+  /** Wait steps: the note for the user, its variables filled in when the step was reached. */
+  note?: string;
+  /** Timed wait steps: when the run goes on by itself (set once the step waits; a paused run goes on when resumed). */
+  waitUntil?: string;
+  /** The user let this attempt go past the run's turn limit (it is sent although the limit has been reached). */
+  pastTurnLimit?: boolean;
+  /** The user approved this attempt of a `confirmBefore` step (a later hold of it does not ask again). */
+  confirmed?: boolean;
+  createdAt: string;
+  endedAt: string | null;
+}
+
+export type WorkflowRunState = 'running' | 'paused' | 'finished' | 'cancelled';
+
+/**
+ * Why the run waits for the user. `approval`: a step with `confirmBefore`; `roundLimit` / `turnLimit`: the next step
+ * would go past a limit; `outcome`: the turn failed, was interrupted or its outcome is unknown; `noVerdict`: a review
+ * turn ended without `workflow_result`; `blocked`: the reviewer said `blocked`; `member`: the bound member left the
+ * chat; `user`: paused by the user; `dispute`: the reviewer still holds items the fixer disputed (`disputes`).
+ */
+/** `needsFix`: a review reported needs_fix, but its step has nowhere to send the work (`onNeedsFix` null). */
+export type WorkflowHoldReason = 'approval' | 'roundLimit' | 'turnLimit' | 'outcome' | 'noVerdict' | 'blocked' | 'member' | 'user' | 'dispute' | 'wait' | 'needsFix';
+
+/**
+ * What the user can do on the run card (each with the `attemptId` of the hold it answers; 409 when stale):
+ * - `approve`: send the pending step (approval and limit holds);
+ * - `accept`: count the held attempt as done (`verdict` required for review steps; defaults to the recorded one); on a
+ *   `dispute`, `fix` lists the disputed items to have fixed (the others are not);
+ * - `retry`: send the held step again as a new attempt;
+ * - `pause` / `resume` / `cancel` (no attemptId needed);
+ * - `adopt`: on a finished run, send suggestions of a review attempt (`attemptId`, `suggestions`) to a new fix round;
+ * - `rebind`: from now on a role is another member of the chat (`role`, `agentId`; no attemptId): steps not sent yet
+ *   and later ones go to it, and so does `retry`; a step already running stays with its member.
+ */
+export type WorkflowAction = 'approve' | 'accept' | 'retry' | 'pause' | 'resume' | 'cancel' | 'adopt' | 'rebind';
+
+export interface WorkflowActionRequest {
+  action: WorkflowAction;
+  /** approve / accept / retry: the hold the card showed (`run.hold`); another one now is a stale click (409). */
+  attemptId?: string;
+  reason?: WorkflowHoldReason;
+  verdict?: 'pass' | 'needs_fix';
+  /** adopt: indexes into the attempt's `reported.suggestions`. */
+  suggestions?: number[];
+  /** accept on a `dispute`: the items (WorkflowDispute.item) to have fixed. */
+  fix?: number[];
+  /**
+   * approve on a `turnLimit`: let the run take this many more turns from now (1-50; `turnsAllowed` goes up), which
+   * also lets the other lines held at the limit go on. Absent: only this attempt goes past the limit.
+   */
+  turns?: number;
+  /** With `turns`: the run's `turnsAllowed` the card showed (another value now: a stale or repeated click, 409). */
+  expectedTurnsAllowed?: number;
+  /**
+   * approve on a `roundLimit` / `turnLimit`: no limit of that kind for the rest of this run (the template's stays), and
+   * every line held at it goes on.
+   */
+  unlimited?: boolean;
+  /** rebind: the role (WorkflowRoleDef.key) and the member it goes to. */
+  role?: string;
+  agentId?: string;
+  /** rebind: the run's `bindingsRevision` the card showed (another value now: a stale request, 409). */
+  bindingsRevision?: number;
+}
+
+/**
+ * Where a run is: one per branch that has not ended (one in all for a run without a parallel step). A `wait` step has
+ * an attempt too (its `agentId` is ''), so every hold names an attempt.
+ */
+export interface WorkflowCursor {
+  /** null: the main line; else the key of the branch. */
+  branch: string | null;
+  stepKey: string;
+  attemptId: string;
+  /** Fix rounds of this line (each `needs_fix` adds one; checked against `maxRounds`). */
+  round: number;
+  hold: { reason: WorkflowHoldReason; attemptId: string } | null;
+}
+
+export interface WorkflowRun {
+  id: string;
+  roomId: string;
+  /** The user's message that started the run (its text is the task); the card is shown on it. */
+  messageId: string;
+  templateId: string;
+  /** The template as it was when the run started (a later edit does not change the run). */
+  def: WorkflowDef;
+  revision: number;
+  bindings: Record<string, string>;
+  state: WorkflowRunState;
+  hold: { reason: WorkflowHoldReason; attemptId: string | null } | null;
+  /** The step the run is at (with parallel branches: the first cursor's; see `cursors`). */
+  stepKey: string;
+  round: number;
+  /** Every line the run is at: one, or one per running branch of a parallel step (empty once the run has ended). */
+  cursors: WorkflowCursor[];
+  turnsUsed: number;
+  /** Turns the run may take: `def.maxTurns` plus what the user let through on the card. */
+  turnsAllowed: number;
+  /** The user lifted the repair round limit / the turn limit for this run on its card; the template keeps its own. */
+  noRoundLimit: boolean;
+  noTurnLimit: boolean;
+  /** Goes up each time the user gives a role to another member (`rebind` names the one it saw). */
+  bindingsRevision: number;
+  attempts: WorkflowAttempt[];
+  /** Estimated cost of the run's turns (see UsageTotals.costUsd); null when nothing could be priced. */
+  costUsd: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** The user's message that started a run: the run card. Updated in place (`message.updated`) as the run goes on. */
+export interface WorkflowMeta {
+  type: 'workflow';
+  run: WorkflowRun;
+}
+
+/**
+ * A workflow a member proposed (Team MCP propose_workflow). Nothing runs until the user starts it from its card, as
+ * proposed or edited in the composer's workflow block; a run started so is the user's, like any other (#15150).
+ */
+export interface WorkflowProposal {
+  templateId: string;
+  /** The template as the member proposed it (a copy taken then). */
+  def: WorkflowDef;
+  /** Role key -> agent id. */
+  bindings: Record<string, string>;
+  task: string;
+  proposedBy: string;
+  state: 'pending' | 'started' | 'dismissed';
+  /** The user's selection at start (another template, other members, the task). The member's fields above stay as proposed. */
+  confirmed?: Pick<WorkflowProposal, 'def' | 'bindings' | 'task'> & { templateId?: string };
+  /** The message of the run started from it. */
+  runMessageId: string | null;
+}
+
+/** The member's message carrying a proposal (its card); delivered to no one. */
+export interface WorkflowProposalMeta {
+  type: 'workflowProposal';
+  proposal: WorkflowProposal;
+}
+
+/** A step message: sent by the trusted source "Workflow" (senderKind `system`, senderId `workflow`) to one member. */
+export interface WorkflowStepMeta {
+  type: 'workflowStep';
+  runId: string;
+  attemptId: string;
+  stepKey: string;
+  stepName: string;
+  round: number;
+  toAgentId: string;
+  readOnly: boolean;
+  /** The task, the previous turn's handoff package and (fix steps) the findings: what the member gets after the prompt. */
+  package: string;
 }
 
 /** Where native items/requests came from. `nativeItemId`/`nativeRequestId` are the runtime's own ids. */
 export type MessageMeta =
+  | WorkflowMeta
+  | WorkflowStepMeta
+  | WorkflowProposalMeta
+  /** A user message handing a member's turn to another member (see HandoffMeta). */
+  | HandoffMeta
   /**
    * A slash command the local user sent to one member (`@handle /name args`, the whole message). Run through the
    * runtime's own protocol method; never sent as chat text, never part of other members' context, never relayed.
-   * `@all /compact` is one such message delivered to every member whose runtime has `/compact`; its agentId is
-   * ALL_HANDLE.
+   * A group command uses ALL_HANDLE as agentId; its deliveries identify the selected members.
    */
   | { type: 'command'; agentId: string; name: string; args: string; skill?: true }
   /** A user message posted by a scheduled task when it ran (an ordinary chat message otherwise). */
@@ -747,6 +1405,8 @@ export type MessageMeta =
       resume?: ResumeChoice;
       /** A member's reply that ended as a notice (failed, no text): how the member was billed then. */
       billing?: RuntimeBilling | null;
+      /** A member's reply (e.g. to `/diff`): the folder it was about. */
+      cwd?: string | null;
     }
   | {
       type: 'chat';
@@ -757,6 +1417,8 @@ export type MessageMeta =
       /** Set when the agent posted this through the Team MCP `send_message` tool (not its turn reply). */
       via?: 'team_mcp';
       intent?: MessageIntent | null;
+      /** The folder the member's turn ran in (a handoff of that turn names it, even after the member moved). */
+      cwd?: string | null;
       /** How the member was billed when it wrote this (absent on older messages: its current billing is shown). */
       billing?: RuntimeBilling | null;
     }
@@ -772,6 +1434,8 @@ export type MessageMeta =
       detail?: string | null;
       /** Runtime's own status string, e.g. inProgress / completed / failed / declined. */
       nativeStatus?: string | null;
+      /** The folder the member's turn ran in. */
+      cwd?: string | null;
       /** fileChange only: the files and their diffs (absent on older messages). */
       files?: FileChange[];
       /** `title` as a translatable text (absent on older messages and for raw command lines). */
@@ -904,6 +1568,12 @@ export interface RuntimeCapabilities {
    */
   skillContext?: boolean;
   /**
+   * The runtime itself lists skills for its members (`GET /api/agents/:id/commands` asks it). Set by the registry for
+   * adapters with `listSkills`. Absent/false (API members, …) = no skills: the composer neither asks nor shows a
+   * Skills section for such a member.
+   */
+  skills?: boolean;
+  /**
    * A bare slash command runs without the member's saved model, effort and permission mode (Codex: review/start and
    * thread/compact/start take no overrides), so a changed setting is still pending after it.
    */
@@ -919,10 +1589,24 @@ export interface RuntimeCommand {
   description: Localized;
   /** What may follow the name, e.g. "[instructions]"; absent = takes no arguments (skills always take them). */
   args?: Localized | null;
-  /** `skill` = a skill or custom command installed for this member's runtime (listed per member, see AgentCommands). */
-  action: 'native' | 'settings' | 'skill';
+  /**
+   * `skill` = a skill or custom command installed for this member's runtime (listed per member, see AgentCommands);
+   * `session` = Harness Team starts a new native session for the member in this chat (the old one stays in the
+   * runtime's own session list); `diff` = Harness Team shows the git changes in the member's working folder (no turn).
+   */
+  action: 'native' | 'settings' | 'skill' | 'session' | 'diff';
   /** Skills: where it is installed (user, project, a plugin …) as the runtime reports it. */
   source?: Localized | null;
+}
+
+/** Batch commands have a dispatchable implementation for everyone. Member settings and workspace skills are individual. */
+export function commonRuntimeCommands(lists: readonly (readonly RuntimeCommand[])[]): RuntimeCommand[] {
+  const dispatchable = (command: RuntimeCommand) => command.action !== 'settings' && command.action !== 'skill';
+  return (lists[0] ?? []).filter(dispatchable).flatMap((command) => {
+    const matches = lists.map((list) => list.find((c) => c.name === command.name && dispatchable(c)));
+    if (matches.some((c) => !c)) return [];
+    return [{ ...command, args: matches.every((c) => c?.args) ? command.args : null }];
+  });
 }
 
 /**
@@ -943,8 +1627,14 @@ export interface AgentCommands {
 
 /** `@handle /name args` as the whole message: the handle as typed, the command name (lower case) and the arguments. */
 export function parseSlashCommand(text: string): { handle: string; name: string; args: string } | null {
-  const m = /^\s*@([^\s@]+)\s+\/([A-Za-z][\w:-]*)(?:\s+([\s\S]*))?$/.exec(text);
-  return m ? { handle: m[1]!, name: m[2]!.toLowerCase(), args: (m[3] ?? '').trim() } : null;
+  const command = parseAddressedSlashCommand(text);
+  return command?.handles.length === 1 ? { handle: command.handles[0]!, name: command.name, args: command.args } : null;
+}
+
+/** A slash command that follows one or more leading @mentions. Mentions inside the arguments are not recipients. */
+export function parseAddressedSlashCommand(text: string): { handles: string[]; name: string; args: string } | null {
+  const m = /^\s*((?:@[^\s@]+\s+)+)\/([A-Za-z][\w:-]*)(?:\s+([\s\S]*))?$/.exec(text);
+  return m ? { handles: m[1]!.trim().split(/\s+/).map((handle) => handle.slice(1)), name: m[2]!.toLowerCase(), args: (m[3] ?? '').trim() } : null;
 }
 
 /**
@@ -954,7 +1644,7 @@ export function parseSlashCommand(text: string): { handle: string; name: string;
  * - claude-native-cli: user's unmodified `claude` CLI in -p stream-json mode (claude.ai subscription login)
  * - claude-agent-sdk-api: planned, Claude Agent SDK with the user's own Console API key (not implemented)
  */
-export type RuntimeBackend = 'mock' | 'codex-app-server' | 'claude-native-cli' | 'claude-agent-sdk-api' | 'antigravity-acp' | 'dsh-acp' | 'opencode-acp' | 'cursor-acp' | 'grok-acp' | 'kimi-acp' | 'copilot-acp' | 'chat-api';
+export type RuntimeBackend = 'mock' | 'codex-app-server' | 'claude-native-cli' | 'claude-agent-sdk-api' | 'antigravity-acp' | 'dsh-acp' | 'opencode-acp' | 'cursor-acp' | 'grok-acp' | 'kimi-acp' | 'copilot-acp' | 'codebuddy-acp' | 'chat-api';
 
 export interface RuntimeDescriptor {
   kind: RuntimeKind;
@@ -980,6 +1670,36 @@ export interface RuntimeDescriptor {
   /** How the harness's own login is billed, as detected (null = unknown or not logged in). Never changed by Harness Team. */
   billing?: RuntimeBilling | null;
   capabilities: RuntimeCapabilities;
+  /** A newer release of the CLI Harness Team runs, for an npm install it can name (null = none, or not known). */
+  update?: RuntimeUpdate | null;
+  /** Codex on Windows: an update of the Codex app that Harness Team's Codex process keeps from installing. */
+  desktopUpdate?: CodexDesktopUpdate | null;
+}
+
+/** RuntimeDescriptor.update: only shown, never installed by Harness Team. */
+export interface RuntimeUpdate {
+  /** The installed package's version (read from its package.json). */
+  current: string;
+  /** The newest release on npm (its `latest` tag). */
+  latest: string;
+  /** What updates it, for the user to copy (e.g. `npm i -g @openai/codex@latest`). */
+  command: string;
+}
+
+/**
+ * RuntimeDescriptor.desktopUpdate. `blocked`: Windows could not install the Codex app `to` because the old `from` is in
+ * use by Harness Team's Codex process; `releasing`: waiting for the Codex members' current turns to end; `released`:
+ * that process was ended and messages to Codex members wait until the app is updated (or the user goes on); `stale`:
+ * the app was updated, but Codex's settings still point to the removed `from` until the Codex app is opened once.
+ */
+export interface CodexDesktopUpdate {
+  state: 'blocked' | 'releasing' | 'released' | 'stale';
+  from: string;
+  to: string | null;
+  /** released: processes of the old app that could not be ended. */
+  left?: number;
+  /** released: what Harness Team's Codex process had started could not be looked at, so it is not known whether it all ended. */
+  unverified?: boolean;
 }
 
 // ---- Remote access ----
@@ -1049,6 +1769,7 @@ export type ServerEvent =
       roomId?: string;
       roomStatus?: 'idle' | 'working' | 'waiting';
       busyIn?: Record<string, 'working' | 'waiting'>;
+      steerIn?: string[];
     }
   | { type: 'context.updated'; eventSeq: number; roomId: string; agentId: string; usage: ContextUsage | null }
   | { type: 'message.created'; eventSeq: number; message: Message }
@@ -1062,6 +1783,9 @@ export type ServerEvent =
   /** A scheduled task was created, changed or ran. */
   | { type: 'schedule.updated'; eventSeq: number; schedule: ScheduledTask }
   | { type: 'schedule.deleted'; eventSeq: number; roomId: string; scheduleId: string }
+  /** A workflow template was saved or deleted in the chat (load the list again). */
+  /** The saved templates changed (they are shared by all chats). */
+  | { type: 'workflow-templates.updated'; eventSeq: number }
   /** The default member avatars changed (set or removed in the settings or the member dialog). */
   | { type: 'avatar-defaults.updated'; eventSeq: number; defaults: AvatarDefaults }
   /** The installed runtimes were detected again (Check again in the add-member form). */
@@ -1071,7 +1795,76 @@ export type ServerEvent =
   /** Remote access changed: devices, their connections, the relay connection or pairing. */
   | { type: 'remote.updated'; eventSeq: number; remote: RemoteState }
   /** The user's language, theme, colors, name or picture changed (in any window or on a paired device). */
-  | { type: 'ui-prefs.updated'; eventSeq: number; prefs: UiPrefs };
+  | ({ type: 'ui-prefs.updated'; eventSeq: number } & UiPrefsSnapshot)
+  /** The chat list was dragged into another order (in any window or on a paired device). */
+  | { type: 'sidebar-order.updated'; eventSeq: number; order: SidebarOrder }
+  /** The team's settings changed (in any window or on a paired device). */
+  | { type: 'team-settings.updated'; eventSeq: number; settings: TeamSettings }
+  /** The voice input component changed: installed, downloading (progress), removed or failed. */
+  | { type: 'voice.updated'; eventSeq: number; voice: VoiceState }
+  /** Output of a chat's terminal tab; `seq` counts per tab (a snapshot names the last one it holds). */
+  | { type: 'terminal.data'; eventSeq: number; roomId: string; tabId: string; seq: number; data: string }
+  /** A terminal tab opened or changed (running, exited, title). */
+  | { type: 'terminal.tab'; eventSeq: number; roomId: string; tab: TerminalTab }
+  | { type: 'terminal.closed'; eventSeq: number; roomId: string; tabId: string }
+  /** The global terminal shell changed. */
+  | { type: 'terminal.settings'; eventSeq: number; selected: TerminalShellId };
+
+// ---- Chat terminals (docs/TERMINAL_DESIGN.md) ----
+
+/** pwsh / powershell / gitbash / cmd on Windows, `wsl:<distro>`, or a POSIX shell's name (bash, zsh, fish). */
+export type TerminalShellId = string;
+
+export interface TerminalShell {
+  id: TerminalShellId;
+  label: string;
+  available: boolean;
+  /** Why it cannot be chosen (not installed, no WSL distribution…). */
+  reason?: { zh: string; en: string };
+  /** Members can run commands in it (it reports where each command ends and its exit code). */
+  agent: boolean;
+}
+
+export interface TerminalShellsResponse {
+  /** This computer can run terminals at all (false: `why`). */
+  supported: boolean;
+  why?: { zh: string; en: string };
+  shells: TerminalShell[];
+  /** The global terminal shell (TERMINAL_DESIGN §2). */
+  selected: TerminalShellId;
+}
+
+export interface TerminalTab {
+  id: string;
+  roomId: string;
+  title: string;
+  shell: TerminalShellId;
+  cwd: string;
+  /** Who opened it: members type only into tabs they opened. */
+  owner: { kind: 'user' } | { kind: 'agent'; agentId: string };
+  /** A command a member sent is still running. */
+  running: boolean;
+  /** The shell ended (the tab stays until closed). */
+  exitCode?: number;
+  createdAt: string;
+  /** Its size now, set by this computer's panel; a paired device shows it at this size (scaled to fit). */
+  cols: number;
+  rows: number;
+}
+
+/**
+ * Which runtimes' own command tools follow the global terminal shell once the user has chosen one (TERMINAL_DESIGN
+ * §2): `all` (any member shell), `bash` (only when it is Git Bash / bash). Others use their own shell; API members'
+ * run_command always follows.
+ */
+export const RUNTIME_SHELL_FOLLOW: Partial<Record<string, 'all' | 'bash'>> = { claude: 'all', opencode: 'bash', chat: 'all' };
+
+export interface TerminalSnapshot {
+  /** The screen and scrollback, to write into a fresh terminal view. */
+  data: string;
+  /** The last `terminal.data` seq it holds: later chunks follow it. */
+  seq: number;
+}
 
 /** Distributes Omit over a union so each event variant keeps its own fields. */
 export type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -1083,18 +1876,11 @@ export type ServerEventInput = DistributiveOmit<Exclude<ServerEvent, { type: 'he
 /**
  * The user withdrew a message of theirs that is still queued. `removed`: nobody had it yet, so the message is left as
  * a "withdrawn" mark and its text and attachments come back for editing. Otherwise some members already got it: only the queued copies are
- * cancelled (`cancelled` of them) and the message stays.
+ * cancelled (`cancelled` of them) and the message stays. For agent relays, cancellation always keeps the original.
  */
 export type WithdrawMessageResponse =
   | { removed: true; body: string; attachments: AttachmentInfo[] }
   | { removed: false; cancelled: number };
-
-export interface CreateRoomRequest {
-  name: string;
-  projectDir?: string | null;
-  /** Default 'zh'. */
-  agentLanguage?: AgentLanguage;
-}
 
 export interface CreateAgentRequest {
   /** Optional: when omitted or empty the Core generates a unique handle from the display name / runtime. */
@@ -1114,6 +1900,12 @@ export interface CreateAgentRequest {
   effort?: string | null;
   /** One of the model's speeds or STANDARD_SPEED; omitted/null = follow the runtime's own configuration. */
   speed?: string | null;
+  /** Agent.contextWindow (CONTEXT_WINDOW_RANGES runtimes only); omitted/null = the model's own window. */
+  contextWindow?: number | null;
+  /** Agent.autoCompact (AUTO_COMPACT_RANGE runtimes only); omitted/null = the runtime's own setting. */
+  autoCompact?: number | null;
+  /** Agent.contextTier (CONTEXT_TIERS runtimes only); omitted/null = the runtime's own setting. */
+  contextTier?: string | null;
   /** One of PERMISSION_MODES[runtimeKind]; omitted/null = follow the user's own runtime configuration. */
   permissionMode?: PermissionMode | null;
   /** PERMISSION_WARNING_VERSION, sent only after the user confirmed the warning for a mode in RISKY_PERMISSION_MODES. */
@@ -1140,6 +1932,9 @@ export interface UpdateAgentRequest {
   model?: string | null;
   effort?: string | null;
   speed?: string | null;
+  contextWindow?: number | null;
+  autoCompact?: number | null;
+  contextTier?: string | null;
   permissionMode?: PermissionMode | null;
   /** PERMISSION_WARNING_VERSION, sent only after the user confirmed the warning for a mode in RISKY_PERMISSION_MODES. */
   acknowledgePermissionRisk?: string;
@@ -1182,36 +1977,9 @@ export interface AgentDetailResponse {
   sessions: AgentSessionDetail[];
 }
 
-export interface AddMemberRequest {
-  agentId: string;
-  /** Make the member a default responder of the room (Room.defaultResponders). */
-  defaultReply?: boolean;
-  /** A member of another project works in this room's folder here (Room.memberWorkspaces); default: its own. */
-  inRoomFolder?: boolean;
-}
-
-export interface UpdateMemberRequest {
-  defaultReply?: boolean;
-  /** The member's working folder in this chat; null = its own. */
-  workspace?: string | null;
-}
-
-export interface PostMessageRequest {
-  body: string;
-  /** Client-generated id used for idempotent retries. */
-  clientMessageId: string;
-  /** Add the message to the turn each addressed member is running now (Ctrl+Enter), where its runtime can. */
-  steer?: boolean;
-  /**
-   * Members whose messages the body quotes. A message without an @mention in a chat without default responders goes to
-   * those of them that are members.
-   */
-  quotedFrom?: string[];
-}
-
 /**
  * A member that was working when a message was sent with `steer`, but gets it with its next turn instead:
- * `unsupported` = its runtime cannot add a message to a running turn; `elsewhere` = its turn runs in another chat.
+ * `unsupported` = its runtime cannot add a message to a running turn.
  */
 export interface SteerSkip {
   agentId: string;
@@ -1236,19 +2004,30 @@ export interface RoomSnapshot {
   messages: Message[];
   /** Deliveries whose source message is in `messages`. */
   deliveries: DeliveryInfo[];
+  /** Queued user/member messages older than the latest history page, with all their delivery states. */
+  queuedBeforePage?: OlderMessages;
   schedules: ScheduledTask[];
-  /** How full each member's context window is in this chat, by agent id (only members whose harness reported it). */
+  /** The last available context usage for each member in this chat, by agent id. */
   context?: Record<string, ContextUsage>;
+  /**
+   * The last event published before this was read: a member status from a later event the client already applied is
+   * newer than `members` here.
+   */
+  eventSeq?: number;
 }
 
 /** How full a member's context window is in one chat (its session there), as its harness last reported it. */
 export interface ContextUsage {
   usedTokens: number;
   maxTokens: number;
+  /** Estimated from the API member's conversation and request settings. */
+  estimated?: true;
   /** 0–100. */
   percent: number;
   /** Tokens at which the harness compacts the conversation on its own (null = not reported). */
   compactAt: number | null;
+  /** How a threshold was derived when the harness did not report it directly. */
+  compactAtSource?: 'setting' | 'estimate';
   checkedAt: string;
 }
 
@@ -1256,22 +2035,6 @@ export interface ContextUsage {
 export interface OlderMessages {
   messages: Message[];
   deliveries: DeliveryInfo[];
-}
-
-export interface UpdateRoomRequest {
-  autoPaused?: boolean;
-  autoHopLimit?: number | null;
-}
-
-export interface CreateTaskRequest {
-  title: string;
-  assigneeId?: string | null;
-}
-
-export interface UpdateTaskRequest {
-  title?: string;
-  status?: TaskStatus;
-  assigneeId?: string | null;
 }
 
 export interface CreateScheduleRequest {
@@ -1373,8 +2136,10 @@ export interface ChatMemberSettings {
   dailyTokenLimit: number;
   /** Tool rounds per turn before the turn stops; 0 = no limit. */
   maxToolRounds: number;
+  /** The model's Pro reasoning (its Pro mapping, e.g. OpenAI reasoning.mode "pro"), besides the reasoning level. */
+  pro: boolean;
 }
-export const DEFAULT_CHAT_MEMBER: ChatMemberSettings = { projectTools: false, webSearch: false, webFetch: false, browser: false, dailyTokenLimit: 2_000_000, maxToolRounds: 100 };
+export const DEFAULT_CHAT_MEMBER: ChatMemberSettings = { projectTools: false, webSearch: false, webFetch: false, browser: false, dailyTokenLimit: 0, maxToolRounds: 0, pro: false };
 
 /** USD per 1M tokens. */
 export interface ChatModelPrice {
@@ -1402,6 +2167,8 @@ export interface ChatModelFields {
   speeds: string[];
   /** JSON text merged into the request body for a chosen speed: a "{speed}" template, or one entry per tier. '' = none. */
   speedMapping: string;
+  /** JSON object text merged into the request body for a member with Pro reasoning on. '' = the model has none. */
+  proMapping: string;
   /** JSON object text merged into every request body ("{session}" = a stable hash of member and chat). '' = none. */
   extraBody: string;
   /** JSON object text of extra request headers (string values, "{session}" allowed). '' = none. */
@@ -1416,7 +2183,7 @@ export interface ChatModelFields {
 }
 export const CHAT_MODEL_FIELD_NAMES = [
   'displayName', 'enabled', 'contextTokens', 'maxOutputTokens', 'image', 'pdf', 'tools', 'webSearch', 'reasoningLevels',
-  'reasoningMapping', 'speeds', 'speedMapping', 'extraBody', 'extraHeaders', 'explicitCache', 'replayReasoning', 'compactAt', 'price',
+  'reasoningMapping', 'speeds', 'speedMapping', 'proMapping', 'extraBody', 'extraHeaders', 'explicitCache', 'replayReasoning', 'compactAt', 'price',
 ] as const satisfies readonly (keyof ChatModelFields)[];
 
 export interface ChatModel extends ChatModelFields {
@@ -1475,6 +2242,7 @@ export interface ChatProvidersResponse {
 
 /** Which browser chat members drive: auto = Chrome, else Edge. A chosen browser that is missing falls back to the other. */
 export type BrowserChoice = 'auto' | 'chrome' | 'msedge';
+export type BrowserMode = 'embedded' | 'external';
 
 /** An app a Codex member may use from now on ("Allow Codex to use Chrome?" answered with allow_always). */
 export interface AlwaysAllowedApp {
@@ -1487,6 +2255,8 @@ export interface AlwaysAllowedApp {
 /** App-wide browser settings (Harness Team's browser, for chat and runtime members). */
 export interface BrowserSettings {
   browser: BrowserChoice;
+  /** Windows desktop default. Older settings files use the embedded browser. */
+  mode?: BrowserMode;
   /** browser_file_upload: send files of this computer to a page's file chooser (each upload approved unless skipped by autoModes). */
   fileUpload: boolean;
   /** browser_evaluate: run JavaScript in the page (approved like a click unless skipped by autoModes). */
@@ -1503,18 +2273,81 @@ export interface BrowserSettings {
 }
 export const DEFAULT_BROWSER_SETTINGS: BrowserSettings = { browser: 'auto', fileUpload: true, evaluate: false, autoModes: true, blockPrivate: false, alwaysApps: [] };
 
+/** Mode switches do not write the policy that was just displayed. Scoped saves do not switch the browser. */
+/** One change made in the settings: merged over what is saved, so another window's change to another switch stays. */
+export interface BrowserSettingsChange {
+  browser?: BrowserChoice;
+  fileUpload?: boolean;
+  evaluate?: boolean;
+  autoModes?: boolean;
+  blockPrivate?: boolean;
+  /** An app approved with "always allow" removed again. */
+  removeAlwaysApp?: string;
+}
+export type BrowserSettingsUpdate = { mode: BrowserMode } | (BrowserSettings & { scope?: BrowserMode }) | { scope?: BrowserMode; change: BrowserSettingsChange };
+
 export interface BrowserSettingsResponse {
   settings: BrowserSettings;
   /** Which browsers are installed. */
   installed: { chrome: boolean; msedge: boolean };
   /** The browser members get now (null: none). */
   using: Exclude<BrowserChoice, 'auto'> | null;
+  embedded?: boolean;
+  mode?: BrowserMode;
   unavailable: 'package' | 'no_browser' | null;
   /** Profiles of the user's installed Chrome / Edge, and whether Playwright's extension is in each (browser_connect). */
   profiles: { browser: Exclude<BrowserChoice, 'auto'>; dir: string; name: string; extension: boolean; token: boolean }[];
   /** Tokens of Playwright's extension can be saved (the desktop app's system key store). */
   tokenStore: boolean;
 }
+
+/** A share link made on this computer (a chat's page on the relay, encrypted; the key is the link's fragment). */
+export interface ShareLink {
+  id: string;
+  roomId: string;
+  roomName: string;
+  /** The whole link, key included. */
+  link: string;
+  createdAt: string;
+  expiresAt: string;
+  /** Messages on the page, and the earlier ones left out to keep it within the size limit. */
+  messages: number;
+  skipped: number;
+}
+
+export interface EmbeddedBrowserState {
+  roomId: string;
+  active: string | null;
+  /** annotating: the user's annotation mode is on in that tab. */
+  tabs: { id: string; url: string; title: string; busy: boolean; annotating?: boolean }[];
+}
+
+/** One comment the user made in the built-in browser's annotation mode, for the composer. */
+export interface BrowserAnnotation {
+  roomId: string;
+  action: 'add';
+  url: string;
+  title: string;
+  /** A picked element, or a dragged-out area. */
+  kind: 'element' | 'area';
+  /** The element ("button “Save”") or the area's size. */
+  label: string;
+  /** The selected text, or the element's text (never what was typed into fields). */
+  text: string;
+  comment: string;
+  /** Its number, as on the pin in the page (counted across the chat's pages). */
+  number: number;
+  /** PNG (base64) of the picked part with a margin around it, outlined. */
+  png: string | null;
+}
+
+/** What the user did in the built-in browser's annotation mode, for that chat's composer. */
+export type BrowserAnnotationEvent =
+  | BrowserAnnotation
+  | { roomId: string; action: 'screenshot'; url: string; title: string; png: string }
+  | { roomId: string; action: 'edit'; number: number; comment: string }
+  | { roomId: string; action: 'remove'; number: number }
+  | { roomId: string; action: 'discard' | 'send' };
 
 /**
  * Kimi Browser Extension (formerly Kimi WebBridge), Kimi Code's own browser: a global Kimi plugin (a skill the model

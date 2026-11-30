@@ -1,5 +1,10 @@
 import type { RuntimeKind, RuntimeModelOption } from '../../shared/protocol.ts';
 
+/** OpenCode's own free variant ids; other providers' rates and hosted offerings can differ. */
+export function isOpenCodeFreeModel(kind: RuntimeKind, id: string | null | undefined): boolean {
+  return kind === 'opencode' && /^opencode\/.+-free$/i.test(id ?? '');
+}
+
 type Version = { family: string; n: number };
 
 /** "claude-fable-5-2", "claude-haiku-4-5-20251001", "claude-opus-5[1m]" → family and a comparable version. */

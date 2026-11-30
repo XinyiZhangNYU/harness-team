@@ -1,8 +1,8 @@
 import type { ChatProvider } from '../../../../../shared/protocol.ts';
 import type { Json } from '../body.ts';
+import { appendOpenRouterReasoning, isOpenRouterUrl } from '../openrouter.ts';
 import {
   type AssistantAnswer,
-  type CallSpec,
   ChatHttpError,
   finishBody,
   finishHeaders,
@@ -18,8 +18,11 @@ import {
   type StreamHooks,
   SUMMARY_PREFIX,
   sortedTools,
+  splitInputUsage,
+  addWebSource,
   type ToolCall,
   type Usage,
+  type WebSource,
   type WireFormat,
 } from '../wire.ts';
 
@@ -30,6 +33,32 @@ import {
  */
 
 type Msg = Record<string, Json>;
+
+/**
+ * Chat Completions has no web search of its own; some providers add one each their way, told apart by the Base URL:
+ * GLM a `web_search` tool searched on the server in the same request (results in a top-level `web_search` array), Qwen
+ * `enable_search` in the body (searched on the server), Kimi the function tools of its official web-search formula,
+ * which the adapter runs through Kimi's Formula API (adapter.ts).
+ */
+export type ChatSearchKind = 'glm' | 'kimi' | 'qwen' | 'openrouter';
+
+export function chatSearchKind(baseUrl: string): ChatSearchKind | null {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const on = (d: string) => host === d || host.endsWith(`.${d}`);
+  if (isOpenRouterUrl(baseUrl)) return 'openrouter';
+  if (on('bigmodel.cn') || on('z.ai')) return 'glm';
+  if (on('moonshot.cn') || on('moonshot.ai') || on('kimi.ai') || on('kimi.com')) return 'kimi';
+  if (on('aliyuncs.com')) return 'qwen';
+  return null;
+}
+
+/** Kimi's official web-search tools: listed at `formulas/{uri}/tools`, run at `formulas/{uri}/fibers` (Base URL …/v1). */
+export const KIMI_SEARCH_FORMULA = 'moonshot/web-search:latest';
 
 const auth = (key: string | null): Record<string, string> => (key ? { authorization: `Bearer ${key}` } : {});
 
@@ -42,6 +71,7 @@ const partJson = (p: LoadedPart): Json =>
 
 export const openaiChat: WireFormat = {
   async build(spec) {
+    const router = isOpenRouterUrl(spec.provider.baseUrl);
     const messages: Msg[] = [];
     if (spec.system) messages.push({ role: 'system', content: spec.system });
     for (const it of spec.items) {
@@ -60,8 +90,9 @@ export const openaiChat: WireFormat = {
         if (it.toolCalls.length) {
           m.tool_calls = it.toolCalls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args || '{}' } }));
         }
-        const raw = rawFits(it.raw, spec) ? (it.raw!.data as { reasoning_content?: string } | null) : null;
-        if (raw?.reasoning_content) m.reasoning_content = raw.reasoning_content;
+        const raw = rawFits(it.raw, spec) ? (it.raw!.data as { reasoning_content?: string; reasoning_details?: Json[] } | null) : null;
+        if (router && raw?.reasoning_details?.length) m.reasoning_details = raw.reasoning_details;
+        else if (raw?.reasoning_content) m.reasoning_content = raw.reasoning_content;
         if (m.content === null && !m.tool_calls) m.content = '';
         messages.push(m);
       } else {
@@ -76,16 +107,22 @@ export const openaiChat: WireFormat = {
       model: spec.model.id,
       messages,
       stream: true,
-      stream_options: { include_usage: true },
+      // Use the member's explicit server tool setting even if the account defaults to the legacy plugin.
+      ...(router
+        ? { session_id: spec.session, plugins: [{ id: 'web', enabled: false }] }
+        : { stream_options: { include_usage: true } }),
       // OpenAI itself only takes max_completion_tokens for reasoning models; the copies take max_tokens.
       [/api\.openai\.com/i.test(spec.provider.baseUrl) ? 'max_completion_tokens' : 'max_tokens']: max,
     };
-    if (spec.tools.length) {
-      body.tools = sortedTools(spec.tools).map((t) => ({
-        type: 'function',
-        function: { name: t.name, description: t.description, parameters: t.parameters as Json },
-      }));
-    }
+    const tools: Json[] = sortedTools(spec.tools).map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: t.description, parameters: t.parameters as Json },
+    }));
+    const search = spec.webSearch ? chatSearchKind(spec.provider.baseUrl) : null;
+    if (search === 'glm') tools.push({ type: 'web_search', web_search: GLM_SEARCH(spec.provider.baseUrl) });
+    else if (search === 'qwen') body.enable_search = true;
+    else if (search === 'openrouter') tools.push({ type: 'openrouter:web_search' });
+    if (tools.length) body.tools = tools;
     return {
       url: joinUrl(spec.provider.baseUrl, 'chat/completions'),
       headers: finishHeaders(auth(spec.key), spec),
@@ -93,8 +130,14 @@ export const openaiChat: WireFormat = {
     };
   },
 
-  async parse(events, hooks) {
-    return parseChatStream(events, hooks);
+  async parse(events, hooks, endpoint) {
+    return parseChatStream(events, hooks, chatSearchKind(endpoint ?? ''));
+  },
+
+  builtInTools(provider, _model, webSearch) {
+    const kind = webSearch ? chatSearchKind(provider.baseUrl) : null;
+    // Kimi's search tools are function tools, already in the tool list.
+    return kind && kind !== 'kimi' ? `search:${kind}` : '';
   },
 
   check(provider: ChatProvider, key: string | null) {
@@ -107,12 +150,19 @@ export const openaiChat: WireFormat = {
   },
 };
 
-export async function parseChatStream(events: AsyncIterable<SseEvent>, hooks: StreamHooks): Promise<AssistantAnswer> {
+/** GLM's search on its Chinese site (search_pro, 0.03 CNY a search) and on Z.ai (the engine its guide names). */
+const GLM_SEARCH = (baseUrl: string): Json => ({ enable: true, search_engine: /z\.ai/i.test(baseUrl) ? 'search-prime' : 'search_pro', search_result: true });
+
+export async function parseChatStream(events: AsyncIterable<SseEvent>, hooks: StreamHooks, providerKind: ChatSearchKind | null = null): Promise<AssistantAnswer> {
+  const router = providerKind === 'openrouter';
+  let searches = 0;
   let text = '';
   let reasoning = '';
   let finish: string | null = null;
   let usage: Usage | null = null;
   let tier: string | null = null;
+  const details: Record<string, Json>[] = [];
+  const webSources = new Map<string, WebSource>();
   const calls = new Map<number, ToolCall>();
   for await (const ev of events) {
     if (ev.data === '[DONE]') break;
@@ -120,14 +170,38 @@ export async function parseChatStream(events: AsyncIterable<SseEvent>, hooks: St
     if (!j) continue;
     if (j.error) {
       const e = j.error as { message?: string; code?: unknown };
-      throw new ChatHttpError(Number(e.code) || 0, String(e.message ?? 'stream error'), { beforeOutput: !text && !calls.size });
+      throw new ChatHttpError(Number(e.code) || 0, String(e.message ?? 'stream error'), { beforeOutput: !text && !calls.size, providerError: e });
     }
     const u = j.usage as Record<string, unknown> | null | undefined;
-    if (u) usage = chatUsage(u);
+    if (u) usage = chatUsage(u, providerKind);
     if (typeof j.service_tier === 'string' && j.service_tier) tier = j.service_tier;
+    // GLM: the results of a search it ran, once per answer (a chunk carrying them, or the whole answer). Qwen: how many
+    // searches it ran, in the usage when it reports tool usage.
+    if (Array.isArray(j.web_search) && j.web_search.length && !searches) {
+      searches = 1;
+      hooks.webSearch?.(null);
+    }
+    for (const source of Array.isArray(j.web_search) ? j.web_search : []) {
+      addWebSource(webSources, source?.link, source?.title, source?.refer);
+    }
+    const reportedSearches = router
+      ? (u?.server_tool_use as { web_search_requests?: unknown } | undefined)?.web_search_requests
+      : (u?.x_tools as { search?: { count?: unknown } } | undefined)?.search?.count;
+    if (typeof reportedSearches === 'number' && Number.isSafeInteger(reportedSearches) && reportedSearches > searches) {
+      const next = Math.min(reportedSearches, 1000);
+      for (let i = searches; i < next; i++) hooks.webSearch?.(null);
+      searches = next;
+    }
     const choice = (j.choices as Record<string, unknown>[] | undefined)?.[0];
     if (!choice) continue;
     const d = (choice.delta ?? {}) as Record<string, unknown>;
+    if (router) {
+      appendOpenRouterReasoning(details, d.reasoning_details);
+      for (const annotation of Array.isArray(d.annotations) ? d.annotations : []) {
+        if (annotation?.type !== 'url_citation') continue;
+        addWebSource(webSources, annotation.url_citation?.url, annotation.url_citation?.title);
+      }
+    }
     const r = typeof d.reasoning_content === 'string' ? d.reasoning_content : typeof d.reasoning === 'string' ? d.reasoning : '';
     if (r) {
       reasoning += r;
@@ -154,25 +228,44 @@ export async function parseChatStream(events: AsyncIterable<SseEvent>, hooks: St
     .filter((c) => c.name);
   const stop: StopKind =
     toolCalls.length ? 'tool_calls' : finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'refusal' : finish === 'stop' || finish === null ? 'end' : 'other';
+  let visibleReasoning = reasoning;
+  for (const detail of details) {
+    const value = detail.type === 'reasoning.text' ? detail.text : detail.type === 'reasoning.summary' ? detail.summary : null;
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const seen = visibleReasoning.trim();
+    const next = value.trim();
+    if (seen.includes(next)) continue;
+    const addition = seen && next.startsWith(seen) ? next.slice(seen.length) : (seen ? '\n\n' : '') + next;
+    visibleReasoning += addition;
+    hooks.reasoning(addition);
+  }
   return {
     text,
-    reasoning,
+    reasoning: visibleReasoning,
     toolCalls,
-    raw: reasoning ? { reasoning_content: reasoning } : null,
+    raw: reasoning || details.length ? { ...(reasoning && { reasoning_content: reasoning }), ...(details.length && { reasoning_details: details }) } : null,
     stop,
     stopDetail: stop === 'other' || stop === 'refusal' ? finish : null,
     usage,
-    webSearches: 0,
+    webSearches: searches,
+    ...(webSources.size && { webSources: [...webSources.values()] }),
     tier,
   };
 }
 
-function chatUsage(u: Record<string, unknown>): Usage {
+function chatUsage(u: Record<string, unknown>, providerKind: ChatSearchKind | null): Usage {
+  const router = providerKind === 'openrouter';
   const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-  const prompt = n(u.prompt_tokens);
+  const prompt = n(u.prompt_tokens ?? (router ? u.input_tokens : undefined));
   const details = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
   // DeepSeek reports cache hits as prompt_cache_hit_tokens; the rest as prompt_tokens_details.cached_tokens.
-  const cached = Math.min(prompt, n(details.cached_tokens) || n(u.prompt_cache_hit_tokens));
+  const input = splitInputUsage(prompt, n(details.cached_tokens) || n(u.prompt_cache_hit_tokens),
+    router || providerKind === 'kimi' ? n(details.cache_write_tokens) : 0);
   const out = (u.completion_tokens_details ?? {}) as Record<string, unknown>;
-  return { input: prompt - cached, cacheRead: cached, cacheWrite: 0, output: n(u.completion_tokens), reasoning: n(out.reasoning_tokens) };
+  const cost = router && typeof u.cost === 'number' && Number.isFinite(u.cost) && u.cost >= 0 ? u.cost : undefined;
+  return {
+    ...input,
+    output: n(u.completion_tokens ?? (router ? u.output_tokens : undefined)), reasoning: n(out.reasoning_tokens),
+    ...(cost !== undefined && { costUsd: cost }),
+  };
 }

@@ -1,30 +1,36 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ALL_HANDLE, type AgentCommands, type AttachmentInfo, type AgentWithStatus, handleKey, parseSlashCommand, type RuntimeCommand, type RuntimeDescriptor, type SteerSkip } from '../../../shared/protocol.ts';
-import { api, newClientMessageId } from '../api.ts';
-import { clearSentDraft, historyStep, loadDraft, matchCommands, menuKey, onFirstLine, onLastLine, type Quote, saveDraft, withQuotes } from '../composer-logic.ts';
-import type { AttachmentDrafts } from '../attachments.ts';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { ALL_HANDLE, commonRuntimeCommands, independentReviewRoles, type AgentCommands, type AgentWithStatus, handleKey, parseAddressedSlashCommand, type HandoffRequest, type Message, type PostMessageResponse, type RuntimeCommand, type RuntimeDescriptor, type SteerSkip, type WorkflowStartRequest, type WorkflowTemplate, type WorkflowTemplateList } from '../../../shared/protocol.ts';
+import { api, ApiError, newClientMessageId } from '../api.ts';
+import { registerQueuedCopyEditor } from '../queued-copies.ts';
+import { beginProposalStart, proposalDraftForEdit, proposalStarts, settleProposalStart, subscribeStarts, type StartOutcome } from '../proposal-starts.ts';
+import { ADD_QUOTE_EVENT, type AddQuote, BROWSER_NOTE_EVENT, BROWSER_NOTES_CHANGED_EVENT, type BrowserNote, type BrowserNotesChanged, browserNoteFile, clearSentDraft, completeMention, draftValue, historyStep, loadComposerDraft, matchCommands, mentionQuery, menuKey, onFirstLine, onLastLine, proposalDraftScope, type Quote, saveDraft, storedDraft, trailingFlow, withQuotes, workflowCommandTask, type WorkflowDraft } from '../composer-logic.ts';
+import { ATTACH_FILES_EVENT, useAttachmentDrafts } from '../attachments.ts';
 import { DraftStrip } from './Attachments.tsx';
-import { Dialog } from './Dialog.tsx';
+import { VoiceButton } from './VoiceButton.tsx';
+import { composerShown, composerShowsOf, registerTranscriptSink, returnFiles, stillWanted, stopDictation, takeReturnedFiles, transcriptSink as shownSink, withdrawFile, workflowKey, type SentParts, type TranscriptSink } from '../voice-input.ts';
+import { HandoffDraftBlock, type HandoffDraft, type HandoffSelection, useHandoffPreview } from './Handoff.tsx';
+import { Dialog, errorText } from './Dialog.tsx';
+import { DeleteWorkflowTemplateDialog } from './DeleteWorkflowTemplateDialog.tsx';
 import { useLocalized, useT } from '../i18n.tsx';
 import { Icon } from './Icon.tsx';
 import { configSummary } from './MembersPanel.tsx';
+import { EDIT_WORKFLOW_PROPOSAL_EVENT, type EditWorkflowProposal, WorkflowDraftBlock } from './Workflow.tsx';
+import { workflowInheritedBindings } from '../workflow-template.ts';
+import { workflowSteps } from '../workflow-template.ts';
 
-/** Finds an "@prefix" token that ends at the caret. */
-function mentionQuery(text: string, caret: number): { start: number; query: string } | null {
-  const before = text.slice(0, caret);
-  const m = /(^|[^A-Za-z0-9_@])@([\p{L}\p{M}\p{N}_-]{0,32})$/u.exec(before);
+/** `end`: where the typed command word ends when the caret is inside it (a pick replaces the whole word). */
+type CommandQuery = { handle?: string; handles?: string[]; start: number; end?: number; query: string; implicit?: boolean };
+
+/** The leading mentions select whose commands are offered. */
+function commandQuery(text: string, caret: number): CommandQuery | null {
+  const m = /^(\s*(?:@[^\s@]+\s+)+)\/([\w:-]*)$/.exec(text.slice(0, caret));
   if (!m) return null;
-  return { start: caret - m[2]!.length - 1, query: m[2]!.toLowerCase() };
-}
-
-/** "@handle /partial" from the start of the message to the caret: that member's slash commands are offered. */
-function commandQuery(text: string, caret: number): { handle: string; start: number; query: string; implicit?: boolean } | null {
-  const m = /^(\s*@([^\s@]+)\s+)\/([\w:-]*)$/.exec(text.slice(0, caret));
-  return m ? { handle: m[2]!, start: m[1]!.length, query: m[3]!.toLowerCase() } : null;
+  const handles = m[1]!.trim().split(/\s+/).map((handle) => handle.slice(1));
+  return { handle: handles.length === 1 ? handles[0] : undefined, handles, start: m[1]!.length, query: m[2]!.toLowerCase() };
 }
 
 /** "/partial" with no member before it: the commands of the member an unaddressed message goes to. */
-function implicitCommandQuery(text: string, caret: number, handle: string): { handle: string; start: number; query: string; implicit: true } | null {
+function implicitCommandQuery(text: string, caret: number, handle?: string): CommandQuery | null {
   const m = /^(\s*)\/([\w:-]*)$/.exec(text.slice(0, caret));
   return m ? { handle, start: m[1]!.length, query: m[2]!.toLowerCase(), implicit: true } : null;
 }
@@ -41,8 +47,12 @@ const ANDROID_ATTACH_ACCEPT =
   typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent) ? 'image/*,video/*,text/*,application/*,font/*,model/*,message/*' : undefined;
 
 type Suggestion = Pick<AgentWithStatus, 'id' | 'handle' | 'displayName'> & { isMock?: boolean };
+type ComposerCommand = Omit<RuntimeCommand, 'action'> & { action: RuntimeCommand['action'] | 'workflow' };
 
-/** Per member: its commands and skills as last listed (shared by every room's composer; refreshed after 5 minutes). */
+/**
+ * Per member whose runtime lists skills: its commands and skills as last listed (shared by every room's composer;
+ * refreshed after 5 minutes, and the next time the list opens when the last listing failed).
+ */
 const commandCache = new Map<string, { at: number; data: AgentCommands | null; loading: boolean; error: unknown }>();
 const COMMANDS_TTL_MS = 5 * 60_000;
 /** Every mounted composer re-renders when a listing it may show starts or finishes. */
@@ -66,20 +76,33 @@ function loadCommands(agentId: string, refresh = false) {
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 
 const roomQuotes = new Map<string, Quote[]>();
-let quoteSeq = 0;
+const roomHandoffs = new Map<string, HandoffDraft>();
 
-export function Composer(props: {
+const handoffAddress = (draft: HandoffDraft) => `@${draft.toHandle} `;
+function withoutHandoffAddress(text: string, draft: HandoffDraft | undefined): string {
+  if (!draft) return text;
+  const address = handoffAddress(draft);
+  if (text === address.trimEnd()) return '';
+  return text.startsWith(address) ? text.slice(address.length) : text;
+}
+
+interface ComposerProps {
   roomName: string;
   members: AgentWithStatus[];
-  attachments: AttachmentDrafts;
+  memberWorkspaces?: Record<string, string>;
+  workflowPickerRef?: { current: (() => void) | null };
+  workflowPickerButtonRef?: { current: HTMLButtonElement | null };
+  addAttachmentsRef?: { current: ((files: File[]) => void) | null };
   /** The members' runtimes, for the slash commands each offers. */
   runtimes: RuntimeDescriptor[];
   /** The one member a message without an @mention goes to (a "/command" typed alone goes there too). */
   defaultMemberId?: string | null;
   /** Opens a member's settings (where /model and /effort are changed). */
   onOpenMember?: (agentId: string) => void;
-  /** `steer` (Ctrl+Enter): into the addressed members' running turns; resolves with those that got it queued instead. */
-  onSend: (body: string, clientMessageId: string, attachmentIds: string[], steer: boolean, quotedFrom: string[]) => Promise<SteerSkip[]>;
+  onSend: (body: string, clientMessageId: string, attachmentIds: string[], steer: boolean, quotedFrom: string[], handoff?: HandoffRequest, workflow?: WorkflowStartRequest) => Promise<PostMessageResponse>;
+  onMessageSent?: (message: Message) => void;
+  lastUserSeq?: number;
+  workflowTemplatesRevision?: number;
   onError: (err: unknown) => void;
   /** No live connection to the server: typing is fine, sending waits until it is back. */
   offline?: boolean;
@@ -89,16 +112,104 @@ export function Composer(props: {
   history: () => string[];
   /** Set by the composer: adds text selected in the chat as a quote. */
   quoteRef?: { current: ((text: string, from: string[]) => void) | null };
-  /** Set by the composer: puts a withdrawn message's text (before any draft) and attachments back. */
-  editRef?: { current: ((body: string, attachments: AttachmentInfo[]) => void) | null };
+  handoffRef?: { current: HandoffSelection | null };
   /** Members a queued message added to the running turn (from its delivery chips) still waits for. */
   steerSkipsRef?: { current: ((skips: SteerSkip[]) => void) | null };
+}
+
+/** Editing a proposal gets its own saved composer. Keep the normal composer mounted, including pending uploads. */
+export function Composer(props: ComposerProps) {
+  const t = useT();
+  const proposalDraftId = proposalDraftScope(props.roomId);
+  const [editing, setEditing] = useState<ReturnType<typeof loadComposerDraft> | null>(() => {
+    const saved = loadComposerDraft(proposalDraftId);
+    return saved.workflow?.proposalMessageId ? saved : null;
+  });
+  const { roomId } = props;
+  const starts = useSyncExternalStore(subscribeStarts, () => proposalStarts(roomId), () => proposalStarts(roomId));
+  const proposalId = editing?.workflow?.proposalMessageId;
+  const current = starts.find((entry) => entry.proposalId === proposalId);
+  const submittedText = current && current.state !== 'rejected' ? current.draft.text : undefined;
+  const [checkVersion, retryCheck] = useState(0);
+  const leaveEditor = useCallback(() => {
+    saveDraft(proposalDraftId, '');
+    roomQuotes.delete(proposalDraftId);
+    setEditing(null);
+  }, [proposalDraftId]);
+  const closeProposal = () => {
+    if (current?.state === 'rejected') settleProposalStart(roomId, current.proposalId, current.requestId, 'discarded');
+    leaveEditor();
+  };
+  const visibleProposal = useRef(proposalId);
+  visibleProposal.current = proposalId;
+  useEffect(() => {
+    if (props.offline) return;
+    let active = true;
+    for (const entry of starts) {
+      if (entry.state !== 'unknown') continue;
+      void api.messageReceipt(roomId, entry.requestId).then(({ message }) => {
+        if (!active || !proposalStarts(roomId).includes(entry)) return;
+        if (message && visibleProposal.current === entry.proposalId) leaveEditor();
+        settleProposalStart(roomId, entry.proposalId, entry.requestId, message ? 'accepted' : 'rejected');
+      }, () => { /* Keep the editor locked until reconnect, reopen or a manual receipt check. */ });
+    }
+    return () => { active = false; };
+  }, [starts, roomId, props.offline, proposalId, checkVersion, leaveEditor]);
+  return <>
+    <RoomComposer {...props} draftId={props.roomId} active={!editing} onEditProposal={setEditing} />
+    {editing && <RoomComposer {...props} draftId={proposalDraftId} initial={editing} active={submittedText === undefined} onCloseProposal={closeProposal} />}
+    {submittedText !== undefined && <div className="composer has-quotes">
+      <div className="workflow-draft"><div className="quote-strip">
+        <span role="status">{t(current?.state === 'unknown' ? 'flow.startUnconfirmed' : 'flow.awaitingStart')}</span>
+        {current?.state === 'unknown' && <button type="button" className="link-btn" disabled={props.offline} onClick={() => retryCheck((n) => n + 1)}>{t('flow.checkStart')}</button>}
+        <button type="button" className="link-btn" onClick={leaveEditor}>{t('flow.backToMessage')}</button>
+      </div></div>
+      <textarea aria-label={t('flow.task')} placeholder={t('flow.task')} value={submittedText} readOnly />
+    </div>}
+  </>;
+}
+
+function RoomComposer(props: ComposerProps & {
+  draftId: string;
+  active: boolean;
+  initial?: ReturnType<typeof loadComposerDraft>;
+  onEditProposal?: (draft: ReturnType<typeof loadComposerDraft>) => void;
+  onCloseProposal?: () => void;
 }) {
   const t = useT();
   const lz = useLocalized();
   const fileRef = useRef<HTMLInputElement>(null);
-  const atts = props.attachments;
-  const [text, setText] = useState(() => loadDraft(props.roomId));
+  const [initialDraft] = useState(() => props.initial ?? loadComposerDraft(props.draftId));
+  const [handoff, setHandoff] = useState(() => initialDraft.workflow === undefined ? roomHandoffs.get(props.draftId) : undefined);
+  const [workflow, setWorkflow] = useState(initialDraft.workflow);
+  const atts = useAttachmentDrafts(props.roomId, t, props.onError, workflow !== undefined, initialDraft.attachments, initialDraft.workflow?.clientMessageId);
+  const addAttachments = atts.add;
+  useEffect(() => {
+    if (!props.active) return;
+    const sink = props.addAttachmentsRef;
+    if (sink) sink.current = addAttachments;
+    const onAttach = (event: Event) => {
+      const files = (event as CustomEvent<File[]>).detail;
+      if (Array.isArray(files) && files.length) addAttachments(files);
+    };
+    window.addEventListener(ATTACH_FILES_EVENT, onAttach);
+    return () => {
+      if (sink) sink.current = null;
+      window.removeEventListener(ATTACH_FILES_EVENT, onAttach);
+    };
+  }, [addAttachments, props.addAttachmentsRef, props.active]);
+  const workflowNow = useRef(workflow);
+  workflowNow.current = workflow;
+  const [recoverPicker, setRecoverPicker] = useState(false);
+  const [shortcutPicker, setShortcutPicker] = useState(false);
+  const [deletingTemplate, setDeletingTemplate] = useState<WorkflowTemplate | null>(null);
+  const flowPickerRef = useRef<HTMLDivElement>(null);
+  const [flowCatalog, setFlowCatalog] = useState<WorkflowTemplateList | null>(null);
+  const [flowCatalogError, setFlowCatalogError] = useState<unknown>(null);
+  const [flowReload, setFlowReload] = useState(0);
+  const [text, setText] = useState(() => (handoff ? handoffAddress(handoff) : '') + initialDraft.text);
+  const { preview, error: previewError, refresh: refreshPreview } = useHandoffPreview(handoff?.input, !!props.offline);
+  const [handoffConflict, setHandoffConflict] = useState<ApiError | null>(null);
   const [caret, setCaret] = useState(0);
   const [sending, setSending] = useState(false);
   const [highlight, setHighlight] = useState(0);
@@ -106,6 +217,8 @@ export function Composer(props: {
   const [dismissed, setDismissed] = useState<string | null>(null);
   // ↑ / ↓ through what was sent: the entry shown (null = the draft), and the draft kept while browsing.
   const [browse, setBrowse] = useState<number | null>(null);
+  /** Voice input is putting words into the text box (read-only until it ends; see the transcript sink below). */
+  const [dictating, setDictating] = useState(false);
   const draft = useRef('');
   const sent = useRef<string[]>([]);
   const [, setTick] = useState(0);
@@ -117,7 +230,7 @@ export function Composer(props: {
   // The text as last rendered, and whether this composer is still shown (a send can finish after a room switch).
   const textNow = useRef(text);
   textNow.current = text;
-  const [quotes, setQuotes] = useState<Quote[]>(() => roomQuotes.get(props.roomId) ?? []);
+  const [quotes, setQuotes] = useState<Quote[]>(() => initialDraft.quotes ?? roomQuotes.get(props.draftId) ?? []);
   const [openQuote, setOpenQuote] = useState<string | null>(null);
   /** "@all /compact" waiting for the user to accept the billed requests of these chat members. */
   const [billed, setBilled] = useState<AgentWithStatus[] | null>(null);
@@ -131,42 +244,106 @@ export function Composer(props: {
   const quotesNow = useRef(quotes);
   quotesNow.current = quotes;
   useEffect(() => {
-    if (quotes.length) roomQuotes.set(props.roomId, quotes);
-    else roomQuotes.delete(props.roomId);
-  }, [props.roomId, quotes]);
+    if (quotes.length) roomQuotes.set(props.draftId, quotes);
+    else roomQuotes.delete(props.draftId);
+  }, [props.draftId, quotes]);
   const patchQuote = (id: string, patch: Partial<Quote>) => setQuotes((qs) => qs.map((q) => (q.id === id ? { ...q, ...patch } : q)));
   const removeQuote = (id: string) => {
-    setQuotes((qs) => qs.filter((q) => q.id !== id));
+    const q = quotes.find((x) => x.id === id);
+    setQuotes((qs) => qs.filter((x) => x.id !== id));
     setOpenQuote((o) => (o === id ? null : o));
     ref.current?.focus();
+    // A comment from the built-in browser: its screenshot goes with it, and its pin in the page.
+    if (q?.kind === 'browser' && q.number) {
+      dropNoteFiles(q.number);
+      window.dispatchEvent(new CustomEvent<BrowserNotesChanged>(BROWSER_NOTES_CHANGED_EVENT, { detail: { roomId: props.roomId, removed: q.number } }));
+    }
+  };
+  const dropNoteFiles = (n?: number) => {
+    const prefix = n === undefined ? 'browser-annotation-' : browserNoteFile(n);
+    for (const d of atts.drafts) if (d.name.startsWith(prefix)) atts.remove(d.key);
+  };
+  // Comments made in the built-in browser come in as quotes of this chat; edits, deletions, discarding and sending
+  // made in the page follow.
+  const browserNote = useRef<(note: BrowserNote) => void>(() => {});
+  browserNote.current = (note) => {
+    if (note.action === 'edit') {
+      setQuotes((qs) => qs.map((q) => (q.kind === 'browser' && q.number === note.number ? { ...q, note: note.comment } : q)));
+    } else if (note.action === 'remove' || note.action === 'discard') {
+      const only = note.action === 'remove' ? note.number : null;
+      const gone = (q: Quote) => q.kind === 'browser' && (only === null || q.number === only);
+      setOpenQuote((o) => (quotes.some((q) => q.id === o && gone(q)) ? null : o));
+      setQuotes((qs) => qs.filter((q) => !gone(q)));
+      dropNoteFiles(only ?? undefined);
+    } else if (note.action === 'send') {
+      void latestSend.current();
+    }
   };
   useEffect(() => {
-    if (!props.quoteRef) return;
+    if (!props.active) return;
+    let current = true;
+    const onQuote = (event: Event) => {
+      const q = (event as CustomEvent<AddQuote>).detail;
+      if (!q || q.roomId !== props.roomId) return;
+      setQuotes((qs) => [...qs, { id: newClientMessageId(), text: q.text, note: q.note, from: [], ...(q.kind && { kind: q.kind }), ...(q.number && { number: q.number }) }]);
+    };
+    const onNote = (event: Event) => {
+      const note = (event as CustomEvent<BrowserNote>).detail;
+      if (note?.roomId === props.roomId) browserNote.current(note);
+    };
+    // A member's proposal to edit (its card's "Edit template"): its template, members and task, in the workflow block.
+    const onProposal = (event: Event) => {
+      const p = (event as CustomEvent<EditWorkflowProposal>).detail;
+      if (!p || p.roomId !== props.roomId) return;
+      if (sending || dictating || !props.onEditProposal) return props.onError(new Error(t('flow.finishDraftFirst')));
+      const submitted = proposalStarts(props.roomId).find((entry) => entry.proposalId === p.messageId);
+      if (submitted && (submitted.state !== 'rejected' || submitted.draft.workflow?.template.id === p.proposal.templateId)) return props.onEditProposal(proposalDraftForEdit(submitted, p.bindingChanges));
+      void api.workflowTemplates(props.roomId).then((list) => {
+        if (!current) return;
+        const template = list.templates.find((x) => x.id === p.proposal.templateId);
+        if (!template) throw new Error(t('flow.proposalTemplateMissing'));
+        props.onEditProposal?.({ text: p.proposal.task, quotes: [], attachments: [], workflow: {
+          template: { ...template, def: p.proposal.def }, def: p.proposal.def, bindings: p.bindings,
+          clientMessageId: newClientMessageId(), proposalMessageId: p.messageId, saveAsNew: true } });
+      }).catch((error: unknown) => props.onError(error));
+    };
+    window.addEventListener(ADD_QUOTE_EVENT, onQuote);
+    window.addEventListener(BROWSER_NOTE_EVENT, onNote);
+    window.addEventListener(EDIT_WORKFLOW_PROPOSAL_EVENT, onProposal);
+    return () => {
+      current = false;
+      window.removeEventListener(ADD_QUOTE_EVENT, onQuote);
+      window.removeEventListener(BROWSER_NOTE_EVENT, onNote);
+      window.removeEventListener(EDIT_WORKFLOW_PROPOSAL_EVENT, onProposal);
+    };
+  }, [props.roomId, props.active, props.onEditProposal, sending, dictating, t, props.onError]);
+  useEffect(() => {
+    if (!props.active || !props.quoteRef) return;
     const sink = props.quoteRef;
     sink.current = (text, from) => {
-      setQuotes((qs) => [...qs, { id: `q${++quoteSeq}`, text, note: '', from }]);
+      setQuotes((qs) => [...qs, { id: newClientMessageId(), text, note: '', from }]);
       setOpenQuote(null);
       ref.current?.focus();
     };
     return () => {
       sink.current = null;
     };
-  }, [props.quoteRef]);
+  }, [props.active, props.quoteRef]);
   useEffect(() => {
-    if (!props.steerSkipsRef) return;
+    if (!props.active || !props.steerSkipsRef) return;
     const sink = props.steerSkipsRef;
     sink.current = (skips) => setSteerSkips(skips);
     return () => {
       sink.current = null;
     };
-  }, [props.steerSkipsRef]);
+  }, [props.active, props.steerSkipsRef]);
   const adoptAttachments = atts.adopt;
-  useEffect(() => {
-    if (!props.editRef) return;
-    const sink = props.editRef;
-    sink.current = (body, attachments) => {
+  useLayoutEffect(() => {
+    if (!props.active || props.onCloseProposal || workflow !== undefined || handoff) return;
+    return registerQueuedCopyEditor(props.roomId, ({ body, attachments }) => {
       const cur = textNow.current;
       const next = cur.trim() ? `${body}\n${cur}` : body;
+      textNow.current = next;
       setBrowse(null);
       setText(next);
       adoptAttachments(attachments);
@@ -177,13 +354,10 @@ export function Composer(props: {
         el.setSelectionRange(body.length, body.length);
         setCaret(body.length);
       });
-    };
-    return () => {
-      sink.current = null;
-    };
-  }, [props.editRef, adoptAttachments]);
+    }, props.onError);
+  }, [props.active, props.onCloseProposal, workflow, handoff, props.roomId, adoptAttachments, props.onError]);
   const mounted = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
     const f = () => setTick((n) => n + 1);
     commandListeners.add(f);
@@ -193,12 +367,51 @@ export function Composer(props: {
     };
   }, []);
 
-  // The unsent text stays with the room (not while a sent message is only being looked at).
+  const workflowVersion = useRef<{ sourceId: string; clientMessageId: string; payload: string } | null>(null);
+  const sentWorkflowReset = useRef(false);
+  const savedWorkflowDraft = useRef<string | null>(null);
+  /** The draft this window last stored for the room (another window of the same chat may store a newer one). */
+  const ownDraft = useRef<string | null | undefined>(undefined);
+  // A restored copy keeps its key. Editing anything sent with it gives this window a new key.
+  useLayoutEffect(() => {
+    if (browse !== null) return;
+    if (sentWorkflowReset.current) {
+      sentWorkflowReset.current = false;
+      return;
+    }
+    const typed = withoutHandoffAddress(text, handoff);
+    const attachments = atts.drafts.map((file) => file.info ?? null);
+    let savedWorkflow = workflow;
+    if (workflow) {
+      const sourceId = workflow.clientMessageId;
+      const payload = JSON.stringify([withQuotes(quotes, typed.trim()), workflow.template.id, workflow.def, workflow.bindings, attachments.map((file) => file?.id ?? null)]);
+      const previous = workflowVersion.current;
+      const clientMessageId = previous?.sourceId !== sourceId ? sourceId :
+        previous.payload === payload ? previous.clientMessageId : newClientMessageId();
+      workflowVersion.current = { sourceId, clientMessageId, payload };
+      savedWorkflow = { ...workflow, clientMessageId };
+    } else workflowVersion.current = null;
+    const saved = savedWorkflow === undefined ? null : JSON.stringify([typed, savedWorkflow, attachments, quotes]);
+    // Checking a file changes its displayed status but does not edit the shared draft.
+    if (saved !== null && saved === savedWorkflowDraft.current) return;
+    savedWorkflowDraft.current = saved;
+    if (ownDraft.current === undefined) ownDraft.current = storedDraft(props.draftId);
+    // Emptying this composer (a send, the text deleted) leaves alone a draft another window of this chat stored since:
+    // that one is newer, and still in that window.
+    if (draftValue(typed, savedWorkflow, { attachments, quotes }) === null && storedDraft(props.draftId) !== ownDraft.current) return;
+    ownDraft.current = saveDraft(props.draftId, typed, savedWorkflow, { attachments, quotes });
+  }, [props.draftId, text, browse, handoff, workflow, atts.drafts, quotes]);
+  const sendInProgress = useRef<object | null>(null);
+  const pendingSend = useRef<{ id: string; baseId?: string; payload: string; reconcile: () => Promise<boolean> } | null>(null);
   useEffect(() => {
-    if (browse === null) saveDraft(props.roomId, text);
-  }, [props.roomId, text, browse]);
-  // Reused across retries of the same draft so a retried POST cannot create a duplicate message.
-  const pendingId = useRef<string>(newClientMessageId());
+    const pending = pendingSend.current;
+    if (props.offline || !pending) return;
+    // A chat update or reconnect can arrive before the POST response. Give the normal response time to finish first.
+    const timer = setTimeout(() => {
+      if (pendingSend.current === pending) void pending.reconcile();
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [props.lastUserSeq, props.offline]);
 
   // Grows with the text up to about six lines, then scrolls. Measured again when its width changes: a page laid out
   // while hidden (a background tab) measures at no width, and a resized window or sidebar rewraps the text.
@@ -221,11 +434,67 @@ export function Composer(props: {
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [text]);
+  }, [text, props.active]);
 
   // No pop-up list while a sent message is only being looked at (↓ keeps walking through them).
-  const listOff = browse !== null || dismissed === `${caret}:${text}`;
-  const mention = listOff ? null : mentionQuery(text, caret);
+  const listOff = dictating || !!handoff || !!workflow || browse !== null || dismissed === `${caret}:${text}`;
+  const workflowNeedsRecovery = workflow === null;
+  const hasWorkflowMembers = props.members.some((member) => !member.deletedAt);
+  const flowTask = handoff || workflow !== undefined ? null : workflowCommandTask(text);
+  // "task /flow": unlike "/flow" first, closing the picker (Esc) leaves a message that can be sent as it is. While only
+  // its start is typed ("task /", "任务/fl") the command list offers /flow.
+  const flowStart = handoff || workflow !== undefined || flowTask !== null ? null : trailingFlow(text, caret);
+  const flowTail = flowStart && flowStart.partial.toLowerCase() === 'flow' ? flowStart.task : null;
+  // Closed (Esc, a click elsewhere): "task /flow" opens again once the caret moves, as the command list does; "/flow"
+  // first stays closed while the text is the same (its task follows, where the caret goes to edit it).
+  const flowKey = flowTask === null && flowTail !== null && !shortcutPicker ? `tail:${caret}:${text}` : `flow:${text}`;
+  const flowMenu = props.active && !listOff && dismissed !== flowKey && (hasWorkflowMembers && (flowTask !== null || flowTail !== null || shortcutPicker) || workflowNeedsRecovery && recoverPicker);
+  const closeFlowPicker = useCallback(() => {
+    setShortcutPicker(false);
+    setRecoverPicker(false);
+    setDismissed(flowKey);
+  }, [flowKey]);
+  useEffect(() => {
+    if (!flowMenu || deletingTemplate) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || flowPickerRef.current?.contains(event.target) ||
+          props.workflowPickerButtonRef?.current?.contains(event.target)) return;
+      closeFlowPicker();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) closeFlowPicker();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [flowMenu, deletingTemplate, closeFlowPicker, props.workflowPickerButtonRef]);
+  const loadFlow = flowMenu || !!workflow;
+  useEffect(() => {
+    if (!loadFlow || props.offline) return;
+    let active = true;
+    api.workflowTemplates(props.roomId).then(
+      (catalog) => {
+        if (!active) return;
+        setFlowCatalog(catalog);
+        setFlowCatalogError(null);
+      },
+      (error: unknown) => {
+        if (active) setFlowCatalogError(error);
+      },
+    );
+    return () => { active = false; };
+  }, [loadFlow, props.offline, props.roomId, props.workflowTemplatesRevision, flowReload]);
+  const flowTemplates = useMemo(() => {
+    const templates = flowCatalog?.templates ?? [];
+    const last = flowCatalog?.last?.templateId;
+    return last ? [...templates].sort((a, b) => Number(b.id === last) - Number(a.id === last)) : templates;
+  }, [flowCatalog]);
+  const readOnlyMembers = useMemo(() => new Set(flowCatalog?.readOnlyAgentIds ?? []), [flowCatalog]);
+  const blindMembers = useMemo(() => new Set(flowCatalog?.blindAgentIds ?? []), [flowCatalog]);
+  const mention = listOff || flowMenu || flowTask !== null || workflowNeedsRecovery ? null : mentionQuery(text, caret);
   const suggestions = useMemo((): Suggestion[] => {
     if (!mention) return [];
     const list: Suggestion[] = props.members.filter(
@@ -238,42 +507,115 @@ export function Composer(props: {
   const memberByHandle = (handle: string) => props.members.find((a) => handleKey(a.handle) === handleKey(handle));
   const commandsOf = (a: AgentWithStatus | undefined): RuntimeCommand[] =>
     (a && props.runtimes.find((r) => r.kind === a.runtimeKind)?.capabilities.commands) || [];
+  const batchTargets = (handles: string[]): AgentWithStatus[] => {
+    const keys = new Set(handles.map(handleKey));
+    const all = keys.delete(ALL_HANDLE);
+    const found = [...keys].map(memberByHandle).filter((a): a is AgentWithStatus => !!a);
+    if (found.length !== keys.size) return [];
+    return all ? props.members : found;
+  };
   const fallback = props.members.find((a) => a.id === props.defaultMemberId);
-  const cmd = mention || listOff ? null : (commandQuery(text, caret) ?? (fallback ? implicitCommandQuery(text, caret, fallback.handle) : null));
-  const cmdAgent = cmd ? memberByHandle(cmd.handle) : undefined;
-  // "@all /…" offers only /compact, run by every member whose runtime has it.
-  const allCmd = !!cmd && !cmdAgent && handleKey(cmd.handle) === ALL_HANDLE && props.members.length > 0;
-  const compactBy = props.members.filter((a) => commandsOf(a).some((c) => c.name === 'compact' && c.action === 'native'));
+  const cmd = mention || listOff || flowTask !== null || flowMenu || workflowNeedsRecovery ? null :
+    (commandQuery(text, caret) ?? implicitCommandQuery(text, caret, fallback?.handle) ??
+      (flowStart && flowTail === null && hasWorkflowMembers ? { start: flowStart.start, end: flowStart.end, query: text.slice(flowStart.start + 1, caret).toLowerCase(), implicit: true } : null));
+  const cmdAgent = cmd?.handle ? memberByHandle(cmd.handle) : undefined;
+  const groupCmd = !!cmd?.handles && (cmd.handles.length > 1 || handleKey(cmd.handles[0]!) === ALL_HANDLE);
 
-  // The member's skills are listed by its own runtime (on demand, when "@member /" is typed).
+  // The member's skills are listed by its own runtime (on demand, when "@member /" is typed). A runtime without skills
+  // (API members, …) is not asked: its commands are those of the runtime description, and no Skills section shows.
+  const skillsListed = !!cmdAgent && !!props.runtimes.find((r) => r.kind === cmdAgent.runtimeKind)?.capabilities.skills;
   useEffect(() => {
-    if (!cmdAgent) return;
+    if (!cmdAgent || !skillsListed) return;
     const hit = commandCache.get(cmdAgent.id);
-    if (!hit || (!hit.loading && Date.now() - hit.at > COMMANDS_TTL_MS)) loadCommands(cmdAgent.id);
-  }, [cmdAgent?.id]);
-  const listed = cmdAgent ? commandCache.get(cmdAgent.id) : undefined;
-  // Built-in commands first (from the runtime description until the member's own list arrives), then its skills.
+    // A failed listing is not kept for 5 minutes: it is asked again each time the list opens.
+    if (!hit || (!hit.loading && (!!hit.error || Date.now() - hit.at > COMMANDS_TTL_MS))) loadCommands(cmdAgent.id);
+  }, [cmdAgent?.id, skillsListed]);
+  const listed = cmdAgent && skillsListed ? commandCache.get(cmdAgent.id) : undefined;
+  /** Why the listing failed: the status the computer answered with, or that it was not reached. */
+  const listFailure = (e: unknown): string => {
+    if (e instanceof ApiError) {
+      const why = errorText(e);
+      return why ? `HTTP ${e.status} · ${why}` : `HTTP ${e.status}`;
+    }
+    return e instanceof TypeError ? t('composer.skillsUnreachable') : errorText(e);
+  };
+  // Use the runtime description until the member's own list arrives. HT runs settings, session and diff locally.
   const builtins = cmd && cmdAgent ? matchCommands(listed?.data?.commands ?? commandsOf(cmdAgent), cmd.query) : [];
   const skills = cmd && cmdAgent ? matchCommands(listed?.data?.skills ?? [], cmd.query) : [];
-  const allCommands: RuntimeCommand[] = compactBy.length
-    ? [{ name: 'compact', description: t('composer.compactAll', { who: compactBy.map((a) => '@' + a.handle).join(t('common.listSep')) }), action: 'native' }]
+  const sharedCommands = groupCmd ? matchCommands(commonRuntimeCommands(batchTargets(cmd!.handles!).map(commandsOf)), cmd!.query) : [];
+  const roomCommands: ComposerCommand[] = cmd?.implicit && hasWorkflowMembers
+    ? matchCommands<ComposerCommand>([{ name: 'flow', action: 'workflow', description: t('flow.command') }], cmd.query)
     : [];
-  const commands = allCmd ? matchCommands(allCommands, cmd!.query) : [...builtins, ...skills];
+  const htCommands = [...roomCommands, ...builtins.filter(({ action }) => action === 'settings' || action === 'session' || action === 'diff')];
+  const harnessCommands = groupCmd ? sharedCommands : builtins.filter(({ action }) => action === 'native');
+  const commands = [...htCommands, ...harnessCommands, ...skills];
+  const commandMenu = !!cmd && (htCommands.length > 0 || !!cmdAgent || groupCmd);
   // Only the composer's own text decides: a bare "/name" gets a hint instead of being sent as chat.
-  const bare = !fallback && !mention && !cmd && BARE_COMMAND.test(text.slice(0, caret)) && !text.slice(0, caret).includes('\n');
-  const listLength = suggestions.length || commands.length;
+  const bare = !listOff && workflow === undefined && flowTask === null && !fallback && !mention && !commandMenu && BARE_COMMAND.test(text.slice(0, caret)) && !text.slice(0, caret).includes('\n');
+  const listLength = flowMenu ? flowTemplates.length : suggestions.length || commands.length;
   // A list is shown (the command list also when nothing matches); Esc closes it.
-  const menuOpen = suggestions.length > 0 || !!(cmd && (cmdAgent || allCmd));
+  const menuOpen = flowMenu || suggestions.length > 0 || commandMenu;
   const active = listLength > 0 ? Math.min(highlight, listLength - 1) : -1;
 
   // Keep the highlighted row in view in a long (scrolling) list.
   useEffect(() => {
-    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
-  }, [highlight, listLength]);
+    (flowMenu ? flowPickerRef.current : listRef.current)?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [highlight, listLength, flowMenu]);
 
   // Caret to place once the new text is rendered. Set in a layout effect (before the next key event), not a later
   // animation frame, which could land after a key typed right away and move the caret back in front of it.
   const pendingCaret = useRef<number | null>(null);
+  const selectionRef = props.handoffRef;
+  const handoffNow = useRef(handoff);
+  handoffNow.current = handoff;
+  useEffect(() => {
+    const open = props.workflowPickerRef;
+    if (!props.active || !open) return;
+    open.current = () => {
+      if (sending) return;
+      if (flowMenu) {
+        closeFlowPicker();
+        ref.current?.focus();
+        return;
+      }
+      if (workflow === undefined && !handoff) setShortcutPicker(true);
+      else if (workflow === null) setRecoverPicker(true);
+      if (browse !== null) setText(draft.current);
+      setBrowse(null);
+      setDismissed(null);
+      setHighlight(0);
+      ref.current?.focus();
+    };
+    return () => { open.current = null; };
+  }, [props.active, props.workflowPickerRef, sending, workflow, handoff, browse, flowMenu, closeFlowPicker]);
+  useEffect(() => {
+    if (!props.active || !selectionRef) return;
+    selectionRef.current = (source, target, mode, fromHandle) => {
+      if (sending) return;
+      if (props.onCloseProposal) return props.onError(new Error(t('flow.finishDraftFirst')));
+      const next: HandoffDraft = {
+        input: { sourceMessageId: source.id, toAgentId: target.id, mode },
+        sourceSeq: source.seq,
+        fromHandle,
+        toHandle: target.handle,
+        clientMessageId: newClientMessageId(),
+        whenBusy: 'wait',
+      };
+      const body = handoffAddress(next) + withoutHandoffAddress(textNow.current, handoffNow.current);
+      setWorkflow(undefined);
+      setRecoverPicker(false);
+      setShortcutPicker(false);
+      roomHandoffs.set(props.roomId, next);
+      setHandoff(next);
+      setHandoffConflict(null);
+      setBrowse(null);
+      setOpenQuote(null);
+      setText(body);
+      setCaret(body.length);
+      pendingCaret.current = body.length;
+    };
+    return () => { selectionRef.current = null; };
+  }, [props.active, props.roomId, selectionRef, sending, props.onCloseProposal, props.onError, t]);
   useLayoutEffect(() => {
     const pos = pendingCaret.current;
     const el = ref.current;
@@ -288,11 +630,154 @@ export function Composer(props: {
     setHighlight(0);
     pendingCaret.current = pos;
   };
-  const pickCommand = (c: RuntimeCommand) => {
+  // Voice input: dictated words go into the draft at the text box's selection (kept while the microphone had the
+  // focus) as they are recognized; the text box is read-only meanwhile. Enter / Ctrl+Enter / Send stop dictating and
+  // send once the last words are in; the microphone or Esc only stop (VoiceButton). Registered per chat, so the last
+  // words of a dictation left by a switch to another chat still reach this chat (deliverDictation).
+  /** The text box had the focus in this composer (its selection is where the user left the caret). */
+  const placedCaret = useRef(false);
+  /**
+   * Asked to send while dictating: sent when the dictation has put its last words in (`steer`: Ctrl+Enter), if what
+   * goes with the text (`what`, a `sendSignature`) is still the same.
+   */
+  const sendWhenDictated = useRef<{ steer: boolean; what: string } | null>(null);
+  /** Lets the files of a send waiting for its last words outlive this composer (released when it is settled here). */
+  const keepForSend = useRef<(() => void) | null>(null);
+  const sendSignature = useRef('');
+  const latestSend = useRef<(confirmed?: boolean, steer?: boolean, dictated?: string, onAccepted?: (sent: SentParts) => void) => Promise<void>>(async () => {});
+  const transcriptSink = useRef<TranscriptSink | null>(null);
+  transcriptSink.current = {
+    begin: () => {
+      const el = ref.current;
+      const cur = textNow.current;
+      // A composer shown again after a chat switch has no caret of the user's yet: the words go at the end.
+      const placed = placedCaret.current && !!el;
+      const start = placed ? Math.min(el.selectionStart, cur.length) : cur.length;
+      const end = placed ? Math.max(start, Math.min(el.selectionEnd, cur.length)) : start;
+      setBrowse(null);
+      setDictating(true);
+      return { before: cur.slice(0, start), selected: cur.slice(start, end), after: cur.slice(end) };
+    },
+    show: (was, next, atEnd) => {
+      // Only over what the dictation put there: text changed by anything else (or by the user, in a composer shown
+      // again after a chat switch) stays.
+      if (textNow.current !== was) return false;
+      const el = ref.current;
+      textNow.current = next.text;
+      setText(next.text);
+      setCaret(next.caret);
+      // The caret follows the words, without taking the focus from where the user is.
+      if (el && document.activeElement === el) pendingCaret.current = next.caret;
+      if (el && atEnd) requestAnimationFrame(() => void (el.scrollTop = el.scrollHeight));
+      return true;
+    },
+    submit: (steer) => void send(false, steer),
+    release: (completed) => {
+      // Stopped by an error, or its words could not be put in: nothing is sent behind the user's back.
+      if (!completed) sendWhenDictated.current = null;
+      keepForSend.current?.();
+      keepForSend.current = null;
+      setDictating(false);
+    },
+    clearSent: (sent) => {
+      if (sent.proposal) {
+        if (workflowNow.current?.proposalMessageId === sent.proposal.messageId &&
+            workflowVersion.current?.clientMessageId === sent.proposal.clientMessageId &&
+            textNow.current === sent.text) props.onCloseProposal?.();
+        return;
+      }
+      if (textNow.current === sent.text) moveCaret('', 0);
+      // Quotes as they were sent (one whose text or note was edited since stays), and the workflow if it is still the
+      // one sent (template, steps, roles; other text typed meanwhile does not matter).
+      const same = (q: Quote) => sent.quotes.some((s) => s.id === q.id && s.text === q.text && s.note === q.note);
+      if (sent.quotes.length) setQuotes((current) => current.filter((quote) => !same(quote)));
+      if (sent.workflow && workflowNow.current && workflowKey(workflowNow.current) === sent.workflow) setWorkflow(undefined);
+      const gone = atts.drafts.filter((d) => !!d.info && sent.fileIds.includes(d.info.id));
+      if (gone.length) atts.clearSent(gone);
+    },
+    adopt: (files) => {
+      // Not twice (a workflow draft brings its files back by itself).
+      const have = new Set(atts.drafts.flatMap((d) => (d.info ? [d.info.id] : [])));
+      const missing = files.filter((f) => !have.has(f.id));
+      if (missing.length) atts.adopt(missing);
+    },
+    sendDictated: (asked, files) => {
+      // Files a plain draft does not keep come back with the send (not those the user took out meanwhile: the caller
+      // leaves them out).
+      transcriptSink.current!.adopt(files);
+      sendWhenDictated.current = asked;
+      // The send goes in the next render, which shows the last words (the effect below compares the whole draft).
+      setDictatedTick((n) => n + 1);
+    },
+  };
+  /**
+   * Which showing of this chat's composer this is: a send this composer was asked for, still waiting for the last words
+   * when it went away, is not made from its own copy of the draft once the chat has been shown again (counted when
+   * mounted, so React's double mount in development counts the instance that stays).
+   */
+  const showing = useRef(0);
+  useEffect(() => {
+    if (!props.active) return;
+    showing.current = composerShown(props.draftId);
+  }, [props.active, props.draftId]);
+  const [dictatedTick, setDictatedTick] = useState(0);
+  // Files of a send made after this chat was left that could not go: back into the draft.
+  useEffect(() => {
+    if (!props.active) return;
+    const back = takeReturnedFiles(props.draftId);
+    if (back.length) atts.adopt(back);
+  }, [props.active, props.draftId]);
+  // A locked proposal still receives its receipt after leaving the room and coming back.
+  const receivesTranscript = props.active || !!props.onCloseProposal;
+  useLayoutEffect(
+    () => receivesTranscript ?
+      registerTranscriptSink(props.draftId, {
+        begin: () => transcriptSink.current!.begin(),
+        show: (was, next, atEnd) => transcriptSink.current!.show(was, next, atEnd),
+        submit: (steer) => transcriptSink.current!.submit(steer),
+        release: (completed) => transcriptSink.current!.release(completed),
+        clearSent: (sent) => transcriptSink.current!.clearSent(sent),
+        adopt: (files) => transcriptSink.current!.adopt(files),
+        sendDictated: (asked, files) => transcriptSink.current!.sendDictated(asked, files),
+      }) : undefined,
+    [receivesTranscript, props.draftId],
+  );
+  const pickWorkflow = (template: WorkflowTemplate) => {
+    if (sending) return;
+    const bindings = workflowNeedsRecovery ? {} : workflowInheritedBindings(template, flowCatalog?.last, props.members, readOnlyMembers, blindMembers);
+    setWorkflow({
+      template,
+      def: template.def,
+      bindings,
+      inheritedBindings: bindings,
+      clientMessageId: newClientMessageId(),
+    });
+    const task = workflowNeedsRecovery ? text : flowTask ?? flowTail ?? (shortcutPicker ? text : '');
+    setRecoverPicker(false);
+    setShortcutPicker(false);
+    setBrowse(null);
+    setDismissed(null);
+    moveCaret(task, task.length);
+  };
+  const saveWorkflow = async (draft: WorkflowDraft) => {
+    try {
+      const { template } = await api.saveWorkflowTemplate(props.roomId, {
+        def: draft.def,
+        ...(!draft.template.builtIn && !draft.saveAsNew && { id: draft.template.id, revision: draft.template.revision }),
+      });
+      // Saved as a new template: later saves update that one.
+      if (mounted.current && workflowNow.current === draft) setWorkflow({ ...draft, template, def: template.def, saveAsNew: false });
+      if (mounted.current) setFlowReload((n) => n + 1);
+    } catch (error) {
+      props.onError(error);
+      throw error;
+    }
+  };
+  const pickCommand = (c: ComposerCommand) => {
     if (!cmd) return;
-    if (allCmd) {
-      const insert = `/${c.name}`;
-      moveCaret(text.slice(0, cmd.start) + insert + text.slice(caret), cmd.start + insert.length);
+    if (groupCmd || c.action === 'workflow') {
+      const insert = `/${c.name}${groupCmd && c.args ? ' ' : ''}`;
+      moveCaret(text.slice(0, cmd.start) + insert + text.slice(cmd.end ?? caret), cmd.start + insert.length);
       return;
     }
     if (!cmdAgent) return;
@@ -310,26 +795,106 @@ export function Composer(props: {
 
   const insertMention = (a: Suggestion) => {
     if (!mention) return;
-    const next = text.slice(0, mention.start) + '@' + a.handle + ' ' + text.slice(caret);
-    moveCaret(next, mention.start + a.handle.length + 2);
+    const next = completeMention(text, mention.start, caret, a.handle);
+    moveCaret(next.text, next.caret);
   };
 
   const hasAttachments = atts.drafts.length > 0;
   const quoted = quotes.filter((q) => q.text.trim() || q.note.trim());
-  const canSend = !sending && !props.offline && atts.ready && (!!text.trim() || hasAttachments || quoted.length > 0);
-  const send = async (confirmed = false, steer = false) => {
-    const typed = text.trim();
-    if (!canSend) return;
+  const targetMissing = !!handoff && !props.members.some((agent) => agent.id === handoff.input.toAgentId && !agent.deletedAt && agent.status !== 'offline');
+  const handoffBusy = !!preview?.sourceBusy || props.members.find((agent) => agent.id === preview?.fromAgentId)?.busyIn?.[props.roomId] === 'working';
+  const workflowReady = !workflow || (
+    workflow.def.name.trim() &&
+    Number.isSafeInteger(workflow.def.maxRounds) && workflow.def.maxRounds >= 1 &&
+    Number.isSafeInteger(workflow.def.maxTurns) &&
+    workflow.def.maxTurns >= 1 &&
+    workflowSteps(workflow.def).every((step) => step.kind === 'parallel' || step.kind === 'wait' || step.prompt.trim()) &&
+    workflow.def.roles.every((role) => {
+      const member = workflow.bindings[role.key];
+      return props.members.some((a) => a.id === member && !a.deletedAt && a.status !== 'offline');
+    }) &&
+    independentReviewRoles(workflow.def).every((roles) => new Set(roles.map((role) => workflow.bindings[role])).size === roles.length) &&
+    workflowSteps(workflow.def).every((step) => {
+      const member = workflow.bindings[step.role] ?? '';
+      return (step.readOnly !== 'required' || readOnlyMembers.has(member)) && (!step.blind || blindMembers.has(member));
+    })
+  );
+  const canSendText = (draftText: string) => !sending && !props.offline && atts.ready && !flowMenu && flowTask === null && !workflowNeedsRecovery && workflowReady &&
+    (handoff ? !!preview && !targetMissing && !handoffConflict : !!workflow || !!draftText.trim() || quoted.length > 0 || hasAttachments);
+  const canSend = canSendText(text);
+  /**
+   * `dictated`: the draft's text once a dictation stopped by Enter / Send has put its last words in, when this
+   * composer has gone away meanwhile (this is then the last render's send, holding what the draft had).
+   * `onAccepted`: called once the computer has the message.
+   */
+  const send = async (confirmed = false, steer = false, dictated?: string, onAccepted?: (sent: SentParts) => void) => {
+    // While dictating, Send / Enter / Ctrl+Enter stop it; the message goes once the last words are in the draft, with
+    // the attachments, quotes and recipients it has now (changed meanwhile in any way, it is not sent).
+    if (dictating && dictated === undefined) {
+      if (sendWhenDictated.current) return;
+      const asked = { steer, what: sendSignature.current };
+      sendWhenDictated.current = asked;
+      const draftId = props.draftId;
+      // The files stay on the computer even if this composer goes away before the last words come.
+      const files = atts.drafts.flatMap((f) => (f.info ? [f.info] : []));
+      keepForSend.current?.();
+      keepForSend.current = atts.retain(files.map((f) => f.id));
+      // Files the user takes out of this chat's draft while the send waits (in this composer or one shown later) are
+      // neither sent with it nor put back (`returnFiles` leaves them out too).
+      const kept = () => stillWanted(draftId, files);
+      const giveBack = () => returnFiles(draftId, files);
+      // Bound to the dictation being stopped: used only if this composer is gone when its last words come.
+      stopDictation(draftId, {
+        send: (finalText, shown) => {
+          if (mounted.current) return;
+          // The chat's composer is shown again (the last words are in it): it sends, with what it holds now, if that is
+          // still all that went with the text when Enter / Send was pressed; then it clears what was sent itself.
+          const sink = shown ? shownSink(draftId) : null;
+          if (sink) {
+            sink.sendDictated(asked, kept());
+            return;
+          }
+          // Shown again and left again meanwhile: the draft may have changed there in ways this composer cannot see.
+          if (composerShowsOf(draftId) !== showing.current) {
+            props.onError(new Error(t('voice.notSentLeft')));
+            giveBack();
+            return;
+          }
+          if (sendSignature.current !== asked.what) {
+            props.onError(new Error(t('voice.sendChanged')));
+            giveBack();
+            return;
+          }
+          let sent = false;
+          // Sent: a composer of this chat shown again before the receipt came is cleared by the send itself.
+          void latestSend.current(false, asked.steer, finalText, () => (sent = true)).finally(() => {
+            if (!sent) returnFiles(draftId, files);
+          });
+        },
+        drop: (why) => {
+          if (mounted.current) return;
+          if (why === 'edited') props.onError(new Error(t('voice.notSentEdited')));
+          giveBack();
+        },
+      });
+      return;
+    }
+    const draftText = dictated ?? text;
+    const typed = withoutHandoffAddress(draftText, handoff).trim();
+    // (`workflow === null` is in canSendText too; repeated here so the types know it.)
+    if (!canSendText(draftText) || workflow === null || sendInProgress.current) return;
+    const sentHandoff = handoff;
+    const sentWorkflow = workflow;
     const sentQuotes = quotes;
     // A "/command" typed alone goes to the member an unaddressed message goes to.
-    const body = withQuotes(quoted, !quoted.length && fallback && BARE_COMMAND.test(typed) ? `@${fallback.handle} ${typed}` : typed);
+    const body = withQuotes(quoted, !handoff && !workflow && !quoted.length && fallback && BARE_COMMAND.test(typed) ? `@${fallback.handle} ${typed}` : typed);
     // Commands are only what the composer holds alone; with quotes it is a message.
-    if (!quoted.length && BARE_COMMAND.test(body)) {
+    if (!handoff && !workflow && !quoted.length && BARE_COMMAND.test(body)) {
       props.onError(new Error(t('composer.commandHint')));
       return;
     }
-    const slash = quoted.length ? null : parseSlashCommand(body);
-    const target = slash ? memberByHandle(slash.handle) : undefined;
+    const slash = handoff || workflow || quoted.length ? null : parseAddressedSlashCommand(body);
+    const target = slash?.handles.length === 1 ? memberByHandle(slash.handles[0]!) : undefined;
     if (slash && target && commandsOf(target).find((c) => c.name === slash.name)?.action === 'settings') {
       // "/model" and "/effort" are member settings: open them instead of sending anything.
       setText('');
@@ -337,39 +902,169 @@ export function Composer(props: {
       props.onOpenMember?.(target.id);
       return;
     }
-    if (!confirmed && slash && !hasAttachments && handleKey(slash.handle) === ALL_HANDLE && slash.name === 'compact' && !slash.args.trim()) {
+    if (!confirmed && slash && !target && !hasAttachments && slash.name === 'compact') {
       // Chat members summarize through their provider's API: each one is a billed request.
-      const paid = compactBy.filter((a) => a.runtimeKind === 'chat');
+      const selected = batchTargets(slash.handles);
+      const legacyAll = slash.handles.length === 1 && handleKey(slash.handles[0]!) === ALL_HANDLE;
+      const supported = legacyAll ? !slash.args : commonRuntimeCommands(selected.map(commandsOf)).some((c) => c.name === 'compact' && (!slash.args || !!c.args));
+      const paid = supported ? selected.filter((a) => a.runtimeKind === 'chat' && commandsOf(a).some((c) => c.name === 'compact' && c.action === 'native')) : [];
       if (paid.length) {
         setBilled(paid);
         return;
       }
     }
     const roomId = props.roomId;
+    const files = atts.drafts;
+    const workflowId = sentWorkflow && (workflowVersion.current?.clientMessageId ?? sentWorkflow.clientMessageId);
+    const proposalId = sentWorkflow?.proposalMessageId;
+    if (proposalId && workflowId && sentWorkflow && !beginProposalStart(roomId, proposalId, workflowId, {
+      text: draftText, workflow: { ...sentWorkflow, clientMessageId: workflowId },
+      attachments: files.map((file) => file.info ?? null), quotes: sentQuotes,
+    })) return;
+    let outcome: StartOutcome = 'rejected';
+    const token = {};
+    sendInProgress.current = token;
+    const release = () => {
+      if (sendInProgress.current !== token) return;
+      sendInProgress.current = null;
+      if (proposalId && workflowId) settleProposalStart(roomId, proposalId, workflowId, outcome);
+      if (mounted.current) setSending(false);
+    };
     setSending(true);
+    let attempt: NonNullable<typeof pendingSend.current> | undefined;
+    let accepted = false;
     try {
+      if (workflowId && files.length && !await atts.checkWorkflow(files, workflowId)) return;
       const quotedFrom = [...new Set(quoted.flatMap((q) => q.from))];
-      const queued = await props.onSend(body, pendingId.current, atts.drafts.map((d) => d.info!.id), steer && !slash, quotedFrom);
-      pendingId.current = newClientMessageId();
-      if (mounted.current) setSteerSkips(queued);
-      // The room's kept draft goes unless it was changed since (the composer may be gone after a room switch).
-      clearSentDraft(roomId, typed);
-      if (roomQuotes.get(roomId) === sentQuotes) roomQuotes.delete(roomId);
-      atts.clear();
-      if (mounted.current && quotesNow.current === sentQuotes) {
-        setQuotes([]);
-        setOpenQuote(null);
-      }
-      if (!mounted.current || textNow.current.trim() !== typed) return;
-      setBrowse(null);
-      setText('');
-      setCaret(0);
+      const request: HandoffRequest | undefined = sentHandoff && preview ? {
+        ...sentHandoff.input,
+        whenBusy: sentHandoff.whenBusy,
+        readOnly: sentHandoff.input.mode === 'review' && preview.readOnlyAvailable,
+        snapshot: preview.snapshot,
+      } : undefined;
+      const startWorkflow: WorkflowStartRequest | undefined = sentWorkflow ? {
+        templateId: sentWorkflow.template.id,
+        def: sentWorkflow.def,
+        bindings: sentWorkflow.bindings,
+        ...(sentWorkflow.proposalMessageId && { proposalMessageId: sentWorkflow.proposalMessageId }),
+      } : undefined;
+      const attachmentIds = files.map((file) => file.info!.id);
+      const steerNow = steer && !slash && !request && !startWorkflow;
+      const payload = JSON.stringify([body, attachmentIds, steerNow, quotedFrom, request, startWorkflow]);
+      const baseId = sentHandoff?.clientMessageId ?? workflowId;
+      const previous = pendingSend.current;
+      // A changed draft is a new send. A workflow already assigns a new key when its payload changes.
+      const id = workflowId ?? (previous && previous.baseId === baseId && previous.payload === payload
+        ? previous.id : baseId && baseId !== previous?.baseId ? baseId : newClientMessageId());
+      const complete = ({ message, queued }: PostMessageResponse) => {
+        if (pendingSend.current !== attempt) return;
+        accepted = true;
+        outcome = 'accepted';
+        const sentParts: SentParts = {
+          text: draftText,
+          quotes: sentQuotes.map(({ id, text, note }) => ({ id, text, note })),
+          workflow: sentWorkflow ? workflowKey(sentWorkflow) : null,
+          ...(sentWorkflow?.proposalMessageId && { proposal: { messageId: sentWorkflow.proposalMessageId, clientMessageId: id } }),
+          fileIds: attachmentIds,
+        };
+        onAccepted?.(sentParts);
+        pendingSend.current = null;
+        release();
+        if (mounted.current) setSteerSkips(queued ?? []);
+        const sameWorkflow = sentWorkflow ? workflowVersion.current?.clientMessageId === id : workflowNow.current === undefined;
+        const sameHandoff = handoffNow.current === sentHandoff;
+        const sameText = textNow.current === draftText;
+        if (sentHandoff && roomHandoffs.get(roomId) === sentHandoff) roomHandoffs.delete(roomId);
+        if (!mounted.current) {
+          clearSentDraft(props.draftId, typed, workflowId);
+          if (roomQuotes.get(props.draftId) === sentQuotes) roomQuotes.delete(props.draftId);
+          // The chat was left before the receipt came, and may be shown again by now: what was sent leaves that draft.
+          shownSink(props.draftId)?.clearSent(sentParts);
+          return;
+        }
+        props.onMessageSent?.(message);
+        if (sentParts.proposal && (!sameWorkflow || !sameText)) return;
+        atts.clearSent(files);
+        if (!sameWorkflow || !sameHandoff) return;
+        if (sentWorkflow) {
+          clearSentDraft(props.draftId, typed, workflowId);
+          // A different window may have saved a newer workflow draft.
+          sentWorkflowReset.current = true;
+          setWorkflow(undefined);
+        }
+        if (sentQuotes.length) {
+          setQuotes((current) => current.filter((quote) => !sentQuotes.includes(quote)));
+          if (quotesNow.current === sentQuotes) setOpenQuote(null);
+        }
+        // Comments from the built-in browser went: their pins go and numbering starts again.
+        if (sentQuotes.some((q) => q.kind === 'browser')) {
+          window.dispatchEvent(new CustomEvent<BrowserNotesChanged>(BROWSER_NOTES_CHANGED_EVENT, { detail: { roomId, sent: true } }));
+        }
+        if (sentHandoff) {
+          setHandoff(undefined);
+          if (!sameText) setText((current) => withoutHandoffAddress(current, sentHandoff));
+        }
+        if (!sameText) return;
+        setBrowse(null);
+        setText((current) => current === draftText ? '' : current);
+        setCaret(0);
+        if (sentWorkflow && props.onCloseProposal) props.onCloseProposal();
+      };
+      let checking: Promise<boolean> | undefined;
+      const reconcile = () => {
+        if (pendingSend.current !== attempt) return Promise.resolve(accepted);
+        checking ??= api.messageReceipt(roomId, id).then(({ message }) => {
+          if (message) complete({ message });
+          return accepted;
+        }, () => false).finally(() => { checking = undefined; });
+        return checking;
+      };
+      attempt = { id, baseId, payload, reconcile };
+      pendingSend.current = attempt;
+      const response = await props.onSend(body, id, attachmentIds, steerNow, quotedFrom, request, startWorkflow);
+      if (!response.message) throw new Error('Missing message receipt');
+      complete(response);
     } catch (err) {
+      if (accepted) return;
+      if (attempt && (!(err instanceof ApiError) || err.status >= 500 || err.status === 408)) {
+        if (proposalId) {
+          outcome = 'unknown';
+          pendingSend.current = null;
+          return;
+        }
+        if (await attempt.reconcile()) return;
+      }
+      if (mounted.current && err instanceof ApiError && err.status === 409) {
+        if (sentHandoff) {
+          setHandoffConflict(err);
+          return;
+        }
+        // Another window may have claimed a file after our check but before the send transaction.
+        if (workflowId && files.length && workflowVersion.current?.clientMessageId === workflowId &&
+            !await atts.checkWorkflow(files, workflowId).catch(() => true)) return;
+      }
       props.onError(err);
     } finally {
-      setSending(false);
+      release();
     }
   };
+
+  latestSend.current = send;
+  // What goes with the text when it is sent, in full: the chat, attachments, quotes (text and note), a handoff, a
+  // workflow (template, steps and who does each).
+  sendSignature.current = (() => {
+    try {
+      // Files by their id on the computer (a composer shown again has the same files under other keys), in any order.
+      const files = atts.drafts.map((f) => f.info?.id ?? `uploading:${f.key}`).sort();
+      // A workflow by what is sent of it: its saved draft takes a new message key whenever the text changes (as it does
+      // while the last words come in), so a composer shown again holds the same workflow under another key.
+      const flow = workflow ? workflowKey(workflow) : (workflow ?? null);
+      return JSON.stringify([props.roomId, files, quotes, handoff ?? null, flow]);
+    } catch {
+      // Not expected (drafts are plain data); a fresh value never matches, so nothing is sent unchecked.
+      return String(Math.random());
+    }
+  })();
 
   /** Shows a sent message (or the draft again) in the composer; ↑ puts the caret at the start, ↓ at the end. */
   const showEntry = (value: string, pos: number) => {
@@ -387,13 +1082,13 @@ export function Composer(props: {
     return true;
   };
 
-  const commandRow = (c: RuntimeCommand, i: number) => (
+  const commandRow = (c: ComposerCommand, i: number) => (
     <li
       key={`${c.action}:${c.name}`}
       id={optionId(i)}
       role="option"
-      aria-selected={i === highlight}
-      className={i === highlight ? 'active' : ''}
+      aria-selected={i === active}
+      className={i === active ? 'active' : ''}
       onMouseDown={(e) => {
         e.preventDefault();
         pickCommand(c);
@@ -409,15 +1104,89 @@ export function Composer(props: {
     </li>
   );
 
+  // Enter / Ctrl+Enter / Send while dictating: sent now that the last words are in (this render shows them).
+  useEffect(() => {
+    const asked = sendWhenDictated.current;
+    if (dictating || !asked) return;
+    sendWhenDictated.current = null;
+    // An attachment, quote or recipient changed while the last words were coming: the user checks before sending.
+    if (sendSignature.current !== asked.what) props.onError(new Error(t('voice.sendChanged')));
+    else void send(false, asked.steer);
+  }, [dictating, dictatedTick]);
+
   const editing = quotes.find((q) => q.id === openQuote);
+  if (!props.active) return null;
   return (
-    <div className={`composer${hasAttachments ? ' has-attachments' : ''}${quotes.length ? ' has-quotes' : ''}`}>
+    <div className={`composer${hasAttachments ? ' has-attachments' : ''}${quotes.length || handoff || workflow !== undefined ? ' has-quotes' : ''}`}>
       {steerSkips.length > 0 && (
         <div className="steer-notice" role="status">
           <div>{t('composer.steerUnsupported', { handles: steerSkips.map((s) => `@${s.handle}`).join(t('common.listSep')) })}</div>
         </div>
       )}
-      <DraftStrip drafts={atts.drafts} onRemove={atts.remove} />
+      <DraftStrip
+        drafts={atts.drafts}
+        onRemove={(key) => {
+          const id = atts.drafts.find((d) => d.key === key)?.info?.id;
+          if (id) withdrawFile(props.draftId, id);
+          atts.remove(key);
+        }}
+      />
+      {workflowNeedsRecovery && (
+        <div className="workflow-draft">
+          <p role="status">{t('flow.draftRecovery')}</p>
+          <div className="quote-strip">
+            <button type="button" onClick={() => { setDismissed(null); setRecoverPicker(true); ref.current?.focus(); }}>{t('flow.rebind')}</button>
+            <button type="button" onClick={() => { setRecoverPicker(false); setWorkflow(undefined); ref.current?.focus(); }}>{t('flow.remove')}</button>
+          </div>
+        </div>
+      )}
+      {workflow && (
+        <WorkflowDraftBlock
+          key={workflow.clientMessageId}
+          draft={workflow}
+          members={props.members}
+          memberWorkspaces={props.memberWorkspaces}
+          task={text}
+          readOnlyMembers={readOnlyMembers}
+          blindMembers={blindMembers}
+          disabled={sending}
+          offline={!!props.offline}
+          onChange={setWorkflow}
+          onSave={saveWorkflow}
+          onRemove={() => {
+            if (props.onCloseProposal) { props.onCloseProposal(); return; }
+            setWorkflow(undefined);
+            ref.current?.focus();
+          }}
+        />
+      )}
+      {handoff && (
+        <HandoffDraftBlock
+          key={handoff.clientMessageId}
+          draft={handoff}
+          preview={preview}
+          error={targetMissing ? new Error(t('handoff.targetMissing')) : handoffConflict ?? previewError}
+          disabled={sending}
+          offline={!!props.offline}
+          busy={handoffBusy}
+          onRefresh={() => {
+            setHandoffConflict(null);
+            refreshPreview();
+          }}
+          onWhenBusy={(whenBusy) => {
+            const next = { ...handoff, whenBusy };
+            roomHandoffs.set(props.roomId, next);
+            setHandoff(next);
+          }}
+          onRemove={() => {
+            const body = withoutHandoffAddress(text, handoff);
+            roomHandoffs.delete(props.roomId);
+            setHandoff(undefined);
+            setHandoffConflict(null);
+            moveCaret(body, body.length);
+          }}
+        />
+      )}
       {quotes.length > 0 && (
         <ul className="quote-strip" aria-label={t('quote.list')}>
           {quotes.map((q, i) => (
@@ -429,8 +1198,8 @@ export function Composer(props: {
                 title={q.note ? `${q.text}\n\n${q.note}` : q.text}
                 onClick={() => setOpenQuote((o) => (o === q.id ? null : q.id))}
               >
-                <Icon name="quote" size={13} />
-                {t('quote.n', { n: i + 1 })}
+                <Icon name={q.kind === 'browser' ? 'globe' : 'quote'} size={13} />
+                {t(q.kind === 'browser' ? 'quote.browserN' : 'quote.n', { n: q.kind === 'browser' ? q.number ?? i + 1 : i + 1 })}
               </button>
               <button type="button" className="quote-remove" title={t('quote.remove', { n: i + 1 })} aria-label={t('quote.remove', { n: i + 1 })} onClick={() => removeQuote(q.id)}>
                 <Icon name="x" size={11} />
@@ -461,6 +1230,40 @@ export function Composer(props: {
           />
         </div>
       )}
+      {flowMenu && (
+        <div className="mention-list workflow-picker" ref={flowPickerRef}>
+          <ul id={listId} role="listbox" aria-label={t('flow.templates')}>
+            {flowTemplates.map((template, i) => (
+              <li key={template.id} role="presentation" className={i === active ? 'active' : ''}>
+                <div id={optionId(i)} role="option" aria-selected={i === active} onMouseDown={(e) => {
+                  e.preventDefault();
+                  pickWorkflow(template);
+                }}>
+                  <Icon name="list" size={14} />
+                  <strong>{template.def.name}</strong>
+                </div>
+                {!template.builtIn && (
+                  <button type="button" className="link-btn" disabled={props.offline || sending}
+                    aria-label={t('flow.deleteAction', { name: template.def.name })} onClick={() => setDeletingTemplate(template)}>{t('common.delete')}</button>
+                )}
+              </li>
+            ))}
+            {flowCatalogError ? (
+              <li role="presentation">
+                {t('flow.templatesFailed')}
+                <button type="button" className="link-btn" onClick={() => { setFlowCatalogError(null); setFlowReload((n) => n + 1); }}>{t('common.retry')}</button>
+              </li>
+            ) : !flowCatalog ? <li role="presentation">{t(props.offline ? 'conn.sendLater' : 'common.loading')}</li> : null}
+          </ul>
+        </div>
+      )}
+      {deletingTemplate && (
+        <DeleteWorkflowTemplateDialog template={deletingTemplate} onClose={() => setDeletingTemplate(null)} onDeleted={() => {
+          setFlowCatalog((current) => current && { ...current, templates: current.templates.filter(({ id }) => id !== deletingTemplate.id) });
+          setDeletingTemplate(null);
+          ref.current?.focus();
+        }} />
+      )}
       {suggestions.length > 0 && (
         <ul id={listId} className="mention-list" role="listbox" aria-label={t('composer.mentions')}>
           {suggestions.map((a, i) => (
@@ -481,57 +1284,50 @@ export function Composer(props: {
           ))}
         </ul>
       )}
-      {cmd && cmdAgent && (
+      {cmd && commandMenu && (
         <div ref={listRef} className="mention-list command-list">
-          <div className="list-head">
-            <span aria-hidden="true">
-              {cmd.implicit ? t('composer.commandsDefault', { handle: cmdAgent.handle, model: configSummary(cmdAgent, t) }) : t('composer.commands', { handle: cmdAgent.handle })}
-            </span>
-            {/* Stays a button while reading, so a keyboard user keeps the focus on it. */}
-            <button
-              type="button"
-              className={listed?.loading ? 'link-btn muted' : 'link-btn'}
-              title={t('composer.skillsRefresh')}
-              aria-busy={!!listed?.loading}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => loadCommands(cmdAgent.id, true)}
-            >
-              {listed?.loading ? t('composer.skillsLoading') : t('composer.skillsRefresh')}
-            </button>
-          </div>
-          <ul id={listId} role="listbox" aria-label={t('composer.commands', { handle: cmdAgent.handle })}>
-            {builtins.map((c, i) => commandRow(c, i))}
-            {/* The skills section is left out when typing narrowed the list to built-in commands only. */}
-            {(!cmd.query || skills.length > 0 || !builtins.length) && (
-              <li className="list-head skills-head" role="presentation" aria-hidden="true">
-                {t('composer.skills')}
+          <ul id={listId} role="listbox" aria-label={t('composer.slashCommands')}>
+            {htCommands.length > 0 && (
+              <li className="list-head" role="presentation" aria-hidden="true">{t('composer.htCommands')}</li>
+            )}
+            {htCommands.map((c, i) => commandRow(c, i))}
+            {groupCmd && harnessCommands.length > 0 && (
+              <li className="list-head" role="presentation" aria-hidden="true" title={batchTargets(cmd.handles!).map((a) => `@${a.handle}`).join(t('common.listSep'))}>{t('composer.sharedCommands')}</li>
+            )}
+            {!groupCmd && harnessCommands.length > 0 && cmd.handle && (
+              <li className="list-head skills-head" role="presentation" aria-hidden="true"
+                title={cmd.implicit && cmdAgent ? t('composer.commandsDefault', { handle: cmdAgent.handle, model: configSummary(cmdAgent, t) }) : undefined}>
+                {t('composer.commands', { handle: cmd.handle })}
               </li>
             )}
-            {skills.map((c, i) => commandRow(c, builtins.length + i))}
+            {harnessCommands.map((c, i) => commandRow(c, htCommands.length + i))}
+            {cmdAgent && skillsListed && (!cmd.query || skills.length > 0 || !commands.length) &&
+                (!listed || listed.loading || !!listed.data?.skills.length || !!listed.data?.skillsError || !!listed.error) && (
+              <li className="list-head skills-head" role="presentation">
+                <span aria-hidden="true">{t('composer.skills')}</span>
+                <button
+                  type="button"
+                  className={listed?.loading ? 'link-btn muted' : 'link-btn'}
+                  title={t('composer.skillsRefresh')}
+                  aria-busy={!!listed?.loading}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => loadCommands(cmdAgent.id, true)}
+                >
+                  {listed?.loading ? t('composer.skillsLoading') : t('composer.skillsRefresh')}
+                </button>
+              </li>
+            )}
+            {skills.map((c, i) => commandRow(c, htCommands.length + harnessCommands.length + i))}
           </ul>
           <div aria-live="polite">
-            {!cmd.query && !listed?.loading && listed?.data && !listed.data.skills.length && (
-              <div className="list-status muted">{listed.data.skillsError ? lz(listed.data.skillsError) : t('composer.noSkills')}</div>
-            )}
+            {!cmd.query && !listed?.loading && listed?.data?.skillsError && <div className="list-status muted">{lz(listed.data.skillsError)}</div>}
             {!listed?.loading && listed?.data?.skillsWarning && <div className="list-status muted">{lz(listed.data.skillsWarning)}</div>}
-            {!listed?.loading && !!listed?.error && <div className="list-status muted">{t('composer.skillsFailed')}</div>}
-            {!commands.length && !listed?.loading && (
+            {!listed?.loading && !!listed?.error && <div className="list-status muted">{t('composer.skillsFailed', { reason: listFailure(listed.error) })}</div>}
+            {cmdAgent && !commands.length && !listed?.loading && (
               <div className="list-status muted">{t('composer.noCommand', { handle: cmdAgent.handle, name: cmd.query })}</div>
             )}
-          </div>
-        </div>
-      )}
-      {cmd && allCmd && (
-        <div ref={listRef} className="mention-list command-list">
-          <div className="list-head">
-            <span aria-hidden="true">{t('composer.commands', { handle: ALL_HANDLE })}</span>
-          </div>
-          <ul id={listId} role="listbox" aria-label={t('composer.commands', { handle: ALL_HANDLE })}>
-            {commands.map((c, i) => commandRow(c, i))}
-          </ul>
-          <div aria-live="polite">
-            {!commands.length && (
-              <div className="list-status muted">{t(compactBy.length ? 'composer.allOnlyCompact' : 'composer.noCompact')}</div>
+            {groupCmd && !commands.length && (
+              <div className="list-status muted">{t('composer.noSharedCommands')}</div>
             )}
           </div>
         </div>
@@ -587,16 +1383,30 @@ export function Composer(props: {
         ref={ref}
         value={text}
         rows={1}
-        placeholder={t('composer.placeholder', { room: props.roomName })}
+        readOnly={dictating}
+        className={dictating ? 'dictating' : undefined}
+        placeholder={workflow ? t('flow.task') : t('composer.placeholder', { room: props.roomName })}
         onChange={(e) => {
           // Editing a recalled message makes it the draft; any edit brings back a list closed with Esc.
+          const next = e.target.value;
           setBrowse(null);
-          setDismissed(null);
-          setText(e.target.value);
+          setDismissed(shortcutPicker && workflowCommandTask(next) !== null ? `flow:${next}` : null);
+          setShortcutPicker(false);
+          setRecoverPicker(false);
+          setText(next);
           setCaret(e.target.selectionStart);
           setHighlight(0);
         }}
-        onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+        onSelect={(e) => {
+          // A list closed with Esc or a click elsewhere (not "/flow" first) opens again once the caret moves.
+          if (e.currentTarget.selectionStart !== caret) setDismissed((d) => (d !== null && !d.startsWith('flow:') ? null : d));
+          setCaret(e.currentTarget.selectionStart);
+        }}
+        onFocus={() => {
+          placedCaret.current = true;
+          // Back in the box after a click elsewhere closed it: as when the caret moves.
+          setDismissed((d) => (d !== null && !d.startsWith('flow:') ? null : d));
+        }}
         aria-autocomplete="list"
         aria-controls={menuOpen ? listId : undefined}
         aria-activedescendant={menuOpen && active >= 0 ? optionId(active) : undefined}
@@ -610,13 +1420,30 @@ export function Composer(props: {
         onKeyDown={(e) => {
           // Keys typed into an input method (composing text) belong to it: no list, history or send keys.
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          const exact = commands.some((c) => c.name.toLowerCase() === cmd?.query && c.action !== 'settings');
+          // Voice input holds the text box (while listening VoiceButton takes Enter and Esc first); no history or lists
+          // meanwhile. Enter while the last words are coming sends once they are in.
+          if (dictating) {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void send(false, e.ctrlKey || e.metaKey);
+            }
+            return;
+          }
+          const exact = commands.some((c) => c.name.toLowerCase() === cmd?.query && c.action !== 'settings' && c.action !== 'workflow');
           const key = menuKey(e, { open: menuOpen, length: listLength, exact });
           if (key) {
             e.preventDefault();
-            if (key === 'close') setDismissed(`${caret}:${text}`);
-            else if (key === 'next') setHighlight((h) => (h + 1) % listLength);
-            else if (key === 'prev') setHighlight((h) => (h - 1 + listLength) % listLength);
+            if (key === 'close') {
+              if (flowMenu) closeFlowPicker();
+              else setDismissed(`${caret}:${text}`);
+            } else if (key === 'next' || key === 'prev') {
+              const step = key === 'next' ? 1 : -1;
+              setHighlight((h) => {
+                if (!commandMenu) return (h + step + listLength) % listLength;
+                const last = listLength - 1;
+                return Math.max(0, Math.min(last, Math.min(h, last) + step));
+              });
+            } else if (flowMenu) pickWorkflow(flowTemplates[active]!);
             else if (suggestions.length) insertMention(suggestions[active]!);
             else pickCommand(commands[active]!);
             return;
@@ -625,7 +1452,7 @@ export function Composer(props: {
           const el = e.currentTarget;
           const plain = !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && el.selectionStart === el.selectionEnd;
           // Only from an empty composer (or while already browsing), so a typed draft is never replaced.
-          if (plain && e.key === 'ArrowUp' && (browse !== null || !text.trim()) && onFirstLine(text, el.selectionStart) && recall('up')) {
+          if (!handoff && workflow === undefined && plain && e.key === 'ArrowUp' && (browse !== null || !text.trim()) && onFirstLine(text, el.selectionStart) && recall('up')) {
             e.preventDefault();
             return;
           }
@@ -646,36 +1473,39 @@ export function Composer(props: {
           }
         }}
       />
+      <VoiceButton roomId={props.draftId} />
       <span className="send-wrap">
         <button
           type="button"
           className="send primary icon-btn"
           title={props.offline ? t('conn.sendLater') : hasAttachments && !atts.ready ? t('attach.notReady') : undefined}
-          aria-label={t('composer.send')}
+          aria-label={t(workflow ? 'flow.start' : 'composer.send')}
           aria-describedby={sendTipId}
           onClick={() => void send()}
-          disabled={!canSend}
+          disabled={!canSend && !dictating}
         >
           <Icon name="send" />
         </button>
         <span id={sendTipId} role="tooltip" className="send-tip">
           <span className="send-tip-row">
-            {t('composer.send')}
+            {t(workflow ? 'flow.start' : 'composer.send')}
             <span className="send-tip-keys">
               <kbd>
                 <Icon name="enter" size={12} />
               </kbd>
             </span>
           </span>
-          <span className="send-tip-row">
-            {t('composer.steer')}
-            <span className="send-tip-keys">
-              <kbd>{IS_MAC ? '⌘' : 'Ctrl'}</kbd>
-              <kbd>
-                <Icon name="enter" size={12} />
-              </kbd>
+          {!handoff && !workflow && (
+            <span className="send-tip-row">
+              {t('composer.steer')}
+              <span className="send-tip-keys">
+                <kbd>{IS_MAC ? '⌘' : 'Ctrl'}</kbd>
+                <kbd>
+                  <Icon name="enter" size={12} />
+                </kbd>
+              </span>
             </span>
-          </span>
+          )}
         </span>
       </span>
     </div>

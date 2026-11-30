@@ -1,5 +1,6 @@
+import { openCodeShell } from '../../terminal/shell-pref.ts';
 import { L, type Localized, type NoticeText } from '../../../../shared/notices.ts';
-import type { PermissionMode, RuntimeBilling } from '../../../../shared/protocol.ts';
+import type { Agent, PermissionMode, RuntimeBilling } from '../../../../shared/protocol.ts';
 import { PERMISSION_MODES } from '../../../../shared/protocol.ts';
 import { AcpAdapter, type AcpAdapterOptions } from '../acp/adapter.ts';
 import { type CliLaunch, cliFromPath, cliVersion, findCli } from '../cli-path.ts';
@@ -43,7 +44,7 @@ export async function detectOpenCode(env: NodeJS.ProcessEnv = process.env): Prom
   } else found = findCli('opencode', env);
   if (!found) return { command: null, argsPrefix: [], version: null, error: L('未找到 opencode', 'opencode was not found') };
   const base = { command: found.command, argsPrefix: found.argsPrefix };
-  // The version check must not update OpenCode on its own (the ACP process is started the same way, see childEnv).
+  // The version check is ended after a few seconds: it must not start an update (see shortLivedEnv).
   const r = await cliVersion(found, { ...env, OPENCODE_DISABLE_AUTOUPDATE: '1' });
   const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '');
   if (r.failure !== null) return { ...base, version: null, error: L('无法运行 opencode：{error}', 'Could not run opencode: {error}', { error: strip(r.failure) }) };
@@ -84,8 +85,48 @@ export class OpenCodeAdapter extends AcpAdapter<OpenCodeAdapterOptions> {
     return ['acp'];
   }
 
-  /** A process Harness Team starts must not upgrade the user's global OpenCode install on its own. */
-  override childEnv(): NodeJS.ProcessEnv {
-    return { ...super.childEnv(), OPENCODE_DISABLE_AUTOUPDATE: '1' };
+  override shortLivedEnv(): Record<string, string> {
+    return { OPENCODE_DISABLE_AUTOUPDATE: '1' };
   }
+
+  /** The member's window and compaction as inline configuration for its process only (OPENCODE_CONFIG_CONTENT). */
+  override contextLaunch(agent: Agent): { args: string[]; env: Record<string, string> } | null {
+    const own = (this.opts.baseEnv ?? process.env).OPENCODE_CONFIG_CONTENT;
+    const content = openCodeContextConfig(agent, own);
+    return content ? { args: [], env: { OPENCODE_CONFIG_CONTENT: content } } : null;
+  }
+}
+
+/**
+ * Inline OpenCode configuration for a member's context settings, merged over the user's own OPENCODE_CONFIG_CONTENT
+ * (if any): `compaction.buffer` keeps (100 − Agent.autoCompact)% of the window free, so OpenCode compacts at that
+ * percentage; `provider.<id>.models.<id>.limit.context` is the chosen model's window. OpenCode merges it over its model
+ * data (checked with opencode 2.2.6: Opus 5.5 on Vertex reported 1000000, and 300000 with this override, its output limit
+ * unchanged). Null = nothing to set.
+ */
+export function openCodeContextConfig(agent: Pick<Agent, 'model' | 'contextWindow' | 'autoCompact'>, own?: string, shell: string | null = openCodeShell()): string | null {
+  const ours: Record<string, any> = {};
+  // The bash the user chose for members (docs/TERMINAL_DESIGN.md §2).
+  if (shell) ours.shell = shell;
+  if (agent.autoCompact) ours.compaction = { buffer: `${100 - agent.autoCompact}%` };
+  const slash = agent.model?.indexOf('/') ?? -1;
+  if (agent.contextWindow && agent.model && slash > 0) {
+    ours.provider = { [agent.model.slice(0, slash)]: { models: { [agent.model.slice(slash + 1)]: { limit: { context: agent.contextWindow } } } } };
+  }
+  if (!Object.keys(ours).length) return null;
+  let base: unknown = null;
+  try {
+    base = own?.trim() ? JSON.parse(own) : null;
+  } catch {
+    base = null;
+  }
+  return JSON.stringify(base && typeof base === 'object' && !Array.isArray(base) ? deepMerge(base as Record<string, any>, ours) : ours);
+}
+
+function deepMerge(a: Record<string, any>, b: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = { ...a };
+  for (const [k, v] of Object.entries(b)) {
+    out[k] = v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k]) ? deepMerge(out[k], v) : v;
+  }
+  return out;
 }

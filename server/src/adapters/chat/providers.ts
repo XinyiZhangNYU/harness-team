@@ -2,8 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { L, NoticeError, type Localized, type NoticeText } from '../../../../shared/notices.ts';
 import {
+  BAILIAN_TOKEN_PLAN_TERMS_URL,
   CHAT_API_FORMATS,
   CHAT_MODEL_FIELD_NAMES,
+  isBailianPlanKey,
+  isBailianPlanUrl,
   type ChatApiFormat,
   type ChatKeySource,
   type ChatModel,
@@ -14,9 +17,10 @@ import {
   type SaveChatProviderRequest,
 } from '../../../../shared/protocol.ts';
 import { listRate, localDate } from '../../pricing.ts';
-import { CHAT_PRESETS, isVertexUrl, presetById, recommendedModel } from './catalog.ts';
+import { CHAT_PRESETS, presetById, recommendedModel } from './catalog.ts';
 import { headersProblem, mappingProblem, parseObject } from './body.ts';
 import { browserUnavailable } from './browser.ts';
+import { acceptsOpenRouterChat, isOpenRouterModelId, isOpenRouterProvider, isOpenRouterUrl, type OpenRouterCatalog } from './openrouter.ts';
 import type { KeyFiles } from './secrets.ts';
 
 /** A refusal with a message for the user (the API turns it into a 400/409). */
@@ -36,6 +40,7 @@ interface ProviderConfig {
   vertexLocation?: string | null;
   /** Last 4 characters of an app-stored key (shown in the UI; the key itself is only in <dataDir>/secrets). */
   keyHint?: string;
+  openRouterCatalog?: { baseUrl: string; models: OpenRouterCatalog };
 }
 
 interface ModelConfig {
@@ -91,12 +96,23 @@ export class ChatProviders {
     return r ? this.toProvider(r) : undefined;
   }
 
+  /** A connection check can finish after the provider was edited or deleted. Store only on the checked endpoint. */
+  saveOpenRouterCatalog(provider: ChatProvider, models: OpenRouterCatalog): void {
+    const row = this.db.prepare('SELECT config_json, base_url, format FROM providers WHERE id=?').get(provider.id) as Row | undefined;
+    if (!row || row.base_url !== provider.baseUrl || !isOpenRouterProvider({ baseUrl: provider.baseUrl, format: row.format as ChatApiFormat })) return;
+    const config = parse<ProviderConfig>(row.config_json);
+    config.openRouterCatalog = { baseUrl: provider.baseUrl, models };
+    this.db.prepare('UPDATE providers SET config_json=? WHERE id=?').run(JSON.stringify(config), provider.id);
+  }
+
   private toProvider(r: Row): ChatProvider {
     const c = parse<ProviderConfig>(r.config_json);
     const legacy = Number(r.chat) !== 1;
     const format = (CHAT_API_FORMATS as readonly string[]).includes(String(r.format)) ? (r.format as ChatApiFormat) : 'openai_chat';
     const baseUrl = String(r.base_url);
     const id = String(r.id);
+    const discovered = c.openRouterCatalog?.baseUrl === baseUrl && isOpenRouterProvider({ baseUrl, format })
+      ? c.openRouterCatalog.models : null;
     const modelRows = this.db.prepare('SELECT * FROM provider_models WHERE provider_id = ? ORDER BY position, model_id').all(id) as Row[];
     return {
       id,
@@ -108,7 +124,7 @@ export class ChatProviders {
       vertexProject: c.vertexProject ?? null,
       vertexLocation: c.vertexLocation ?? null,
       enabled: Number(r.enabled) === 1,
-      models: modelRows.map((m) => toModel(m, baseUrl, format)),
+      models: modelRows.map((m) => toModel(m, baseUrl, format, discovered)),
       legacy,
       createdAt: String(r.created_at),
     };
@@ -122,6 +138,7 @@ export class ChatProviders {
     const format = req.format ?? preset?.format;
     if (!format || !CHAT_API_FORMATS.includes(format)) throw new ChatConfigError(400, L('请选择 API 格式', 'Choose an API format'));
     const baseUrl = checkBaseUrl(req.baseUrl ?? preset?.baseUrl ?? '');
+    refuseBailianPlan(baseUrl, req.key);
     const id = randomUUID();
     const config: ProviderConfig = { presetId: preset?.id ?? null, ...vertexFields(req, {}) };
     this.db
@@ -150,14 +167,31 @@ export class ChatProviders {
     if (req.format !== undefined && !CHAT_API_FORMATS.includes(req.format)) throw new ChatConfigError(400, L('请选择 API 格式', 'Choose an API format'));
     const format = req.format ?? String(r.format);
     const baseUrl = req.baseUrl === undefined ? String(r.base_url) : checkBaseUrl(req.baseUrl);
+    refuseBailianPlan(baseUrl, req.key);
     // Only these keys are patched: keyHint belongs to setKey (json_patch drops nulls, read back as null).
-    const config: ProviderConfig = { ...vertexFields(req, c) };
+    // Only the fields sent, as the columns below.
+    const vertex = vertexFields(req, c);
+    const config: ProviderConfig = {
+      ...(req.vertexProject !== undefined && { vertexProject: vertex.vertexProject }),
+      ...(req.vertexLocation !== undefined && { vertexLocation: vertex.vertexLocation }),
+    };
     if (req.presetId !== undefined) config.presetId = req.presetId;
     if (req.key) await this.setKey(id, req.key);
-    // Saving a row left by the removed route makes it a chat provider (its format and key were just set again).
+    // Saving a row left by the removed route makes it a chat provider (its format and key were just set again). Fields
+    // not sent keep what the row has now (another window may have changed them while the key was stored).
     this.db
-      .prepare('UPDATE providers SET label = ?, format = ?, base_url = ?, enabled = ?, chat = 1, config_json = json_patch(config_json, ?) WHERE id = ?')
-      .run(label.slice(0, 100), format, baseUrl, req.enabled === undefined ? Number(r.enabled) : req.enabled ? 1 : 0, JSON.stringify(config), id);
+      .prepare(
+        `UPDATE providers SET label = COALESCE(?, label), format = COALESCE(?, format), base_url = COALESCE(?, base_url),
+         enabled = COALESCE(?, enabled), chat = 1, config_json = json_patch(config_json, ?) WHERE id = ?`,
+      )
+      .run(
+        req.label === undefined ? null : label.slice(0, 100),
+        req.format === undefined ? null : format,
+        req.baseUrl === undefined ? null : baseUrl,
+        req.enabled === undefined ? null : req.enabled ? 1 : 0,
+        JSON.stringify(config),
+        id,
+      );
     return this.get(id)!;
   }
 
@@ -215,7 +249,17 @@ export class ChatProviders {
     const p = this.get(providerId);
     if (!p) throw new ChatConfigError(404, L('供应商不存在', 'Provider not found'));
     const id = modelId.trim();
-    if (!MODEL_ID.test(id)) throw new ChatConfigError(400, L('模型 ID「{id}」格式无效', 'The model id “{id}” is not valid', { id }));
+    if (!(isOpenRouterUrl(p.baseUrl) ? isOpenRouterModelId(id) : MODEL_ID.test(id))) {
+      throw new ChatConfigError(400, L('模型 ID「{id}」格式无效', 'The model id “{id}” is not valid', { id }));
+    }
+    if (isOpenRouterProvider(p)) {
+      const row = this.db.prepare('SELECT config_json FROM providers WHERE id = ?').get(providerId) as Row;
+      const catalog = parse<ProviderConfig>(row.config_json).openRouterCatalog;
+      const discovered = catalog?.baseUrl === p.baseUrl ? catalog.models[id] : undefined;
+      if (!acceptsOpenRouterChat(id, p.format, discovered)) {
+        throw new ChatConfigError(400, L('模型「{id}」不支持当前的接口格式', 'The model “{id}” does not support the current API format', { id }));
+      }
+    }
     if (p.models.some((m) => m.id === id)) throw new ChatConfigError(409, L('模型「{id}」已在列表里', 'The model “{id}” is already in the list', { id }));
     const pos = Number((this.db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM provider_models WHERE provider_id = ?').get(providerId) as Row).n);
     this.db.prepare('INSERT INTO provider_models (provider_id, model_id, enabled, position, config_json) VALUES (?, ?, 1, ?, ?)').run(providerId, id, pos, '{}');
@@ -278,9 +322,14 @@ function keySource(ref: string, hint: string | undefined): ChatKeySource {
   return { kind: 'none' };
 }
 
-function toModel(r: Row, baseUrl: string, format: ChatApiFormat): ChatModel {
+function toModel(r: Row, baseUrl: string, format: ChatApiFormat, discovered: OpenRouterCatalog | null): ChatModel {
   const id = String(r.model_id);
   const rec = recommendedModel(id, baseUrl, format);
+  if (discovered && Object.hasOwn(discovered, id)) {
+    const { endpoints: _endpoints, ...fields } = discovered[id]!;
+    Object.assign(rec.fields, fields);
+    rec.known = true;
+  }
   const cfg = parse<ModelConfig>(r.config_json);
   const manual: Partial<ChatModelFields> = {};
   // Rows of the removed route kept their own columns; they count as values set by hand.
@@ -298,7 +347,7 @@ function toModel(r: Row, baseUrl: string, format: ChatApiFormat): ChatModel {
     recommended: rec.fields,
     manual: Object.keys(manual) as (keyof ChatModelFields)[],
     known: rec.known,
-    listPrice: listRate('chat', id, localDate(), new Date()),
+    listPrice: listRate('chat', id, localDate(), new Date(), baseUrl),
   };
 }
 
@@ -369,6 +418,7 @@ function checkField(key: keyof ChatModelFields, v: unknown): unknown {
     }
     case 'reasoningMapping':
     case 'speedMapping':
+    case 'proMapping':
     case 'extraBody':
     case 'extraHeaders': {
       if (typeof v !== 'string' || v.length > 20_000) throw bad();
@@ -393,4 +443,18 @@ function checkField(key: keyof ChatModelFields, v: unknown): unknown {
 }
 
 /** Whether a Gemini-format provider calls Vertex AI. */
-export const providerIsVertex = (p: Pick<ChatProvider, 'format' | 'baseUrl'>) => p.format === 'gemini' && isVertexUrl(p.baseUrl);
+/** The refusal of a Bailian subscription plan (Token Plan, Coding Plan): its terms allow only the tools Alibaba lists. */
+export const bailianPlanNotice = (): NoticeText =>
+  L(
+    '不支持阿里云百炼 Token Plan / Coding Plan：按其条款，订阅的 Key 只能在阿里云列出的编程工具里交互使用，不能用于其他应用或自动化调用。请改用按量付费的 API Key。条款：{url}',
+    'Alibaba Cloud Bailian Token Plan / Coding Plan is not supported: by its terms, a subscription key may only be used interactively in the coding tools Alibaba lists, not by other applications or automation. Use a pay-as-you-go API key instead. Terms: {url}',
+    { url: BAILIAN_TOKEN_PLAN_TERMS_URL },
+  );
+
+function refuseBailianPlan(baseUrl: string, key: SaveChatProviderRequest['key']): void {
+  assertBailianChatAllowed(baseUrl, key?.kind === 'app' ? key.value : null);
+}
+
+export function assertBailianChatAllowed(baseUrl: string, key: string | null): void {
+  if (isBailianPlanUrl(baseUrl) || (key && isBailianPlanKey(baseUrl, key))) throw new ChatConfigError(400, bailianPlanNotice());
+}

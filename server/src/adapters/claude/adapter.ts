@@ -7,7 +7,6 @@ import { relativeInside } from '../../path-key.ts';
 import type {
   ActivityKind,
   AgentLanguage,
-  Agent,
   ApprovalAnswers,
   ApprovalDecision,
   ApprovalField,
@@ -24,7 +23,7 @@ import type {
   PlanUsage,
   RuntimeBilling,
 } from '../../../../shared/protocol.ts';
-import { PERMISSION_MODES, STANDARD_SPEED } from '../../../../shared/protocol.ts';
+import { CLAUDE_AUTO_COMPACT_DEFAULT, claudeMaxContext, PERMISSION_MODES, STANDARD_SPEED } from '../../../../shared/protocol.ts';
 import { claudeLimitName, L, type Localized, N, NoticeError, type NoticeText, zhText } from '../../../../shared/notices.ts';
 import {
   cwdKey as dirKey,
@@ -56,7 +55,7 @@ import {
   type TurnResult,
   type TurnUsage,
 } from '../types.ts';
-import { type ClaudeAuthSummary, claudeLogin, type ClaudeLogin, nativeClaudeEnv } from './detect.ts';
+import { type ClaudeAuthSummary, claudeLogin, type ClaudeLogin, nativeClaudeEnv, readClaudeAuth } from './detect.ts';
 import { StreamJsonProcess } from './process.ts';
 import { TaskBoard } from './tasks.ts';
 import { claudeContextUsage, claudePlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
@@ -99,8 +98,9 @@ export const CLAUDE_FLAGS = [
 
 // --fallback-model would let the CLI silently run another model than the one chosen.
 /**
- * Slash commands of a Claude Code member. `/compact` is sent alone as the user message, so Claude Code runs it itself;
- * model and effort are what Harness Team starts Claude Code with, so they change in the member settings.
+ * Slash commands of a Claude Code member. `/compact` and the built-in skills are sent alone as the user message, so
+ * Claude Code runs them itself (`/review` as its `/code-review`); `/new` and `/clear` start a new session in Harness
+ * Team; model and effort are what Harness Team starts Claude Code with, so they change in the member settings.
  */
 const CLAUDE_COMMANDS: RuntimeCommand[] = [
   {
@@ -109,9 +109,75 @@ const CLAUDE_COMMANDS: RuntimeCommand[] = [
     args: L('[保留重点]', '[instructions]'),
     description: L('压缩本会话的上下文（Claude Code /compact）', 'Compact this session’s context (Claude Code /compact)'),
   },
+  { name: 'new', action: 'session', description: L('开始新会话，旧会话留在 Claude Code 的会话列表里', 'Start a new session; the old one stays in Claude Code’s session list') },
+  { name: 'clear', action: 'session', description: L('同 /new：开始新会话', 'Same as /new: start a new session') },
+  {
+    name: 'reload',
+    action: 'native',
+    description: L('重新加载插件、Skills 和插件里的 MCP 服务，会话保留（同 /reload-plugins）', 'Reload plugins, skills and the plugins’ MCP servers; the session stays (as /reload-plugins)'),
+  },
+  {
+    name: 'reload-plugins',
+    action: 'native',
+    description: L('重新加载插件、Skills 和插件里的 MCP 服务，会话保留（Claude Code /reload-plugins）', 'Reload plugins, skills and the plugins’ MCP servers; the session stays (Claude Code /reload-plugins)'),
+  },
+  {
+    name: 'reload-skills',
+    action: 'native',
+    description: L('读取新增或改动的 Skills，会话保留（Claude Code /reload-skills）', 'Pick up skills added or changed on disk; the session stays (Claude Code /reload-skills)'),
+  },
+  {
+    name: 'mcp-login',
+    action: 'native',
+    args: L('[服务名]', '[server]'),
+    description: L('登录需要授权的 MCP 服务，登录后在本会话直接可用', 'Sign in to an MCP server that needs it; it is usable in this session right away'),
+  },
+  {
+    name: 'review',
+    action: 'native',
+    args: L('[审查重点]', '[focus]'),
+    description: L('审查当前改动（Claude Code /code-review）', 'Review the current changes (Claude Code /code-review)'),
+  },
+  {
+    name: 'security-review',
+    action: 'native',
+    args: L('[审查重点]', '[focus]'),
+    description: L('对当前改动做安全审查（Claude Code /security-review）', 'Security review of the current changes (Claude Code /security-review)'),
+  },
+  {
+    name: 'simplify',
+    action: 'native',
+    args: L('[重点]', '[focus]'),
+    description: L('清理改动过的代码并直接修改（Claude Code /simplify）', 'Clean up the changed code and apply the fixes (Claude Code /simplify)'),
+  },
+  {
+    name: 'verify',
+    action: 'native',
+    args: L('[要验证什么]', '[what to verify]'),
+    description: L('实际运行，验证改动是否生效（Claude Code /verify）', 'Run the app to check the change works (Claude Code /verify)'),
+  },
+  {
+    name: 'debug',
+    action: 'native',
+    args: L('[问题描述]', '[problem]'),
+    description: L('开启调试日志并排查问题（Claude Code /debug）', 'Turn on debug logging and investigate (Claude Code /debug)'),
+  },
+  { name: 'init', action: 'native', description: L('为项目生成 CLAUDE.md（Claude Code /init）', 'Write a CLAUDE.md for the project (Claude Code /init)') },
   { name: 'model', action: 'settings', description: L('更换模型（成员设置）', 'Change the model (member settings)') },
   { name: 'effort', action: 'settings', description: L('更换 Effort（成员设置）', 'Change the effort (member settings)') },
+  { name: 'fast', action: 'settings', description: L('更换速度（成员设置）', 'Change the speed (member settings)') },
+  { name: 'autocompact', action: 'settings', description: L('更换自动压缩窗口（成员设置）', 'Change the auto-compact window (member settings)') },
+  { name: 'diff', action: 'diff', description: L('显示成员工作目录的 git 改动（含未跟踪文件）', 'Show the git changes in the member’s working folder (untracked files included)') },
 ];
+
+/** What a command turn sends: `/review` is Claude Code's `/code-review`; everything else goes as written. */
+export function claudeCommandText(input: { text: string; command?: { name: string; args: string; skill?: unknown } }): string {
+  const c = input.command;
+  if (!c || c.skill) return input.text;
+  if (c.name === 'reload') return '/reload-plugins';
+  if (c.name !== 'review') return input.text;
+  return `/code-review${c.args ? ` ${c.args}` : ''}`;
+}
 
 const FORBIDDEN_FLAGS = /^--(bare|dangerously-skip-permissions|allow-dangerously-skip-permissions|continue|fallback-model)$|^-c$|bypassPermissions/;
 
@@ -127,7 +193,12 @@ export function modelArgs(cfg: ModelConfig | null | undefined): string[] {
   if (cfg?.effort) out.push('--effort', cfg.effort);
   if (cfg?.chrome) out.push('--chrome');
   // Fast mode is an opt-in setting for SDK / -p use; standard turns it off even when the user's own settings have it.
-  if (cfg?.speed) out.push('--settings', JSON.stringify({ fastMode: cfg.speed !== STANDARD_SPEED }));
+  // autoCompactWindow: how full the context gets before Claude Code summarizes it (a whole number of tokens, ≥100k).
+  const settings = {
+    ...(cfg?.speed ? { fastMode: cfg.speed !== STANDARD_SPEED } : {}),
+    ...(cfg?.autoCompact ? { autoCompactWindow: cfg.autoCompact } : {}),
+  };
+  if (Object.keys(settings).length) out.push('--settings', JSON.stringify(settings));
   if (cfg?.permissionMode) {
     if (!PERMISSION_MODES.claude.includes(cfg.permissionMode)) {
       throw new NoticeError(L('内部错误：拒绝使用权限模式 {mode}', 'Internal error: refusing the permission mode {mode}', { mode: cfg.permissionMode }));
@@ -142,6 +213,7 @@ const sameConfig = (a: ModelConfig, b: ModelConfig) =>
   (a.effort ?? null) === (b.effort ?? null) &&
   (a.permissionMode ?? null) === (b.permissionMode ?? null) &&
   (a.speed ?? null) === (b.speed ?? null) &&
+  (a.autoCompact ?? null) === (b.autoCompact ?? null) &&
   !!a.chrome === !!b.chrome;
 
 /** Claude Code's own name for a mode: `manual` is the CLI's alias of its internal "default". */
@@ -241,6 +313,7 @@ export function catalogFromInit(init: any, applied: { model?: unknown; effort?: 
       displayName: String(m.displayName ?? m.value),
       description: typeof m.description === 'string' ? m.description : null,
       resolvedModel: typeof m.resolvedModel === 'string' ? m.resolvedModel : null,
+      maxContext: claudeMaxContext(typeof m.resolvedModel === 'string' ? m.resolvedModel : m.value),
       efforts: levels(m),
       defaultEffort: null,
       isDefault: false,
@@ -279,7 +352,7 @@ export function claudeFastSpeed(init: any): RuntimeSpeedOption | undefined {
   const base = {
     id: 'fast',
     name: 'Fast',
-    description: L('更快的输出；从第一个 token 起按用量额度计费', 'Faster output; billed to usage credits from the first token'),
+    description: L('加快输出，从首个 token 起消耗用量额度。', 'Faster output. Usage credits apply from the first token.'),
   };
   if (state === 'on') return { ...base, available: true, reason: null };
   return {
@@ -287,8 +360,8 @@ export function claudeFastSpeed(init: any): RuntimeSpeedOption | undefined {
     available: false,
     reason:
       why === 'extra_usage_disabled'
-        ? L('快速模式按用量额度计费，这个账户没有开启用量额度', 'Fast mode is billed to usage credits, which are off for this account')
-        : L('Claude Code 报告快速模式不可用（{why}）', 'Claude Code reports that fast mode is unavailable ({why})', { why: why ?? state }),
+        ? L('此账号未启用快速模式所需的用量额度。', 'Usage credits are disabled for this account.')
+        : L('快速模式不可用（{why}）。', 'Fast mode is unavailable ({why}).', { why: why ?? state }),
   };
 }
 
@@ -331,6 +404,11 @@ export class ClaudeAdapter implements RuntimeAdapter {
   private probing: Promise<RuntimeModelCatalog> | null = null;
   /** cwd key -> skills Claude Code reported there (from probes and from every session start). */
   private readonly skills = new Map<string, { at: number; value: SkillInfo[] }>();
+
+  /** After /reload-plugins or /reload-skills: the skills are read again when next listed. */
+  forgetSkills(): void {
+    this.skills.clear();
+  }
   private readonly skillProbes = new Map<string, Promise<SkillList>>();
   /** cwd key -> availability of the permission modes there (GATED_CLAUDE_MODES checked, the others always offered). */
   private readonly modeChecks = new Map<string, { at: number; value: Promise<PermissionModeAvailability[]> }>();
@@ -345,6 +423,16 @@ export class ClaudeAdapter implements RuntimeAdapter {
     this.catalog = null;
     this.skills.clear();
     this.modeChecks.clear();
+  }
+
+  /**
+   * Why Claude Code cannot run now when it has logged out since detection (`claude auth status` asked again); null when
+   * it is still logged in. A logged-out process reports an account without a subscription, which is not per-token billing.
+   */
+  async loggedOutNow(): Promise<NoticeText | null> {
+    const env = this.opts.baseEnv ?? process.env;
+    const auth = await readClaudeAuth(this.opts.command, this.opts.argsPrefix ?? [], nativeClaudeEnv(env));
+    return auth.loggedIn ? null : claudeLogin(auth, env).problem;
   }
 
   /** Claude Code's own login and how it is billed, from detection and the environment the members get. */
@@ -401,26 +489,45 @@ export class ClaudeAdapter implements RuntimeAdapter {
   }
 
   async openSession(args: OpenSessionArgs): Promise<AgentSession> {
-    const problem = this.nativeProblem();
+    let problem = this.nativeProblem();
+    // Detected logged out: the user may have logged in since, so it is asked again before refusing.
+    if (problem && !this.opts.problem && this.opts.auth && !this.opts.auth.loggedIn) {
+      const env = this.opts.baseEnv ?? process.env;
+      const auth = await readClaudeAuth(this.opts.command, this.opts.argsPrefix ?? [], nativeClaudeEnv(env));
+      if (auth.loggedIn) {
+        this.opts = { ...this.opts, auth };
+        problem = this.nativeProblem();
+      }
+    }
     if (problem) throw new NoticeError(problem);
     const cwd = args.agent.workspace;
     if (!cwd) throw new NoticeError(L('Claude Code 成员需要工作目录（workspace）', 'Claude Code members need a working folder (workspace)'));
     const resumeId = args.resumeNativeSessionId;
+    // Saved with the binding (ClaudeSession.adapterState): an id that never had anything sent (only /mcp-login) has no
+    // conversation in Claude Code, so it is started again under the same id instead of resumed. Older bindings resume.
+    let hadConversation = !!resumeId;
+    try {
+      if (resumeId && args.adapterState && JSON.parse(args.adapterState)?.persisted === false) hadConversation = false;
+    } catch {
+      // not ours: resume as before
+    }
     const session = new ClaudeSession(
       this,
       cwd,
       resumeId ?? randomUUID(),
-      !!resumeId,
+      hadConversation,
       args.teamMcp,
       {
         model: args.agent.model,
         effort: args.agent.effort,
         permissionMode: args.agent.permissionMode,
         ...(args.agent.speed ? { speed: args.agent.speed } : {}),
+        ...(args.agent.autoCompact ? { autoCompact: args.agent.autoCompact } : {}),
         ...(args.agent.chrome ? { chrome: true } : {}),
       },
       args.instructions ?? null,
       args.readableDirs ?? [],
+      args.extraDirs ?? [],
     );
     if (args.browserMcp) session.browserMcp = args.browserMcp;
     if (args.language) session.language = args.language;
@@ -510,7 +617,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
         entry: {
           id: mode,
           available: false,
-          reason: L('Claude Code 在这个工作目录以 {mode} 启动时报告的权限模式是 {got}：你的 Claude Code 设置或管理策略没有开启它', 'Started with {mode} in this working folder, Claude Code reports the permission mode {got}: your Claude Code settings or managed policy do not allow it', { mode, got }),
+          reason: L('当前目录的设置或管理策略未启用 {mode}。实际模式为 {got}。', 'Settings or policy for this directory do not enable {mode}. The active mode is {got}.', { mode, got }),
         },
         definite: true,
       };
@@ -690,7 +797,7 @@ class ClaudeSession implements AgentSession {
   info: NoticeText[] = [];
   private proc: StreamJsonProcess | null = null;
   private turn: ClaudeTurn | null = null;
-  /** What the current process has reported in total so far (its `result` events count from the process start). */
+  /** What the current process has reported, including any history it loaded on resume. */
   usageSeen: ClaudeUsageSeen = { models: {}, cost: null };
   /** True once the CLI has a transcript for this id (resumed, or at least one turn was sent). */
   private persisted: boolean;
@@ -732,6 +839,8 @@ class ClaudeSession implements AgentSession {
   readonly instructions: string | null;
   /** Directories this session may read without a prompt (the room's attachments), see readAllowRule. */
   readonly readableDirs: string[];
+  /** The chat's other project folders, given to Claude Code as working folders too (`--add-dir`, #18451). */
+  readonly extraDirs: string[];
   /** The room's agent language, for the reasons sent back with a "no" (OpenSessionArgs.language). */
   language: () => AgentLanguage = () => 'zh';
   /** The agent's model settings the next process start uses. */
@@ -750,10 +859,12 @@ class ClaudeSession implements AgentSession {
     config?: ModelConfig,
     instructions: string | null = null,
     readableDirs: string[] = [],
+    extraDirs: string[] = [],
   ) {
     this.adapter = adapter;
     this.instructions = instructions;
     this.readableDirs = readableDirs;
+    this.extraDirs = extraDirs;
     this.cwd = cwd;
     this.teamMcp = teamMcp;
     this.nativeSessionId = sessionId;
@@ -763,6 +874,11 @@ class ClaudeSession implements AgentSession {
 
   get effective(): EffectiveModel | null {
     return this.current;
+  }
+
+  /** Saved with the binding: whether Claude Code has a conversation for this id yet (see openSession). */
+  adapterState(): string | null {
+    return JSON.stringify({ persisted: this.persisted });
   }
 
   get configForInfo(): ModelConfig {
@@ -787,7 +903,9 @@ class ClaudeSession implements AgentSession {
       ...CLAUDE_FLAGS,
       ...teamMcpArgs(mcpFile ? { serverName: servers.map((s) => s.serverName), configFile: mcpFile.file } : undefined, this.readableDirs),
       ...(this.instructions ? ['--append-system-prompt', this.instructions] : []),
-      ...modelArgs(config),
+      ...this.extraDirs.flatMap((d) => ['--add-dir', d]),
+      // A member without its own auto-compact window gets the model's whole window (Claude Code keeps it within it).
+      ...modelArgs({ ...config, autoCompact: config.autoCompact || CLAUDE_AUTO_COMPACT_DEFAULT }),
       resume ? '--resume' : '--session-id',
       this.nativeSessionId,
     ];
@@ -806,7 +924,7 @@ class ClaudeSession implements AgentSession {
       },
     });
     this.proc = proc;
-    this.usageSeen = { models: {}, cost: null };
+    this.usageSeen = { models: {}, cost: null, needsModelBaseline: resume, needsCostBaseline: resume };
     proc.start();
     let init: any;
     try {
@@ -821,13 +939,17 @@ class ClaudeSession implements AgentSession {
     }
     const got = accountBilling(init);
     const problem = billingSwitched(this.billing, got.billing, got.src);
+    if (problem) {
+      // Logged out since detection: the account has no subscription either, but nothing is billed; the member keeps
+      // the subscription.
+      const loggedOut = await this.adapter.loggedOutNow();
+      await proc.terminate();
+      if (loggedOut) throw new NoticeError(loggedOut);
+    }
     // The account in `initialize` is the claude.ai login even when an API key in the environment pays for the turns,
     // so only a per-token account is reported from here; each turn's apiKeySource reports both ways.
     if (got.billing === 'metered_api') this.onBilling('metered_api');
-    if (problem) {
-      await proc.terminate();
-      throw new NoticeError(problem);
-    }
+    if (problem) throw new NoticeError(problem);
     this.adapter.noteCatalog(init, this.cwd);
     // The permission mode in effect, as Claude Code reports it at connect time: an explicit choice it did not apply is
     // refused before anything is sent (e.g. auto when auto mode is not available to this account).
@@ -955,6 +1077,7 @@ class ClaudeSession implements AgentSession {
         effort: input.config.effort ?? null,
         permissionMode: input.config.permissionMode ?? null,
         ...(input.config.speed ? { speed: input.config.speed } : {}),
+        ...(input.config.autoCompact ? { autoCompact: input.config.autoCompact } : {}),
         ...(input.config.chrome ? { chrome: true } : {}),
       };
     }
@@ -1008,11 +1131,16 @@ class ClaudeSession implements AgentSession {
     }
     const turn = new ClaudeTurn(this, this.proc!, sink, signal);
     this.turn = turn;
-    this.persisted = true;
+    // /mcp-login sends Claude Code control requests only: no conversation is made for a new id.
+    const login = input.command?.name === 'mcp-login' && !input.command.skill;
+    if (!login) this.persisted = true;
     try {
-      return await turn.run(input.text, input.attachments ?? [], !!input.command);
+      if (login) return await turn.mcpLogin(input.command!.args.trim());
+      return await turn.run(claudeCommandText(input), input.attachments ?? [], !!input.command);
     } finally {
       this.turn = null;
+      // Skills read again: the listing (composer menu) is read anew next time.
+      if (input.command && !input.command.skill && /^reload(-plugins|-skills)?$/.test(input.command.name)) this.adapter.forgetSkills();
     }
   }
 
@@ -1155,7 +1283,8 @@ export function writeTeamMcpConfig(team: TeamMcpConfig | TeamMcpConfig[]): { fil
   };
   liveMcpDirs.add(dir);
   try {
-    const mcpServers = Object.fromEntries([team].flat().map((s) => [s.serverName, { type: 'http', url: s.url }]));
+    // A terminal command or a browser action may wait for the user's decision as well as for itself: an hour per call.
+    const mcpServers = Object.fromEntries([team].flat().map((s) => [s.serverName, { type: 'http', url: s.url, timeout: 3_600_000 }]));
     writeFileSync(file, JSON.stringify({ mcpServers }), { mode: 0o600 });
   } catch (e) {
     remove();
@@ -1206,6 +1335,7 @@ function describeSession(init: any, s: ClaudeSession, resumed: boolean, version:
       mode: init.current_permission_mode ?? '?',
     }),
     N('session.cwd', { path: s.cwd }),
+    ...(s.extraDirs.length ? [N('session.extraDirs', { dirs: s.extraDirs.join(', ') })] : []),
     ...s.readableDirs.map((d) => {
       const rule = readAllowRule(d);
       return rule ? N('claude.attachRule', { dir: d, rule }) : N('claude.attachNoRule', { dir: d });
@@ -1244,9 +1374,13 @@ class ClaudeTurn {
   private readonly doneTextCount = new Map<string, number>();
   private rateLimit: any = null;
   private quotaNoticed = false;
+  private assistantQuotaError = false;
   private assistantError: string | null = null;
   private assistantErrorText: string | null = null;
   private usage: TurnUsage[] | null = null;
+  /** Retain one set of counters per API message, including the final stream usage after the text blocks. */
+  private queryUsage = new Map<string, TurnUsage>();
+  private readonly queryStreamMessages = new Map<string, { id: string; model: string }>();
   /**
    * Background agents this turn started that have not reported finished (tool_use id -> task id). Claude Code ends
    * its query while they run and, as each one finishes, goes on by itself in a further query of its own; the turn
@@ -1301,6 +1435,127 @@ class ClaudeTurn {
       this.signal.removeEventListener('abort', onAbort);
       if (this.interruptTimer) clearTimeout(this.interruptTimer);
       if (this.followUpTimer) clearTimeout(this.followUpTimer);
+    }
+  }
+
+  /** The MCP servers of this session, as Claude Code reports them now. */
+  private async mcpServers(): Promise<McpServerStatus[]> {
+    const r: any = await this.proc.control({ subtype: 'mcp_status' }, 15_000);
+    return (Array.isArray(r?.mcpServers) ? r.mcpServers : []).filter((s: any) => typeof s?.name === 'string');
+  }
+
+  /**
+   * /mcp-login [server]: signs in to an MCP server that needs it (the one named, else each one reported as needing
+   * sign-in). Claude Code's `mcp_authenticate` gives the sign-in page; a card opens it, and the turn waits until
+   * Claude Code reports the server connected (its own local callback takes the browser's redirect), the user cancels,
+   * the turn stops, or 10 minutes pass. Nothing is sent to the model; the server is usable in this session after.
+   */
+  async mcpLogin(wanted: string): Promise<TurnResult> {
+    this.command = true;
+    const zh = this.session.language() !== 'en';
+    const lines: string[] = [];
+    const say = () => {
+      const text = lines.join('\n');
+      this.emit({ type: 'text.done', itemId: `mcp-login:${randomUUID()}`, text });
+    };
+    const stopped = () => this.signal.aborted || this.finished;
+    try {
+      const servers = await this.mcpServers();
+      const named = wanted ? servers.filter((s) => serverNamed(s, wanted)) : servers.filter((s) => s.status === 'needs-auth');
+      const list = servers.map((s) => `${s.name}（${s.status}）`).join('、') || (zh ? '无' : 'none');
+      if (!named.length) {
+        lines.push(
+          wanted
+            ? zh ? `这个会话里没有名为「${wanted}」的 MCP 服务。现有：${list}` : `This session has no MCP server named “${wanted}”. It has: ${list}`
+            : zh ? `没有需要登录的 MCP 服务。现有：${list}` : `No MCP server needs sign-in. It has: ${list}`,
+        );
+        say();
+        return { status: 'completed' };
+      }
+      for (const server of named) {
+        if (stopped()) return { status: 'interrupted' };
+        if (server.status === 'connected') {
+          lines.push(zh ? `「${server.name}」已经连上，不用登录。` : `“${server.name}” is already connected.`);
+          continue;
+        }
+        if (viaClaudeAi(server)) {
+          lines.push(zh
+            ? `「${server.name}」是 claude.ai 的连接器，要在 claude.ai 的连接器设置里授权，这里登录不了。`
+            : `“${server.name}” is a claude.ai connector: authorize it in claude.ai’s connector settings, not here.`);
+          continue;
+        }
+        let auth: any;
+        try {
+          auth = await this.proc.control({ subtype: 'mcp_authenticate', serverName: server.name }, 60_000);
+        } catch (e) {
+          lines.push(zh ? `「${server.name}」无法开始登录：${(e as Error).message}` : `Could not start sign-in to “${server.name}”: ${(e as Error).message}`);
+          continue;
+        }
+        const url = typeof auth?.authUrl === 'string' && /^https:\/\//i.test(auth.authUrl) ? auth.authUrl : null;
+        if (!url) {
+          // Signed in without a page (a stored sign-in was still good): reconnect and look.
+          await this.proc.control({ subtype: 'mcp_reconnect', serverName: server.name }, 60_000).catch(() => undefined);
+          const now = (await this.mcpServers()).find((s) => s.name === server.name);
+          lines.push(now?.status === 'connected'
+            ? zh ? `「${server.name}」已连上。` : `“${server.name}” is connected.`
+            : zh ? `「${server.name}」没有给出登录页面，现在的状态：${now?.status ?? '?'}` : `“${server.name}” gave no sign-in page; it is now ${now?.status ?? '?'}`);
+          continue;
+        }
+        const requestId = `mcp-login:${randomUUID()}`;
+        let decided: 'allow' | 'deny' | null = null;
+        this.pending.set(requestId, { kind: 'login', resolve: (d) => (decided = d) });
+        this.emit({
+          type: 'approval.requested',
+          nativeRequestId: requestId,
+          nativeMethod: 'mcp_authenticate',
+          itemId: null,
+          ...titled(N('approval.mcpLogin', { server: server.name })),
+          reason: null,
+          detail: url,
+          options: ['allow', 'deny'],
+          form: { fields: [], url },
+        });
+        // Until Claude Code reports it connected (or the user cancels, the turn stops, 10 minutes pass).
+        const until = Date.now() + 10 * 60_000;
+        let status = server.status;
+        let failure: string | null = null;
+        let reconnected = false;
+        while (!stopped() && decided !== 'deny' && Date.now() < until) {
+          await new Promise((r) => setTimeout(r, 1500));
+          if (stopped()) break;
+          const now = (await this.mcpServers().catch(() => [] as McpServerStatus[])).find((s) => s.name === server.name);
+          if (now) {
+            status = now.status;
+            failure = now.error ?? null;
+          }
+          if (status === 'connected') break;
+          // It failed after the sign-in page was given (a refused or broken sign-in): no point waiting.
+          if (status === 'failed' && server.status !== 'failed') break;
+          // "Done" while it is not connected yet: ask Claude Code to dial it again, once.
+          if (decided === 'allow' && !reconnected) {
+            reconnected = true;
+            await this.proc.control({ subtype: 'mcp_reconnect', serverName: server.name }, 60_000).catch(() => undefined);
+          }
+        }
+        if (this.pending.delete(requestId)) {
+          this.emit({ type: 'approval.resolved', nativeRequestId: requestId, decision: status === 'connected' ? 'allow' : 'cancelled' });
+        }
+        if (stopped()) return { status: 'interrupted' };
+        lines.push(
+          status === 'connected'
+            ? zh ? `「${server.name}」已登录并连上，本会话现在就能用它的工具。` : `Signed in to “${server.name}”: its tools work in this session now.`
+            : status === 'failed'
+              ? zh ? `「${server.name}」没有连上：${failure ?? '连接失败'}` : `“${server.name}” did not connect: ${failure ?? 'connection failed'}`
+              : decided === 'deny'
+              ? zh ? `「${server.name}」的登录已取消。` : `Sign-in to “${server.name}” was cancelled.`
+              : zh ? `「${server.name}」还没连上（状态：${status}）。可以再发一次 /mcp-login ${server.name}。` : `“${server.name}” is not connected yet (${status}). Send /mcp-login ${server.name} again.`,
+        );
+      }
+      say();
+      return { status: 'completed' };
+    } catch (e) {
+      if (stopped()) return { status: 'interrupted' };
+      return { status: 'failed', error: L('MCP 登录失败：{error}', 'MCP sign-in failed: {error}', { error: (e as Error).message }) };
     }
   }
 
@@ -1382,7 +1637,8 @@ class ClaudeTurn {
   private end(r: TurnResult) {
     if (this.finished) return;
     for (const [requestId, p] of this.pending) {
-      this.proc.respond(requestId, p.kind === 'elicitation' ? { action: 'cancel' } : { behavior: 'deny', message: denyText('turnEnded', this.session.language()) });
+      if (p.kind === 'login') p.resolve('deny');
+      else this.proc.respond(requestId, p.kind === 'elicitation' ? { action: 'cancel' } : { behavior: 'deny', message: denyText('turnEnded', this.session.language()) });
       this.sink({ type: 'approval.resolved', nativeRequestId: requestId, decision: 'cancelled' });
     }
     this.pending.clear();
@@ -1451,7 +1707,8 @@ class ClaudeTurn {
       this.emit(noticeEvent(N('claude.interruptFailed', { error: (e as Error).message })));
     }
     for (const [requestId, p] of this.pending) {
-      this.proc.respond(requestId, p.kind === 'elicitation' ? { action: 'cancel' } : { behavior: 'deny', message: denyText('interrupted', this.session.language()) });
+      if (p.kind === 'login') p.resolve('deny');
+      else this.proc.respond(requestId, p.kind === 'elicitation' ? { action: 'cancel' } : { behavior: 'deny', message: denyText('interrupted', this.session.language()) });
       this.emit({ type: 'approval.resolved', nativeRequestId: requestId, decision: 'cancelled' });
     }
     this.pending.clear();
@@ -1605,8 +1862,24 @@ class ClaudeTurn {
   }
 
   private onStreamEvent(msg: any) {
-    if (msg.parent_tool_use_id) return; // sub-agent internals are summarized by their tool activity
     const ev = msg.event ?? {};
+    if (this.session.usageSeen.needsModelBaseline) {
+      const stream = String(msg.parent_tool_use_id ?? '');
+      if (ev.type === 'message_start') {
+        const { id, model, usage } = ev.message ?? {};
+        this.queryStreamMessages.delete(stream);
+        if (typeof id === 'string' && typeof model === 'string') {
+          this.queryStreamMessages.set(stream, { id, model });
+          this.recordQueryUsage(id, model, usage);
+        }
+      } else if (ev.type === 'message_delta') {
+        const message = this.queryStreamMessages.get(stream);
+        if (message) this.recordQueryUsage(message.id, message.model, ev.usage);
+      } else if (ev.type === 'message_stop') {
+        this.queryStreamMessages.delete(stream);
+      }
+    }
+    if (msg.parent_tool_use_id) return; // sub-agent internals are summarized by their tool activity
     switch (ev.type) {
       case 'message_start':
         this.curMsgId = String(ev.message?.id ?? msg.api_message_id ?? '');
@@ -1630,16 +1903,29 @@ class ClaudeTurn {
     }
   }
 
+  private recordQueryUsage(id: string, model: string, usage: unknown) {
+    const row = claudeUsage({ usage }, model)?.[0];
+    if (!row) return;
+    const previous = this.queryUsage.get(id);
+    if (previous) for (const field of USAGE_COUNTS) row[field] = Math.max(row[field], previous[field]);
+    this.queryUsage.set(id, row);
+  }
+
   private onAssistant(msg: any) {
     const m = msg.message ?? {};
+    if (this.session.usageSeen.needsModelBaseline && typeof m.id === 'string' && typeof m.model === 'string') {
+      this.recordQueryUsage(m.id, m.model, m.usage);
+    }
     const sub = !!msg.parent_tool_use_id;
     if (!sub) this.session.contextChanged();
+    const quotaError = msg.error === 'rate_limit';
+    if (quotaError && !sub) this.assistantQuotaError = true;
     if (msg.error) {
       this.assistantError = String(msg.error);
       this.assistantErrorText = (m.content ?? []).filter((b: any) => b?.type === 'text').map((b: any) => b.text).join('\n') || null;
     }
     for (const block of Array.isArray(m.content) ? m.content : []) {
-      if (block?.type === 'text' && !sub) {
+      if (block?.type === 'text' && !sub && !quotaError) {
         const n = this.doneTextCount.get(m.id) ?? 0;
         this.doneTextCount.set(m.id, n + 1);
         this.emit({ type: 'text.done', itemId: `${m.id}#${n}`, text: String(block.text ?? '') });
@@ -1714,11 +2000,8 @@ class ClaudeTurn {
 
   private onRateLimit(info: any) {
     this.rateLimit = info;
-    if (info.status === 'rejected' && !this.quotaNoticed) {
-      this.quotaNoticed = true;
-      const notice = N('claude.quotaReached', { type: claudeLimitName(info.rateLimitType), reset: info.resetsAt ? N('claude.quotaReset', { time: fmtTime(info.resetsAt) }) : null });
-      const at = typeof info.resetsAt === 'number' && info.resetsAt > 0 ? new Date(info.resetsAt < 1e12 ? info.resetsAt * 1000 : info.resetsAt).toISOString() : null;
-      this.emit({ type: 'quota.reached', notice, resetsAt: at });
+    if (info.status === 'rejected') {
+      this.emitQuota(info);
     } else if (info.status === 'allowed_warning') {
       this.emit(
         noticeEvent(
@@ -1732,11 +2015,27 @@ class ClaudeTurn {
     }
   }
 
+  private emitQuota(info?: { rateLimitType?: string; resetsAt?: number }) {
+    if (this.quotaNoticed) return;
+    this.quotaNoticed = true;
+    const reset = info?.resetsAt;
+    const type = claudeLimitName(info?.rateLimitType);
+    const notice = N('claude.quotaReached', { type, reset: reset ? N('claude.quotaReset', { time: fmtTime(reset) }) : null });
+    const at = typeof reset === 'number' && reset > 0 ? new Date(reset < 1e12 ? reset * 1000 : reset).toISOString() : null;
+    this.emit({ type: 'quota.reached', notice, resetsAt: at });
+  }
+
   /** The user's decision for one pending permission prompt of this turn, sent on its exact request_id. */
   respond(requestId: string, decision: ApprovalDecision, answers: ApprovalAnswers = {}): ApprovalAnswer {
     const p = this.pending.get(requestId);
     if (this.finished || this.forcing || !p) return { ok: false, error: REQUEST_GONE };
     if (this.interruptRequested || this.signal.aborted) return { ok: false, error: REQUEST_INTERRUPTED };
+    if (p.kind === 'login') {
+      if (decision !== 'allow' && decision !== 'deny') return { ok: false, error: unsupportedDecision('mcp_authenticate', decision) };
+      this.pending.delete(requestId);
+      p.resolve(decision);
+      return { ok: true, nativeDecision: decision === 'allow' ? 'done' : 'cancel' };
+    }
     if (p.kind === 'elicitation') {
       if (decision !== 'deny' && !(decision === 'allow' && p.form)) return { ok: false, error: unsupportedDecision('elicitation', decision) };
       this.pending.delete(requestId);
@@ -1834,8 +2133,11 @@ class ClaudeTurn {
 
   private onResult(msg: any) {
     // Tokens were spent whether the turn succeeded, failed or was interrupted (each query of the turn reports its own).
-    // modelUsage and total_cost_usd are totals since the process started: only what this result adds is recorded.
-    const { usage, seen } = claudeUsageDelta(msg, this.session.effective?.model ?? null, this.session.usageSeen);
+    let observed: TurnUsage[] | null = null;
+    for (const row of this.queryUsage.values()) observed = addUsage(observed, [row]);
+    this.queryUsage.clear();
+    this.queryStreamMessages.clear();
+    const { usage, seen } = claudeUsageDelta(msg, this.session.effective?.model ?? null, this.session.usageSeen, observed);
     this.session.usageSeen = seen;
     this.usage = addUsage(this.usage, usage);
     const denials: any[] = Array.isArray(msg.permission_denials) ? msg.permission_denials : [];
@@ -1849,6 +2151,8 @@ class ClaudeTurn {
     if (msg.subtype === 'success' && !msg.is_error) r = { status: 'completed' };
     else if (this.interruptRequested && (msg.subtype === 'error_during_execution' || /^aborted/.test(String(msg.terminal_reason ?? '')))) r = { status: 'interrupted' };
     else r = { status: 'failed', error: this.describeFailure(msg) };
+    // Some result streams report the failure only on the assistant envelope, without a rejected rate-limit event.
+    if (r.status === 'failed' && this.assistantQuotaError) this.emitQuota();
     // Background agents still run, or added messages wait: Claude Code goes on by itself, within this turn.
     if (r.status === 'completed' && !this.interruptRequested && (this.background.size || this.steerPending())) {
       this.waiting = r;
@@ -1922,6 +2226,7 @@ export function addUsage(a: TurnUsage[] | null, b: TurnUsage[] | null): TurnUsag
 }
 
 const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
+const USAGE_COUNTS = ['input', 'cacheRead', 'cacheWrite', 'output'] as const;
 
 /**
  * Usage from Claude Code's stream-json `result` event. `modelUsage` (per model, including helper models such as the one
@@ -1961,26 +2266,45 @@ export function claudeUsage(msg: any, fallbackModel: string | null): TurnUsage[]
   return row.input + row.cacheRead + row.cacheWrite + row.output > 0 ? [row] : null;
 }
 
-/** Totals one Claude Code process has reported so far: per model (`modelUsage`) and `total_cost_usd`. */
+/** Totals one Claude Code process has reported so far, including any history it loaded. */
 export interface ClaudeUsageSeen {
   models: Record<string, TurnUsage>;
   cost: number | null;
+  needsModelBaseline?: boolean;
+  needsCostBaseline?: boolean;
 }
 
 /**
- * What one `result` event adds. In a long-lived stream-json process `modelUsage` (tokens and costUSD per model) and
- * `total_cost_usd` are totals since the process started, and a result can repeat the previous totals unchanged; only the
- * difference to `seen` is new. A total that went down (the CLI started counting afresh) counts as new in full. Without
- * modelUsage, the turn-level `usage` is already per query; only its cost comes from the running total.
+ * modelUsage and total_cost_usd are running totals, and a resumed CLI can initialize them from past requests.
+ * Use the first snapshot as a baseline. Count the current query from its assistant messages or result.usage,
+ * and let the usage page estimate its cost from tokens when the native cost has no prior baseline.
  */
-export function claudeUsageDelta(msg: any, fallbackModel: string | null, seen: ClaudeUsageSeen): { usage: TurnUsage[] | null; seen: ClaudeUsageSeen } {
+export function claudeUsageDelta(
+  msg: any,
+  fallbackModel: string | null,
+  seen: ClaudeUsageSeen,
+  observed: TurnUsage[] | null = null,
+): { usage: TurnUsage[] | null; seen: ClaudeUsageSeen } {
   const total = typeof msg?.total_cost_usd === 'number' && Number.isFinite(msg.total_cost_usd) ? msg.total_cost_usd : null;
   const costDelta = (now: number | null, before: number | null): number | null =>
     now === null ? null : before !== null && now >= before ? Math.max(0, now - before) : now;
   const nextCost = total ?? seen.cost;
-  const per = msg?.modelUsage;
-  if (per && typeof per === 'object' && !Array.isArray(per) && Object.keys(per).length) {
-    const now = claudeUsage({ modelUsage: per }, fallbackModel) ?? [];
+  const now = claudeUsage({ modelUsage: msg?.modelUsage }, fallbackModel) ?? [];
+  const query = claudeUsage({ usage: msg?.usage }, fallbackModel);
+  const costState = { cost: nextCost, needsCostBaseline: seen.needsCostBaseline && total === null };
+  if (seen.needsModelBaseline) {
+    const usage = observed ?? (msg?.num_turns === 0 ? null : query);
+    const row = usage?.length === 1 ? usage[0] : undefined;
+    return {
+      usage: row && seen.cost !== null ? [{ ...row, costUsd: costDelta(total, seen.cost) }] : usage,
+      seen: {
+        models: now.length ? Object.fromEntries(now.map((row) => [row.model ?? '', row])) : seen.models,
+        needsModelBaseline: !now.length,
+        ...costState,
+      },
+    };
+  }
+  if (now.length) {
     const models = { ...seen.models };
     const out: TurnUsage[] = [];
     for (const r of now) {
@@ -1993,16 +2317,31 @@ export function claudeUsageDelta(msg: any, fallbackModel: string | null, seen: C
         : { ...r };
       if (d.input + d.cacheRead + d.cacheWrite + d.output > 0 || (d.costUsd ?? 0) > 0) out.push(d);
     }
-    return { usage: out.length ? out : null, seen: { models, cost: nextCost } };
+    return { usage: out.length ? out : null, seen: { models, ...costState } };
   }
-  const rows = claudeUsage(msg, fallbackModel);
-  if (rows) for (const r of rows) r.costUsd = costDelta(total, seen.cost);
-  return { usage: rows, seen: { models: seen.models, cost: nextCost } };
+  if (query) for (const r of query) r.costUsd = seen.needsCostBaseline ? null : costDelta(total, seen.cost);
+  // After recording a query without a per-model snapshot, the next snapshot includes that query too.
+  return { usage: query, seen: { models: seen.models, needsModelBaseline: !!query, ...costState } };
 }
 
 type ClaudePending =
   | { kind: 'tool'; toolUseId: string | null; toolName: string; input: unknown; session: ClaudePermissionUpdate[]; form: ApprovalForm | null }
-  | { kind: 'elicitation'; form: ApprovalForm | null };
+  | { kind: 'elicitation'; form: ApprovalForm | null }
+  /** /mcp-login's card (Harness Team's own, no request of Claude Code's waits on it). */
+  | { kind: 'login'; resolve: (decision: 'allow' | 'deny') => void };
+
+/** An MCP server as Claude Code's `mcp_status` reports it. */
+type McpServerStatus = {
+  name: string;
+  status: 'connected' | 'failed' | 'needs-auth' | 'pending' | 'disabled' | string;
+  error?: string;
+  /** claudeai-proxy: a claude.ai connector, signed in on claude.ai (never through this process). */
+  transport?: string;
+  sessionProxied?: boolean;
+};
+const viaClaudeAi = (s: McpServerStatus) => s.transport === 'claudeai-proxy' || s.sessionProxied === true;
+/** `runpod` names `plugin:runpod:runpod` too (a plugin's server is named after the plugin). */
+const serverNamed = (s: McpServerStatus, wanted: string) => s.name === wanted || s.name.endsWith(`:${wanted}`);
 
 type AskQuestion = { question: string; header: string | null; options: { label: string; description: string | null }[]; multiSelect: boolean };
 

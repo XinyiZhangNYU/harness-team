@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { claudeLogin } from './adapters/claude/detect.ts';
 import { startApp, type RunningApp } from './app.ts';
 import { parentPortSecretBox } from './adapters/chat/secrets.ts';
+import { EmbeddedBrowserBridge } from './adapters/chat/embedded-browser.ts';
 import { detectRuntimes } from './harnesses.ts';
 import { errorNotice, localized } from '../../shared/notices.ts';
 
@@ -24,6 +25,7 @@ const { values } = parseArgs({
     'no-grok': { type: 'boolean', default: false },
     'no-kimi': { type: 'boolean', default: false },
     'no-copilot': { type: 'boolean', default: false },
+    'no-codebuddy': { type: 'boolean', default: false },
   },
 });
 
@@ -47,6 +49,7 @@ const detectOpts = {
   grok: !values['no-grok'],
   kimi: !values['no-kimi'],
   copilot: !values['no-copilot'],
+  codebuddy: !values['no-codebuddy'],
   codexProtocolLog: process.env.HT_CODEX_PROTOCOL_LOG || undefined,
   claudeProtocolLog: process.env.HT_CLAUDE_PROTOCOL_LOG || undefined,
   antigravityProtocolLog: process.env.HT_ANTIGRAVITY_PROTOCOL_LOG || undefined,
@@ -56,6 +59,7 @@ const detectOpts = {
   grokProtocolLog: process.env.HT_GROK_PROTOCOL_LOG || undefined,
   kimiProtocolLog: process.env.HT_KIMI_PROTOCOL_LOG || undefined,
   copilotProtocolLog: process.env.HT_COPILOT_PROTOCOL_LOG || undefined,
+  codebuddyProtocolLog: process.env.HT_CODEBUDDY_PROTOCOL_LOG || undefined,
 };
 const found = await detectRuntimes(detectOpts);
 const codex = found.codex.detection;
@@ -74,6 +78,7 @@ function remoteOptions(): { relayUrl: string; appUrl: string } | null {
 
 // Electron utilityProcess.fork: the desktop shell's channel (shutdown, readiness, and the system key store for chat member keys).
 const parentPort = (process as unknown as { parentPort?: { on(e: 'message', f: (ev: { data: unknown }) => void): void; postMessage(m: unknown): void } }).parentPort;
+const startupSystemTheme = process.env.HT_HOST_SYSTEM_THEME;
 
 let app: RunningApp;
 try {
@@ -93,9 +98,14 @@ try {
   grok: found.grok.options ?? null,
   kimi: found.kimi.options ?? null,
   copilot: found.copilot.options ?? null,
-  missingRuntimes: { codex: found.codex.missing, claude: found.claude.missing, antigravity: found.antigravity.missing, dsh: found.dsh.missing, opencode: found.opencode.missing, cursor: found.cursor.missing, grok: found.grok.missing, kimi: found.kimi.missing, copilot: found.copilot.missing },
+  codebuddy: found.codebuddy.options ?? null,
+  missingRuntimes: { codex: found.codex.missing, claude: found.claude.missing, antigravity: found.antigravity.missing, dsh: found.dsh.missing, opencode: found.opencode.missing, cursor: found.cursor.missing, grok: found.grok.missing, kimi: found.kimi.missing, copilot: found.copilot.missing, codebuddy: found.codebuddy.missing },
   detectRuntimes: () => detectRuntimes(detectOpts),
   secrets: parentPort ? parentPortSecretBox(parentPort) : null,
+  embeddedBrowser: process.platform === 'win32' && parentPort ? new EmbeddedBrowserBridge(parentPort) : undefined,
+  systemTheme: parentPort && (startupSystemTheme === 'light' || startupSystemTheme === 'dark') ? startupSystemTheme : undefined,
+  // The Windows installer's voice input checkbox, left for the first start (the desktop shell passes where).
+  voice: { choiceFile: process.env.HT_VOICE_CHOICE_FILE?.trim() || null },
   });
 } catch (e) {
   // The desktop shell shows this text in its dialog, in the language it passes as HT_LANG (English otherwise).
@@ -171,6 +181,11 @@ if (found.kimi.options) {
 } else {
   console.log(`Kimi runtime: not available (${localized(found.kimi.missing!, 'en')})`);
 }
+if (found.codebuddy.options) {
+  console.log(`CodeBuddy Code runtime: ${found.codebuddy.options.version ?? 'ACP'} (codebuddy --acp)`);
+} else {
+  console.log(`CodeBuddy Code runtime: not available (${localized(found.codebuddy.missing!, 'en')})`);
+}
 if (found.copilot.options) {
   const d = found.copilot.detection!;
   console.log(`GitHub Copilot runtime: ${d.version ?? 'version reported at initialize'} (${[d.command, ...d.argsPrefix].join(' ')} --acp --stdio) - counts against your Copilot plan's AI Credits (BYOK: your provider)`);
@@ -179,6 +194,10 @@ if (found.copilot.options) {
   console.log(`GitHub Copilot runtime: not available (${localized(found.copilot.missing!, 'en')})`);
 }
 console.log('Mock agents are simulated.');
+{
+  const v = app.voice;
+  console.log(`Voice input: ${!v.supported ? 'not available on this system' : v.status === 'ready' ? `${v.model.name}, on this computer` : v.wanted ? `${v.model.name} (${v.status})` : 'not installed'}`);
+}
 
 if (values.open) openBrowser(app.launchUrl);
 
@@ -208,7 +227,11 @@ if (process.send) {
 }
 // Electron utilityProcess.fork exposes process.parentPort instead.
 if (parentPort) {
-  parentPort.on('message', (ev) => isShutdown(ev.data) && void shutdown(resumeOf(ev.data)));
+  parentPort.on('message', ({ data }) => {
+    if (isShutdown(data)) return void shutdown(resumeOf(data));
+    const m = data as { type?: unknown; theme?: unknown } | null;
+    if (m?.type === 'host-system-theme' && (m.theme === 'dark' || m.theme === 'light')) app.setSystemTheme(m.theme);
+  });
   parentPort.postMessage(ready);
 }
 

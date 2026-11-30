@@ -232,6 +232,38 @@ export function processInfo(pids: number[]): Promise<Map<number, ProcessInfo>> {
   });
 }
 
+/**
+ * Windows: the processes below `root` (its children, theirs, …) from one snapshot, with start time and program. A
+ * process counts as a child only when it started after its parent, so a parent id that was reused is not followed.
+ * Elsewhere: an empty map (a process group ends the whole tree there).
+ */
+export function descendantsOf(root: number): Promise<Map<number, ProcessInfo>> {
+  const out = new Map<number, ProcessInfo>();
+  if (process.platform !== 'win32' || !Number.isInteger(root) || root <= 0) return Promise.resolve(out);
+  const script = "Get-CimInstance Win32_Process | Where-Object { $_.CreationDate } | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.ProcessId, $_.ParentProcessId, ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds(), $(if ($_.ExecutablePath) { $_.ExecutablePath } else { $_.Name }) }";
+  return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]).then((text) => {
+    const all = new Map<number, { parent: number; info: ProcessInfo }>();
+    for (const line of text.split(/\r?\n/)) {
+      const [pid, parent, at, ...exe] = line.trim().split('|');
+      if (pid && parent && at && exe.length) all.set(Number(pid), { parent: Number(parent), info: { startedAt: Number(at), exe: exe.join('|'), exact: true } });
+    }
+    const children = new Map<number, number[]>();
+    for (const [pid, p] of all) children.set(p.parent, [...(children.get(p.parent) ?? []), pid]);
+    const todo = [root];
+    while (todo.length) {
+      const parent = todo.pop()!;
+      const since = all.get(parent)?.info.startedAt ?? 0;
+      for (const pid of children.get(parent) ?? []) {
+        const p = all.get(pid)!;
+        if (pid === root || out.has(pid) || p.info.startedAt < since) continue;
+        out.set(pid, p.info);
+        todo.push(pid);
+      }
+    }
+    return out;
+  });
+}
+
 /** `ps` etime ([[dd-]hh:]mm:ss) in seconds. */
 export function elapsedSeconds(etime: string): number | null {
   const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(etime);

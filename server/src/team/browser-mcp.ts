@@ -1,10 +1,11 @@
 import { appendFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
-import { browserActionAsks, type AgentLanguage } from '../../../shared/protocol.ts';
+import { browserActionAsks, type AgentLanguage, type BrowserMode, type BrowserSettings } from '../../../shared/protocol.ts';
 import { denyText } from '../adapters/types.ts';
 import {
   BrowserProcess,
+  type BrowserToolName,
   type BrowserSettingsFile,
   type ExtensionTokens,
   browserToolDefs,
@@ -14,6 +15,7 @@ import {
   actsOnPage,
   prepareUploads,
 } from '../adapters/chat/browser.ts';
+import type { EmbeddedBrowserBridge } from '../adapters/chat/embedded-browser.ts';
 import type { Core, TeamIdentity } from '../core.ts';
 import { redactForLog } from '../redact.ts';
 import { SUPPORTED_PROTOCOLS, json, readBody, text } from './mcp.ts';
@@ -72,6 +74,7 @@ export interface BrowserMcpOptions {
   auditLog?: string;
   /** Saved tokens of Playwright's extension (browser_connect to a profile of the user's browser). */
   extensionTokens?: ExtensionTokens;
+  embeddedBrowser?: EmbeddedBrowserBridge;
 }
 
 interface Entry {
@@ -100,6 +103,7 @@ export function createBrowserMcpHandler(opts: BrowserMcpOptions) {
           outDir: join(base, 'files'),
           env: opts.env(),
           choice: () => opts.settings.get().browser,
+          ...(opts.embeddedBrowser && { embedded: { bridge: opts.embeddedBrowser, roomId: id.roomId, agentId: id.agentId, settings: () => opts.settings.get() } }),
           headless: opts.headless,
           protocolLog: opts.protocolLog,
           extensionToken: (browser, dir) => opts.extensionTokens?.load(browser, dir) ?? Promise.resolve(null),
@@ -145,18 +149,28 @@ export function createBrowserMcpHandler(opts: BrowserMcpOptions) {
     const target = opts.core.browserTarget(id);
     const lang = 'refused' in target ? opts.core.teamLanguage(id) : target.lang;
     if ('refused' in target) return failed(refusedText(target.refused, lang));
-    const unavailable = browserUnavailable();
+    const unavailable = browserUnavailable(!!opts.embeddedBrowser);
     if (unavailable) return failed(refusedText(unavailable, lang));
     if (!isBrowserTool(name)) return failed(`unknown tool: ${name}`);
     if (raw !== undefined && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) return failed('invalid arguments: not a JSON object');
     const e = entry(id);
-    const prefs = opts.settings.get();
-    const allowPrivate = !!opts.allowPrivate || !prefs.blockPrivate;
-    // Approvals skipped by the member's auto / unrestricted mode (BrowserSettings.autoModes).
-    const skipping = prefs.autoModes && target.mode !== 'ask';
-    const rawArgs = (raw ?? {}) as Record<string, unknown>;
+    return e.process.serialize(() => runTool(id, name, (raw ?? {}) as Record<string, unknown>, signal, target.signal, e));
+  }
+
+  async function runTool(id: TeamIdentity, name: BrowserToolName, rawArgs: Record<string, unknown>, signal: AbortSignal, turn: AbortSignal, e: Entry): Promise<CallResult> {
+    const target = opts.core.browserTarget(id);
+    if ('refused' in target) return failed(refusedText(target.refused, opts.core.teamLanguage(id)));
+    const lang = target.lang;
+    if (target.signal !== turn || signal.aborted) return failed(refusedText('noTurn', lang));
     let plan;
+    let browserMode: BrowserMode;
+    let prefs: BrowserSettings;
+    let allowPrivate: boolean;
     try {
+      await e.process.prepare(name, rawArgs, target.signal, signal);
+      browserMode = e.process.settingsMode(true);
+      prefs = opts.settings.get(browserMode);
+      allowPrivate = !!opts.allowPrivate || !prefs.blockPrivate;
       if (actsOnPage(name, rawArgs)) await e.process.readPage(signal);
       plan = planBrowserCall(name, rawArgs, {
         pageUrl: e.process.pageUrl,
@@ -167,19 +181,21 @@ export function createBrowserMcpHandler(opts: BrowserMcpOptions) {
         lang,
         prefs,
       });
+      plan = e.process.sharedRead(plan, name, lang);
       await e.process.checkTarget(plan, allowPrivate);
     } catch (err) {
       return failed(err instanceof Error ? err.message : String(err));
     }
     const { args, kind, host } = plan;
     const asks = browserActionAsks(target.mode, prefs.autoModes, kind.kind);
-    const bySession = asks && kind.kind !== 'upload' && host !== null && e.sites.has(host);
+    const covers = (h: string) => e.sites.has(`${browserMode}:${h}`);
+    const bySession = asks && kind.kind !== 'upload' && host !== null && covers(host);
     if (asks && !bySession) {
       const decision = await opts.core.askInTurn(id, { name, title: plan.title, detail: plan.shown, reason: plan.reason, options: plan.options }, signal);
       if (decision === 'noTurn') return failed(refusedText('noTurn', lang));
       if (decision === 'cancelled') return failed(denyText(signal.aborted ? 'interrupted' : 'turnEnded', lang));
       if (decision === 'deny') return failed(denyText('denied', lang));
-      if (decision === 'allow_session' && host) e.sites.add(host);
+      if (decision === 'allow_session' && host) e.sites.add(`${browserMode}:${host}`);
     }
     // The browser may have been closed while the user decided (the member left, the setting was turned off).
     if (browsers.get(`${id.agentId}:${id.roomId}`) !== e) return failed(refusedText('off', lang));
@@ -195,7 +211,7 @@ export function createBrowserMcpHandler(opts: BrowserMcpOptions) {
       const refusal = await e.process.checkPage(
         name,
         r,
-        { fullAccess: skipping, allowPrivate, approvedHost: kind.kind === 'observe' ? null : host, covers: (h) => e.sites.has(h) },
+        { fullAccess: prefs.autoModes && target.mode !== 'ask', allowPrivate, approvedHost: kind.kind === 'observe' ? null : host, covers },
         signal,
       );
       if (refusal) return failed(refusal);
@@ -225,7 +241,7 @@ export function createBrowserMcpHandler(opts: BrowserMcpOptions) {
       case 'ping':
         return ok({});
       case 'tools/list': {
-        const tools = browserToolDefs({ image: true, pdf: false }, opts.settings.get()).map((t) => ({
+        const tools = browserToolDefs({ image: true, pdf: false }, opts.settings.get(entry(id).process.settingsMode())).map((t) => ({
           name: t.name,
           description: t.description,
           inputSchema: t.parameters,

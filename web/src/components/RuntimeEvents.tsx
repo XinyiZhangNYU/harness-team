@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { ActivityKind, AgentWithStatus, ApprovalAnswers, ApprovalAnswerValue, ApprovalDecision, ApprovalField, ApprovalForm, Message, SessionChoiceOption } from '../../../shared/protocol.ts';
@@ -51,20 +51,31 @@ function nativeStatusText(t: TFunc, s: string): string | undefined {
   return undefined;
 }
 
-/** Reasoning rows the user folded, by message id; kept outside the row so a folded one stays folded when the list
- *  renders it again (scrolling back, switching chats). */
-const foldedReasoning = new Set<string>();
+/** Explicit choices survive chat switches and scroll-window remounts. */
+const reasoningChoices = new Map<string, boolean>();
+
+function workflowToolCaption(t: TFunc, name: string, detail?: string | null): string | null {
+  const recognized = (value: unknown) => {
+    if (typeof value !== 'string') return null;
+    if (/^(?:(?:mcp__)?harness_team__)?workflow_result$/.test(value.trim())) return t('flow.submitReview');
+    if (/^(?:(?:mcp__)?harness_team__)?workflow_brief$/.test(value.trim())) return t('flow.submitBrief');
+    return null;
+  };
+  const direct = recognized(name);
+  if (direct || !detail?.startsWith('{')) return direct;
+  try { return recognized(JSON.parse(detail)?.tool_name); } catch { return null; }
+}
 
 export function ActivityItem({ message, sender, showAvatar }: { message: Message; sender?: AgentWithStatus; showAvatar?: boolean }) {
   const t = useT();
-  const { lang } = usePrefs();
+  const { lang, expandApiReasoning } = usePrefs();
   const noticeText = useNoticeText();
   const meta = message.meta?.type === 'activity' ? message.meta : null;
   const kind = meta?.activity ?? 'other';
   const nativeExtra = meta?.nativeStatus ? nativeStatusText(t, meta.nativeStatus) : undefined;
   const status = nativeExtra ? `${statusText(t, message.status)} · ${nativeExtra}` : statusText(t, message.status);
   const rawTitle = noticeText(meta?.label, meta?.title ?? message.body);
-  const title = kind === 'command' ? readableCommand(rawTitle) : rawTitle;
+  const title = kind === 'command' ? readableCommand(rawTitle) : workflowToolCaption(t, rawTitle) ?? rawTitle;
   const head = (
     <>
       <Icon name={ACTIVITY_ICON[kind]} size={14} className="activity-icon" />
@@ -80,18 +91,18 @@ export function ActivityItem({ message, sender, showAvatar }: { message: Message
       </span>
     </>
   );
-  // Reasoning is shown as returned, open until the user folds it; it is an activity row, so it is neither in the
-  // reply's copy nor in what other members are sent.
+  // These rows display only the thinking text or summary reported by the runtime.
   if (kind === 'reasoning' && meta?.detail) {
+    const open = reasoningChoices.get(message.id) ?? (meta.runtime !== 'chat' || expandApiReasoning);
     return (
       <div className={`activity activity-reasoning activity-${message.status}`} data-seq={message.seq} data-native-item={meta.nativeItemId}>
         {lead(showAvatar, sender)}
         <details
           className="activity-detail"
-          open={!foldedReasoning.has(message.id)}
+          open={open}
           onToggle={(e) => {
-            if (e.currentTarget.open) foldedReasoning.delete(message.id);
-            else foldedReasoning.add(message.id);
+            // Changes made by React itself (including a new default) are not per-row choices.
+            if (e.currentTarget.open !== open) reasoningChoices.set(message.id, e.currentTarget.open);
           }}
         >
           <summary className="activity-head">{head}</summary>
@@ -227,7 +238,9 @@ export function ApprovalCard({ message, sender, showAvatar }: { message: Message
         ? t('approval.chose', { decision: decisionLabel(t, meta.userDecision ?? 'deny', meta) })
         : t('approval.closed', { runtime: RUNTIME_NAME[meta.runtime] }) + (meta.decision ? ` (${meta.decision})` : '');
   }
-  const body = noticeText(meta?.label, meta?.title ?? message.body);
+  const nativeBody = noticeText(meta?.label, meta?.title ?? message.body);
+  const workflowTool = meta?.nativeMethod === 'session/request_permission' ? workflowToolCaption(t, nativeBody, meta.detail) : null;
+  const body = workflowTool ? t('flow.approveWorkflowTool', { operation: workflowTool }) : nativeBody;
   // Answered or closed: one line like a tool row; the details open on click.
   if (state !== 'pending') {
     const short = meta?.decidedBy === 'user' ? decisionLabel(t, meta.userDecision ?? 'deny', meta) : t(`approval.${state}`);
@@ -277,7 +290,7 @@ export function ApprovalCard({ message, sender, showAvatar }: { message: Message
         <Icon name="shield" size={14} />
         <span>{t('approval.title')}</span>
         <HelpTip
-          text={[t(chatTarget(meta) ? 'approval.help_chat' : 'approval.help'), ...options.map((d) => decisionHelp(t, d, meta))].join(' ')}
+          text={[t(chatTarget(meta) ? 'approval.help_chat' : 'approval.help'), ...options.map((d) => decisionHelp(t, d, meta))].join('\n')}
         />
         {sender && <span className="approval-who">@{sender.handle}</span>}
         <span className={`approval-state state-${state}`}>{t(`approval.${state}`)}</span>
@@ -288,7 +301,10 @@ export function ApprovalCard({ message, sender, showAvatar }: { message: Message
           <span className="approval-reason-label">{t('approval.reason')}</span> {meta.reason}
         </div>
       )}
-      {meta?.detail && <pre className="approval-detail">{localizeApprovalDetail(meta.detail, lang)}</pre>}
+      {meta?.detail && (workflowTool ? <details>
+        <summary>{t('flow.rawApprovalDetails')}</summary>
+        <pre className="approval-detail">{localizeApprovalDetail(meta.detail, lang)}</pre>
+      </details> : <pre className="approval-detail">{localizeApprovalDetail(meta.detail, lang)}</pre>)}
       {meta?.workspace && (
         <div className="approval-where" title={`${meta.runtime} · ${meta.nativeMethod} · ${meta.nativeRequestId}`}>
           {meta.workspace}
@@ -499,52 +515,69 @@ export function SessionChoiceCard({ message, sender }: { message: Message; sende
 }
 
 /** Turns cut off when the app quit or stopped: "continue" asks the members to go on. */
-export function ResumeCard({ message, agents }: { message: Message; agents: Record<string, AgentWithStatus> }) {
+export function ResumeCard({ message, agents, compact }: { message: Message; agents: Record<string, AgentWithStatus>; compact?: boolean }) {
   const { t } = usePrefs();
   const noticeText = useNoticeText();
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<'continue' | 'ignore' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const meta = message.meta?.type === 'notice' ? message.meta : null;
   const r = meta?.resume;
   if (!meta || !r) return null;
   const handles = r.agentIds.map((id) => `@${agents[id]?.handle ?? '?'}`).join(' ');
-  const done = r.state === 'sent';
-  const run = () => {
-    setBusy(true);
+  const details = noticeText(meta.notice, message.body);
+  if (r.state === 'sent' || r.state === 'ignored') {
+    return (
+      <div className="resume-compact" data-seq={message.seq} role="group" aria-label={t('resume.title')} title={details}>
+        {t('resume.title')} · {r.state === 'sent' ? t('resume.didContinue', { handles }) : t('resume.didIgnore', { handles })}
+      </div>
+    );
+  }
+  const run = (action: 'continue' | 'ignore') => {
+    setBusy(action);
     setError(null);
-    api.resumeTurn(message.id).then(
-      () => setBusy(false),
+    (action === 'continue' ? api.resumeTurn(message.id) : api.ignoreResume(message.id)).then(
+      () => setBusy(null),
       (e: unknown) => {
-        setBusy(false);
+        setBusy(null);
         setError(errorText(e));
       },
     );
   };
+  const content = (
+    <>
+      <div className="approval-body">{details}</div>
+      <div className="approval-actions">
+        <button type="button" className="primary" disabled={busy !== null} onClick={() => run('continue')}>
+          {busy === 'continue' ? t('approval.sending') : t('resume.continue')}
+        </button>
+        <button type="button" disabled={busy !== null} onClick={() => run('ignore')}>{t('resume.ignore')}</button>
+      </div>
+      {error && <div className="error-text" role="alert">{error}</div>}
+    </>
+  );
+  if (compact) {
+    return (
+      <details className="resume-compact" data-seq={message.seq}>
+        <summary>{t('resume.title')} · {handles}</summary>
+        <div className="resume-compact-content">{content}</div>
+      </details>
+    );
+  }
   return (
-    <div className={`approval quota-card${done ? ' approval-resolved' : ' approval-pending'}`} data-seq={message.seq} role="group" aria-label={t('resume.title')}>
+    <div className="approval approval-pending resume-card" data-seq={message.seq} role="group" aria-label={t('resume.title')}>
       <div className="approval-title">
         <Icon name="info" size={14} />
         <span>{t('resume.title')}</span>
         <span className="approval-who">{handles}</span>
-        {done && <span className="approval-state state-resolved">{t('choice.decided')}</span>}
       </div>
-      <div className="approval-body">{noticeText(meta.notice, message.body)}</div>
-      {done && <div className="approval-outcome">{t('resume.didContinue', { handles })}</div>}
-      {!done && (
-        <div className="approval-actions">
-          <button type="button" className="primary" disabled={busy} onClick={run}>
-            {busy ? t('approval.sending') : t('resume.continue')}
-          </button>
-        </div>
-      )}
-      {error && <div className="error-text">{error}</div>}
+      {content}
     </div>
   );
 }
 
 /**
- * A member stopped at its harness's plan limit: send the work to it again once the limit resets (a one-time scheduled
- * task), or hand it to another member of the chat.
+ * A member stopped at its harness's plan limit: retry now when the reset has passed, schedule a future retry,
+ * or hand it to another member of the chat.
  */
 export function QuotaCard({ message, sender, members }: { message: Message; sender?: AgentWithStatus; members: AgentWithStatus[] }) {
   const { t, locale } = usePrefs();
@@ -555,7 +588,17 @@ export function QuotaCard({ message, sender, members }: { message: Message; send
   const [to, setTo] = useState<string>('');
   const [busy, setBusy] = useState<'resend' | 'handoff' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [clock, setClock] = useState(Date.now);
+  const resetAt = q?.resetsAt ? Date.parse(q.resetsAt) : NaN;
+  useEffect(() => {
+    const delay = resetAt - Date.now();
+    if (q?.state !== 'pending' || !(delay > 0)) return;
+    const timer = setTimeout(() => setClock(Date.now()), Math.min(delay, 2_147_483_647));
+    return () => clearTimeout(timer);
+  }, [q?.state, resetAt, clock]);
   if (!meta || !q) return null;
+  const resetPassed = resetAt <= Date.now();
+  const workflow = 'workflow' in q && q.workflow === true;
   const target = others.find((m) => m.id === to) ?? others[0];
   const run = (kind: 'resend' | 'handoff') => {
     setBusy(kind);
@@ -569,23 +612,27 @@ export function QuotaCard({ message, sender, members }: { message: Message; send
     );
   };
   const done = q.state !== 'pending';
+  const isApi = sender?.runtimeKind === 'chat';
+  const title = t(isApi ? 'quota.apiTitle' : 'quota.title');
   const handedTo = q.toAgentId ? (members.find((m) => m.id === q.toAgentId)?.handle ?? '?') : null;
   return (
-    <div className={`approval quota-card${done ? ' approval-resolved' : ' approval-pending'}`} data-seq={message.seq} role="group" aria-label={t('quota.title')}>
+    <div className={`approval quota-card${done ? ' approval-resolved' : ' approval-pending'}`} data-seq={message.seq} role="group" aria-label={title}>
       <div className="approval-title">
         <Icon name="info" size={14} />
-        <span>{t('quota.title')}</span>
+        <span>{title}</span>
         {sender && <span className="approval-who">@{sender.handle}</span>}
         {done && <span className="approval-state state-resolved">{t('choice.decided')}</span>}
       </div>
       <div className="approval-body">{noticeText(meta.notice, message.body)}</div>
       {q.state === 'scheduled' && <div className="approval-outcome">{t('quota.didResend', { time: q.resetsAt ? resetTime(new Date(Date.parse(q.resetsAt) + 60_000).toISOString(), locale) : '?' })}</div>}
+      {q.state === 'resent' && <div className="approval-outcome">{t('quota.resent')}</div>}
       {q.state === 'handedOff' && <div className="approval-outcome">{t('quota.didHandoff', { handle: handedTo ?? '?' })}</div>}
-      {!done && (
+      {!done && workflow && <div className="approval-outcome">{t('quota.workflow')}</div>}
+      {!done && !workflow && (
         <div className="approval-actions">
-          <button type="button" className="primary" disabled={busy !== null} onClick={() => run('resend')}>
-            {busy === 'resend' ? t('approval.sending') : q.resetsAt ? t('quota.resendAt', { time: resetTime(q.resetsAt, locale) }) : t('quota.resend')}
-          </button>
+          {(!isApi || q.resetsAt) && <button type="button" className="primary" disabled={busy !== null} onClick={() => run('resend')}>
+            {busy === 'resend' ? t('approval.sending') : resetPassed ? t('quota.retryNow') : q.resetsAt ? t('quota.resendAt', { time: resetTime(q.resetsAt, locale) }) : t('quota.resend')}
+          </button>}
           {others.length > 0 && (
             <span className="quota-handoff">
               <select aria-label={t('quota.handoffTo')} value={target?.id ?? ''} disabled={busy !== null} onChange={(e) => setTo(e.target.value)}>
@@ -611,7 +658,7 @@ export function QuotaCard({ message, sender, members }: { message: Message; send
  * What a folded group still shows: its latest plan, the latest item and anything still running. Failures are counted
  * in the head.
  */
-/** Tool activity folds into a member's group; its reasoning stays open on its own row. */
+/** Tool activity folds into a member's group; reasoning keeps its own row. */
 export const foldsIntoGroup = (m: Message) => m.kind === 'activity' && !(m.meta?.type === 'activity' && m.meta.activity === 'reasoning');
 
 export const foldedActivities = (messages: Message[]) => {

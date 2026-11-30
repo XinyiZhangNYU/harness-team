@@ -20,7 +20,7 @@ export interface MenuItem {
  * Small context menu at a screen point (right-click, the "⋯" button, or the keyboard menu key / Shift+F10).
  * Closes on outside click, Escape, Tab, scroll, resize or window blur. Arrow keys move between items.
  */
-export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; label: string; onClose: () => void }) {
+export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; label: string; onClose: () => void; portalTarget?: HTMLElement }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: props.x, top: props.y });
   const onClose = useRef(props.onClose);
@@ -74,7 +74,7 @@ export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; la
     buttons[(i + step + buttons.length) % buttons.length]!.focus();
   }
 
-  // Drawn on <body>: a menu opened inside a sliding drawer must not be positioned or hidden with it.
+  // Keep a menu in its modal for accessibility. Menus in sliding drawers default to <body> to avoid clipping.
   return createPortal(
     <div
       ref={ref}
@@ -108,6 +108,6 @@ export function ContextMenu(props: { x: number; y: number; items: MenuItem[]; la
         </div>
       ))}
     </div>,
-    document.body,
+    props.portalTarget ?? document.body,
   );
 }

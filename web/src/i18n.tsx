@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { isPaletteId, PALETTE_VAR_NAMES, paletteVars, type PaletteId } from './themes.ts';
 import { isNotice, type Localized, renderNotice, type NoticeText } from '../../shared/notices.ts';
-import { isAgentAvatar, UI_USER_NAME_MAX, type UiPrefs } from '../../shared/protocol.ts';
+import { isAgentAvatar, UI_USER_NAME_MAX, type UiPrefs, type UiPrefsSnapshot } from '../../shared/protocol.ts';
+import { remoteHost } from './remote-host.ts';
 
 /**
  * UI language and theme (kept by the computer, the same in every window and on paired devices; localStorage holds a
@@ -57,15 +58,16 @@ const en = {
   'layout.hideMembers': 'Hide members',
   'members.defaultReply': 'Default responder',
   'members.defaultReplyHelp':
-    'A message without any @ goes to the default responders (all of them reply). With none set, it goes to the member that spoke last after your previous message; if nobody did, to the members your previous message went to. A message with an @ goes only to the members named. Members wake each other only with an @.',
+    'An @mention selects the recipients. Otherwise, all default responders receive the message. If none are set, the last member to speak since the previous user message receives it. If no member spoke, the previous recipients receive it. Members wake one another by @mention.',
 
   'sidebar.chats': 'Chats',
   'sidebar.newChat': 'New chat',
   'sidebar.noChats': 'No chats yet',
   'sidebar.ungrouped': 'Other',
   'sidebar.archived': 'Archived',
-  'sidebar.pinned': 'Pinned',
-  'sidebar.pending': '{n} awaiting your approval',
+  'sidebar.pending': '{n} need your attention',
+  'cp.modelRate': 'US$ per 1M tokens: {input} in / {output} out',
+  'cp.modelRateUnknown': 'Price unavailable',
   'sidebar.newInProject': 'New chat in {name}',
   'sidebar.usage': 'Usage',
   'sidebar.remote': 'Remote',
@@ -152,18 +154,41 @@ const en = {
   'usage.hitRate': 'Cache hit rate',
   'usage.hitRateShort': 'Hit rate',
   'usage.hitRateHint': 'Share of all input tokens read from the cache: cache read ÷ (input + cache read + cache write).',
+  'usage.hitRatePartial': 'Some turns have incomplete token counts. The rate is based on recorded input and cache counts.',
   'usage.byProject': 'By project',
   'usage.byModel': 'By model',
   'usage.byMember': 'By member',
   'usage.noProject': 'No project folder',
   'usage.unknownModel': 'Unknown model',
   'usage.deletedMember': 'Deleted member',
+  'usage.showAll': 'Show all usage',
   'usage.note':
-    'Counts only turns run by members in Harness Team, as Claude Code, Codex and Antigravity reported them. Use of the CLIs outside this app is not included. Turns that ended before the runtime reported usage are missing.',
+    'Usage covers member turns in Harness Team chats. Token counts come from the runtime or provider. Unreported counts appear as unknown.',
   'sidebar.settings': 'Settings',
   'room.pin': 'Pin',
   'room.unpin': 'Unpin',
   'room.rename': 'Rename…',
+  'chat.openWindow': 'Open in new window',
+  'share.title': 'Share chat…',
+  'share.details': 'Include tool calls and command output',
+  'share.images': 'Include images',
+  'share.save': 'Save as web page',
+  'share.expiry': 'Link expires in',
+  'share.day': '1 day',
+  'share.days': '{n} days',
+  'share.create': 'Create link',
+  'share.creating': 'Creating…',
+  'share.copy': 'Copy link',
+  'share.links': 'Shared links',
+  'share.expires': 'Expires {time}',
+  'share.count': '{n} messages',
+  'share.countSkipped': '{n} messages · {skipped} earlier left out',
+  'share.revoke': 'Revoke',
+  'share.revokeTitle': 'Revoke this link?',
+  'share.errRate': 'Too many shares for now. Try again later, or revoke old links.',
+  'share.errFull': 'The share server cannot store this now. Try again later.',
+  'share.errLarge': 'This chat is too large to share as a link.',
+  'share.errOffline': 'Cannot reach the share server.',
   'room.setProject': 'Set project…',
   'room.archive': 'Archive',
   'room.unarchive': 'Unarchive',
@@ -186,6 +211,8 @@ const en = {
 
   'project.title': 'Project folder',
   'project.none': 'No project',
+  'project.more': 'Project folder {n}',
+  'project.removeFolder': 'Remove this folder',
   'rename.title': 'Rename chat',
 
   'deleteRoom.title': 'Delete “{name}”?',
@@ -194,8 +221,10 @@ const en = {
   'chat.members': '{n} members',
   'chat.member': '1 member',
   'chat.queued': '{n} queued',
+  'chat.expandQueue': 'Expand pending messages',
+  'chat.collapseQueue': 'Collapse pending messages',
   'chat.relay': 'Relay',
-  'chat.relayHelp': "When a member's reply @mentions another member, it is passed to them automatically. That is one relay round. This limit sets how many rounds can follow one another before the room waits for your next message. Pause holds mentions between members in a queue until you resume; your own messages are always delivered.",
+  'chat.relayHelp': 'Forwarding a member’s @mention counts as one relay round. At the limit, relay waits for the next user message. Pausing queues member mentions for delivery in order when relay resumes. User messages follow normal delivery rules.',
   'chat.relayOff': 'Off',
   'chat.relayUnlimited': 'No limit',
   'chat.relayRounds': '{n} rounds',
@@ -207,10 +236,20 @@ const en = {
   'chat.paused': 'Relay is paused. Mentions between members are queued.',
   'chat.mock': 'This chat has mock members. They do not run a real model.',
   'chat.metered': 'Billed per token: {list}',
+  'codexUpdate.blocked': 'The Codex app {to} cannot install: Codex members are using {from}',
+  'codexUpdate.release': 'Release and update',
+  'codexUpdate.releasing': 'Releasing the Codex app once the Codex members’ current turns end',
+  'codexUpdate.released': 'Released. Open the Codex app to finish its update',
+  'codexUpdate.releasedLeft': 'Released, but {n} of its programs could not be ended. Open the Codex app to finish its update',
+  'codexUpdate.releasedUnverified': 'Released, but it could not be checked that all of its programs ended. Open the Codex app to finish its update',
+  'codexUpdate.resume': 'Keep using',
+  'codexUpdate.stale': 'The Codex app was updated. Open it once',
+  'update.copy': 'Copy the update command',
   'chat.noMembers': 'Add a member to get started.',
   'chat.addMember': 'Add member',
   'titlebar.menu': 'Menu',
   'chat.noMessages': 'Send a message, or @ a member.',
+  'chat.toLatest': 'Jump to latest',
 
   'composer.placeholder': 'Message #{room}',
   'composer.send': 'Send',
@@ -218,25 +257,326 @@ const en = {
   'composer.steerUnsupported': '{handles} cannot take a message mid-turn: queued for the next turn',
   'composer.everyone': 'Everyone',
   'composer.mentions': 'Mention a member',
-  'composer.commands': 'Commands of @{handle}',
+  'composer.slashCommands': 'Slash commands',
+  'composer.htCommands': 'HT commands',
+  'composer.commands': 'Harness commands for @{handle}',
   'composer.commandsDefault': 'To @{handle} ({model}). For another member, type @member first',
   'composer.commandHint': 'Commands go to one member: type @member first, then /',
   'composer.noCommand': '@{handle} has no command /{name}; it would be sent as a normal message',
-  'composer.compactAll': 'Compact the context of {who}',
-  'composer.allOnlyCompact': 'With @all only /compact runs; send other commands to one member at a time',
-  'composer.noCompact': 'No member of this chat has /compact',
-  'composer.compactAllTitle': 'Compact every member’s context?',
+  'composer.sharedCommands': 'Commands for all mentioned members',
+  'composer.noSharedCommands': 'No matching command is shared by these members.',
+  'composer.compactAllTitle': 'Compact the selected members’ context?',
   'composer.compactAllBilled': '{who} summarize through their model provider’s API. Billed requests: up to {n} (none for a member with nothing to compact).',
   'composer.compactAllConfirm': 'Compact',
   'composer.inSettings': 'Settings',
   'composer.skills': 'Skills',
   'composer.skillsLoading': 'Reading skills…',
   'composer.skillsRefresh': 'Refresh',
-  'composer.noSkills': 'No skills installed for this member',
-  'composer.skillsFailed': 'Could not read the skills',
+  'composer.skillsFailed': 'Could not read the skills: {reason}',
+  'composer.skillsUnreachable': 'the computer could not be reached',
   'attach.add': 'Attach files',
+  'voice.start': 'Voice input',
+  'voice.starting': 'Starting voice input…',
+  'voice.listening': 'Listening: the words appear as you speak. Click again or press Esc to stop; Enter or Send sends once the last words are in',
+  'voice.finishing': 'Getting the last words…',
+  'voice.limit': 'Voice input stopped at its 10-minute limit.',
+  'voice.lost': 'Voice input stopped: {why}',
+  'voice.edited': 'The draft was changed meanwhile, so voice input stopped; the rest of the words were not added.',
+  'voice.lostStart': 'Could not reach the computer; this voice input was not transcribed.',
+  'voice.lostUpload': 'The last of the recording did not reach the computer. What was recognized stays in the draft and is not sent.',
+  'voice.sendChanged': 'Attachments, quotes or recipients changed while the last words were coming, so the message was not sent. Check it and send again.',
+  'voice.notSentEdited': 'The draft was changed while the last words were coming, so the message was not sent and the last words were not added.',
+  'voice.notSentLeft': 'The chat was opened and left again while the last words were coming, so the message was not sent. The words are in the draft: check it and send again.',
+  'voice.empty': 'No speech was recognized.',
+  'voice.denied': 'Microphone access was denied. Allow the microphone for this site in your browser and try again.',
+  'voice.deniedDesktop': 'Microphone access was denied. Allow microphone access in Windows Settings → Privacy → Microphone, then try again.',
+  'voice.deniedIos': 'Microphone access was denied. In Safari, open Website Settings for this site and set Microphone to Ask or Allow, then try again.',
+  'voice.deniedIosApp': 'This Home Screen app could not get microphone permission. Close and reopen it, then tap the microphone again.',
+  'voice.noDevice': 'No microphone was found.',
+  'voice.failed': 'Recording failed: {why}',
   'quote.add': 'Quote',
+  'handoff.menu': 'Hand off',
+  'flow.title': 'Workflow',
+  'flow.templates': 'Workflow templates',
+  'flow.start': 'Start workflow',
+  'flow.proposal': 'Workflow proposal',
+  'flow.proposedBy': 'proposed by {who}',
+  'flow.proposalPending': 'Waiting for you',
+  'flow.finishDraftFirst': 'Finish the current edit or send before opening another proposal or handoff.',
+  'flow.waitOwner': 'User confirmation',
+  'flow.timedWaitOwner': 'User confirmation · continues after {minutes} min',
+  'flow.proposalStarted': 'Started',
+  'flow.originalProposal': 'Original proposal',
+  'flow.userConfirmed': 'Confirmed by you',
+  'flow.awaitingStart': 'Starting workflow… The submitted task is read-only.',
+  'flow.startUnconfirmed': 'Waiting to confirm whether the workflow started. The submitted task is read-only.',
+  'flow.checkStart': 'Check start result',
+  'flow.backToMessage': 'Back to message draft',
+  'queue.ordinaryDraftFirst': 'Return to the message composer to edit a copy. The message is still queued.',
+  'flow.proposalDismissed': 'Dismissed',
+  'flow.editTemplate': 'Edit template',
+  'flow.dismissProposal': 'Dismiss',
+  'flow.proposalTemplateMissing': 'The template of this proposal no longer exists',
+  'flow.task': 'Task description (optional)',
+  'flow.remove': 'Remove workflow',
+  'flow.draftRecovery': 'The workflow settings could not be restored. Choose a template and bind the members again.',
+  'flow.rebind': 'Choose a template',
+  'flow.configure': 'Customize template',
+  'flow.save': 'Save as template',
+  'flow.saved': 'Template saved',
+  'flow.command': 'Choose a workflow template',
+  'flow.manage': 'Workflows',
+  'flow.shortcutSetting': 'Show the workflow button in chats',
+  'flow.shortcutLabel': 'Choose a workflow',
+  'flow.startHint': 'Type /flow in a chat to choose a template.',
+  'flow.editor.new': 'New template',
+  'flow.editor.copy': 'Duplicate',
+  'flow.editor.copyName': 'Copy of {name}',
+  'flow.editor.edit': 'Edit template',
+  'flow.editor.check': 'Validate',
+  'flow.editor.valid': 'Template is valid',
+  'flow.editor.import': 'Import template',
+  'flow.editor.export': 'Export',
+  'flow.editor.badFile': 'Choose a Harness Team workflow JSON or YAML file.',
+  'flow.editor.tooLarge': 'Workflow files must be under 1 MB.',
+  'flow.editor.noTemplates': 'No templates',
+  'flow.editor.loading': 'Loading workflow templates…',
+  'flow.editor.outline': 'Steps',
+  'flow.editor.discardTitle': 'Discard your changes?',
+  'flow.editor.discard': 'Discard',
+  'flow.editor.keep': 'Keep editing',
+  'flow.outline.end': 'End',
+  'flow.outline.pass': 'Pass → {to}',
+  'flow.outline.allPass': 'All pass → {to}',
+  'flow.outline.anyFix': 'Needs fixes → {to}',
+  'flow.outline.next': '→ {to}',
+  'flow.outline.fix': 'Fix → {to}',
+  'flow.moveUp': 'Move up',
+  'flow.moveDown': 'Move down',
+  'flow.problem.name': 'Name the template.',
+  'flow.problem.limits': 'Repair rounds must be 1–10 and turns 1–50.',
+  'flow.problem.noSteps': 'Add at least one step.',
+  'flow.problem.roleName': 'Name every role.',
+  'flow.problem.roleUnused': 'No step uses the role “{role}”.',
+  'flow.problem.stepName': 'Name every step.',
+  'flow.problem.stepRole': 'Choose a role for “{step}”.',
+  'flow.problem.duplicateAuditRoles': 'Assign a different role to each audit branch in “{step}”.',
+  'flow.invalidAuditRoles': 'Each audit branch needs a different role. Edit the template in Settings → Workflows.',
+  'flow.problem.stepPrompt': '“{step}” has no instructions yet.',
+  'flow.routesUpdated': 'Routes updated',
+  'flow.undoRoutes': 'Undo route change',
+  'flow.startMoveBlocked': 'Moving this step would change the start and leave existing steps unreachable. Adjust their routes first.',
+  'flow.entryChanged': 'Start: {before} → {after}',
+  'flow.problems': 'Template issues',
+  'flow.problemCount': '{n} template issues',
+  'flow.problem.missingRoute': 'Check where “{step}” goes. Its destination no longer exists.',
+  'flow.problem.forwardLoop': '“{step}” is in a loop. Only a review’s repair route can loop.',
+  'flow.problem.unreachable': 'No route reaches “{step}”. Connect it from an earlier step.',
+  'flow.problem.missingVariable': '“{step}” uses the result of {source}, which is gone.',
+  'flow.problem.invalidVariable': '“{step}” has an unavailable variable. Remove it or choose another one.',
+  'flow.missingSource': 'a removed step',
+  'flow.connectAfter': 'Connect after “{step}”',
+  'flow.removeReference': 'Remove variable',
+  'flow.addToBranch': 'Add to “{branch}”',
+  'flow.addStepPosition': 'Where to add the step',
+  'flow.addAfterParallel': 'Add after the parallel block',
+  'flow.pendingNotice': '“{name}” needs you: {reason}',
+  'flow.openRun': 'Open run',
+  'flow.pendingTitle': '({n}) Action needed · Harness Team',
+  'flow.verdictNeeded': 'Needs your conclusion',
+  'flow.reviewReply': 'Reviewer’s reply',
+  'flow.submitReview': 'Submit review conclusion',
+  'flow.submitBrief': 'Submit review brief',
+  'flow.approveWorkflowTool': 'Allow this workflow action: {operation}?',
+  'flow.rawApprovalDetails': 'Raw request',
+  'flow.reviewReplyMissing': 'The reviewer replied without a formal conclusion. Review the reply and decide below.',
+  'flow.roles': 'Roles',
+  'flow.roleName': 'Role',
+  'flow.roleDefault': 'Role {n}',
+  'flow.roleInUse': 'This role is used by a step.',
+  'flow.removeRole': 'Remove role',
+  'flow.addRole': 'Add role',
+  'flow.selectRole': 'Select a role',
+  'flow.stepName': 'Step name',
+  'flow.kind.task': 'Agent task',
+  'flow.kind.review': 'Review',
+  'flow.kind.wait': 'Wait',
+  'flow.kind.parallel': 'Parallel branches',
+  'flow.branchDefault': 'Branch {n}',
+  'flow.branchName': 'Branch name',
+  'flow.removeBranch': 'Remove branch',
+  'flow.addBranch': 'Add branch',
+  'flow.removeStep': 'Remove step',
+  'flow.addStep': 'Add step',
+  'flow.edge.next': 'Next step',
+  'flow.edge.allPass': 'If all reviews pass',
+  'flow.edge.anyFix': 'If not all reviews pass',
+  'flow.edge.keepNext': 'Do not branch on the verdict',
+  'flow.edge.onPass': 'If passed',
+  'flow.edge.onNeedsFix': 'If fixes are needed',
+  'flow.endBranch': 'Finish this branch',
+  'flow.endWorkflow': 'Finish workflow',
+  'flow.endNeedsFix': 'End with fixes still needed',
+  'flow.waitNote': 'Waiting instructions',
+  'flow.hold.wait': 'This step is waiting for you.',
+  'flow.waitContinue': 'Continue workflow',
+  'flow.waitContinueEarly': 'Continue now',
+  'flow.waitMinutes': 'Minutes before continuing (leave blank for manual approval)',
+  'flow.waitScheduled': 'Waiting for confirmation · continues automatically in {remaining}',
+  'flow.waitPausedScheduled': 'Paused · deadline in {remaining}',
+  'flow.waitElapsed': 'Time reached. Continuing…',
+  'flow.waitPausedElapsed': 'Time reached. Continues when resumed.',
+  'flow.variableInsert': 'Insert variable',
+  'flow.variable.task': 'Original task',
+  'flow.variable.reply': 'Reply',
+  'flow.variable.summary': 'Review summary',
+  'flow.variable.findings': 'Findings',
+  'flow.variable.brief': 'Review brief',
+  'flow.variablePreview': 'Prompt preview',
+  'flow.variableNoTask': '[Task text]',
+  'flow.variableNoResult': '[No result yet]',
+  'flow.editor.nameNew': 'Untitled workflow',
+  'flow.parallelConflict': 'Parallel branches share a working folder. They may run one at a time.',
+  'flow.selectMember': 'Choose a member',
+  'flow.maxRounds': 'Repair and recheck limit',
+  'flow.maxTurns': 'Turn limit',
+  'flow.readOnlyRequired': 'Require read-only review',
+  'flow.reviewReadOnly': 'Read-only review',
+  'flow.reviewOrdinary': 'Ordinary review',
+  'flow.reviewMixed': 'Read-only on some steps',
+  'flow.progress': '{used}/{limit} turns · {round}/{roundLimit} repair rounds',
+  'flow.paused': 'Paused',
+  'flow.running': 'Running',
+  'flow.completed': 'Completed',
+  'flow.cancelled': 'Cancelled',
+  'flow.pending': 'Pending',
+  'flow.failed': 'Failed',
+  'flow.interrupted': 'Interrupted',
+  'flow.unknown': 'Outcome unknown',
+  'flow.executed': 'Execution ended',
+  'flow.pass': 'Mark passed',
+  'flow.needsFix': 'Mark needs fixes',
+  'flow.retry': 'Retry this step',
+  'flow.approve': 'Approve step',
+  'flow.cancel': 'Cancel workflow',
+  'flow.cancelConfirm': 'Cancel this workflow?',
+  'flow.cancelHint': 'Pending steps will be cancelled. A step already underway may still finish.',
+  'flow.result': 'Review conclusion',
+  'flow.step': 'Workflow step',
+  'flow.startedBy': 'Started by {name}',
+  'flow.cost': 'Estimated cost {value}',
+  'flow.templateName': 'Template name',
+  'flow.memberMissing': 'Member unavailable',
+  'flow.templateNotHere': '{name} (not offered in this chat)',
+  'flow.readOnlyUnavailable': 'Read-only unavailable',
+  'flow.otherReviewer': 'Already assigned to the other review',
+  'flow.distinctReviewers': 'Choose a different member for each review.',
+  'flow.readOnlyPreferred': 'Read-only when available',
+  'flow.reviewPermission': 'Review permission',
+  'flow.blind': 'Blind review',
+  'flow.blindUnavailable': 'Blind review unsupported',
+  'flow.limits': 'Up to {rounds} repair rounds · {turns} turns',
+  'flow.prompt': 'Step instructions',
+  'flow.confirmBefore': 'Require approval to start this step',
+  'flow.templatesFailed': 'Could not load workflow templates.',
+  'flow.deleteAction': 'Delete {name}',
+  'flow.deleteTitle': 'Delete “{name}”?',
+  'flow.deleteHint': 'This removes the template from every chat’s template list. Existing runs keep their definitions.',
+  'flow.restoreDefault': 'Restore default',
+  'flow.restoreTitle': 'Restore “{name}” to its default?',
+  'flow.scopeLabel': 'Offered in',
+  'flow.scopeAll': 'All chats',
+  'flow.scopeSome': 'Only these chats',
+  'flow.scopeCount': '{n} chats',
+  'flow.scopeNone': 'In no chat',
+  'flow.switchTemplate': 'Template',
+  'flow.accept': 'Mark step complete',
+  'flow.allowNext': 'Allow the next step',
+  'flow.allowMoreTurns': 'Allow more turns',
+  'flow.noLimitThisRun': 'No limit this time',
+  'flow.moreTurnsCount': 'Additional turns (1–50)',
+  'flow.moreTurnsSave': 'Allow turns',
+  'flow.moreTurnsHint': 'One turn applies to this step. Multiple turns are shared by all branches of this run.',
+  'flow.rebindTitle': 'Change member for {role}',
+  'flow.rebindMember': 'New member',
+  'flow.rebindSave': 'Change member',
+  'flow.rebindHint': 'Pending and queued steps and retries go to the new member. A turn already running stays with its current member.',
+  'flow.rebindNone': 'There is no other member in this chat.',
+  'flow.hold.approval': 'This step is waiting for your approval.',
+  'flow.hold.roundLimit': 'The repair round limit was reached.',
+  'flow.hold.turnLimit': 'The turn limit was reached.',
+  'flow.hold.outcome': 'The step failed, was interrupted, or its outcome is unknown. Check the work before continuing.',
+  'flow.hold.noVerdict': 'No formal review conclusion was submitted.',
+  'flow.hold.blocked': 'The reviewer reported a blocker.',
+  'flow.hold.needsFix': 'The review found issues and no repair step is configured.',
+  'flow.hold.dispute': 'Review disputes need your decision.',
+  'flow.hold.member': 'The assigned member is no longer available in this chat.',
+  'flow.hold.user': 'You paused this workflow.',
+  'flow.verdict.pass': 'Passed',
+  'flow.verdict.needs_fix': 'Needs fixes',
+  'flow.verdict.blocked': 'Blocked',
+  'common.advanced': 'Advanced',
+  'flow.blockedBy': '{who} reported a blocker',
+  'flow.changeReviewer': 'Change reviewer',
+  'flow.awaitingApproval': 'Waiting for your approval',
+  'flow.awaitingConfirmation': 'Waiting for your confirmation',
+  'flow.finishingAfterPause': 'In progress · this step will finish',
+  'flow.turnProgress': '{used}/{limit} turns',
+  'flow.turnsOnly': 'Up to {turns} turns',
+  'flow.inheritedBinding': 'From last run',
+  'flow.stepKey': 'Step key',
+  'flow.autoMaterials': 'Automatically receives',
+  'flow.branchMaterial': '{branch} · branch results',
+  'flow.redirected': 'Routes changed after removing {step}',
+  'flow.removedStep': 'Removed {step}',
+  'flow.routeChange': '{step} · {edge}: {before} → {after}',
+  'flow.undoRemoval': 'Undo removal',
+  'flow.exportStarted': 'Downloading {file}',
+  'flow.decidedByUser': 'User decision',
+  'flow.decidedByAgent': 'Reviewer conclusion',
+  'flow.brief': 'Review brief',
+  'flow.brief.scope': 'Scope',
+  'flow.brief.design': 'Design references',
+  'flow.brief.verify': 'How to verify',
+  'flow.brief.intent': 'Implementation notes',
+  'flow.brief.gaps': 'Unverified or incomplete',
+  'flow.brief.responses': 'Responses to findings',
+  'flow.stance.fixed': 'Fixed',
+  'flow.stance.disputed': 'Disagreed',
+  'flow.stance.partial': 'Partially fixed',
+  'flow.dispute.title': 'Dispute decisions',
+  'flow.dispute.fixer': 'Fixer',
+  'flow.dispute.reviewer': 'Reviewer',
+  'flow.dispute.fix': 'Fix as reviewed',
+  'flow.dispute.skip': 'Do not fix',
+  'flow.dispute.submit': 'Submit decisions',
+  'flow.dispute.unfinished': 'Objections recorded before the review stopped',
+  'flow.suggestions': 'Design suggestions',
+  'flow.adopt': 'Adopt and fix',
+  'flow.adopted': 'Adopted',
+  'flow.skipped': 'Skipped',
+  'flow.attempt': 'Repair round {round} · attempt {attempt}',
+  'flow.initialAttempt': 'Initial pass · attempt {attempt}',
+  'handoff.to': 'Hand off to @{handle}',
+  'handoff.reviewBy': 'Ask @{handle} to review',
+  'handoff.review': 'Review',
+  'handoff.readOnly': 'Read-only review',
+  'handoff.reviewPending': 'Review',
+  'handoff.remove': 'Remove handoff',
+  'handoff.sourceAction': 'Source turn',
+  'handoff.waitOption': 'Wait for @{handle}',
+  'handoff.stopOption': 'Stop @{handle} first',
+  'handoff.previewBusy': 'The final reply and changes will be added when the source turn ends.',
+  'handoff.fromWorkspace': 'Source folder',
+  'handoff.toWorkspace': 'Recipient folder',
+  'handoff.targetMissing': 'The recipient is no longer available in this chat.',
+  'handoff.refresh': 'Refresh preview',
+  'handoff.waiting': 'Waiting for the source turn to end.',
+  'handoff.waitingStop': 'Waiting for the source turn to stop.',
+  'handoff.confirm': 'The source turn’s outcome is unknown. Check its work before sending.',
+  'handoff.release': 'Send anyway',
   'quote.n': 'Quote {n}',
+  'quote.browserN': 'Page note {n}',
   'quote.note': 'Add a note',
   'quote.text': 'Quoted text',
   'quote.list': 'Quotes',
@@ -249,6 +589,11 @@ const en = {
   'attach.remove': 'Remove {name}',
   'attach.open': 'View {name}',
   'attach.uploading': 'Uploading…',
+  'attach.checking': 'Checking attachment…',
+  'attach.interruptedName': 'Unfinished upload',
+  'attach.reattach': 'Attachment unavailable. Remove it and attach the file again.',
+  'attach.claimed': 'Another task already uses this attachment. Remove it and attach the file again.',
+  'attach.checkFailed': 'Could not check attachments. Try sending again.',
   'attach.failed': 'Upload failed',
   'attach.empty': 'Empty file',
   'attach.tooLarge': 'Larger than {mb} MB',
@@ -259,7 +604,7 @@ const en = {
   'attach.failedOpen': 'Could not open',
   'attach.revealedInstead': 'Shown in folder (not opened directly)',
   'attach.filesHelp':
-    'Images go to the members with your message. Other files are not sent: members get the file path and read it with their own tools, which may ask for your permission.',
+    'Images accompany the message. Members receive paths to other attachments. Reading a file through a tool may require approval.',
   'attach.tooMany': 'Up to {n} attachments per message',
   'attach.drop': 'Drop files to attach',
   'attach.notReady': 'Wait for uploads to finish, or remove the ones that failed',
@@ -274,6 +619,7 @@ const en = {
   'msg.withdraw': 'Withdraw',
   'msg.withdrawEdit': 'Edit',
   'msg.cancelQueued': 'Cancel queued',
+  'msg.editQueuedCopy': 'Cancel queued delivery and edit a copy',
   'msg.withdrawn': 'You withdrew a message',
   'msg.copied': 'Copied',
   'msg.interrupted': 'Interrupted',
@@ -326,31 +672,37 @@ const en = {
   'activity.showLess': 'Show less',
 
   'approval.title': 'Permission request',
-  'approval.help': 'The request comes from Claude Code or Codex itself, and your answer goes straight back to it.',
-  'approval.help_allow': 'Allow once lets only this request through.',
-  'approval.help_allow_session': 'Allow for this session stops asking for similar requests in this member’s current session (Claude Code or Codex decides what counts as similar).',
-  'approval.help_deny': 'Deny tells the member no, and it can try another way.',
-  'approval.help_chat': 'Harness Team runs this member’s tools itself and runs nothing before you answer.',
-  'approval.help_allow_session_command': 'Allow this command for the session: the exact same command runs without asking until /clear, a change of permission mode or model, or an app restart.',
-  'approval.help_allow_session_file': 'Allow this file for the session: later changes to this file are not asked about until /clear, a change of permission mode or model, or an app restart.',
-  'approval.help_allow_session_site': 'Allow this website for the session: later pages from the same site are fetched without asking until /clear, a change of permission mode or model, or an app restart.',
-  'approval.help_allow_prefix': 'Allow commands starting with the shown words for the session: a command that also chains others (; && | > and the like) is still asked about.',
-  'approval.help_allow_all_edits': 'Allow all file changes for the session: file writes in the project folder stop asking, like “Auto-accept edits”; commands still ask.',
+  'approval.help': 'The member’s runtime issues the request and receives the decision.',
+  'approval.help_allow': 'Allow once approves only this request.',
+  'approval.help_allow_session': 'Session approval covers matching requests in this member’s current session. The runtime defines the match.',
+  'approval.help_deny': 'Deny rejects this request. The member may try another action.',
+  'approval.help_chat': 'Harness Team requires approval before executing this action.',
+  'approval.help_allow_session_command': 'Session approval covers this exact command. It expires on /clear, a permission mode or model change, or an app restart.',
+  'approval.help_allow_session_file': 'Session approval covers further edits to this file. It expires on /clear, a permission mode or model change, or an app restart.',
+  'approval.help_allow_session_site': 'Session approval covers fetching pages from this site. It expires on /clear, a permission mode or model change, or an app restart.',
+  'approval.help_allow_prefix': 'Prefix approval covers commands beginning with the specified prefix for this session. Chained commands, pipes and redirections still require approval.',
+  'approval.help_allow_all_edits': 'Approving all edits covers file writes in project folders for this session. Commands still require approval.',
   'approval.pending': 'Waiting for you',
   'approval.reason': 'Reason:',
   'choice.title': 'Session can’t be continued',
   'choice.waiting': 'Messages waiting',
   'choice.decided': 'Decided',
   'quota.title': 'Plan limit reached',
+  'quota.apiTitle': 'API member quota reached',
+  'quota.workflow': 'Use the workflow card to retry or handle this step.',
   'quota.resend': 'Send again after the reset',
   'quota.resendAt': 'Send again after the reset ({time})',
+  'quota.retryNow': 'Retry now',
   'quota.handoffTo': 'Hand off to',
   'quota.handoff': 'Hand off to @{handle}',
   'quota.didResend': 'Scheduled to send again at {time}',
+  'quota.resent': 'Retry requested',
   'quota.didHandoff': 'Handed off to @{handle}',
   'resume.title': 'Turn interrupted',
   'resume.continue': 'Continue',
+  'resume.ignore': 'Ignore',
   'resume.didContinue': 'Asked {handles} to continue',
+  'resume.didIgnore': 'Ignored the prompt for {handles}',
   'choice.restore': 'Restore conversation',
   'choice.retry': 'Retry',
   'choice.new': 'Start new session',
@@ -375,11 +727,11 @@ const en = {
   'approval.allow_session_scope': 'Allow {scope} for this session',
   'approval.allow_always': 'Always allow',
   'approval.allow_always_scope': 'Always allow {scope}',
-  'approval.help_allow_always': 'Always allow: the same request is allowed from now on, in every chat and after a restart, until you remove it under Settings → Browser.',
+  'approval.help_allow_always': 'Always allow applies to matching requests in every chat and persists across restarts.',
   'approval.allow_session_command': 'Allow this command for this session',
   'approval.allow_session_file': 'Allow this file for this session',
   'approval.allow_session_site': 'Allow this website for this session',
-  'approval.help_allow_session_browser': 'Allow this website for the session: opening its pages, clicking and typing on them no longer ask until /clear, a change of permission mode or model, or an app restart.',
+  'approval.help_allow_session_browser': 'Session approval covers opening pages, clicking and typing on this site. It expires on /clear, a permission mode or model change, or an app restart.',
   'approval.allow_prefix': 'Allow “{prefix} …” for this session',
   'approval.allow_all_edits': 'Allow all file changes for this session',
   'approval.deny': 'Deny',
@@ -406,10 +758,6 @@ const en = {
   'members.title': 'Members',
   'members.add': 'Add',
   'members.added': 'Added @{handle}',
-  'members.none': 'No members yet',
-  'members.runtimes': 'Runtimes',
-  'members.ready': 'Ready',
-  'members.notFound': 'Not found',
   'members.stop': 'Stop',
   'members.cancelWait': 'Cancel',
   'members.details': 'Details…',
@@ -419,7 +767,10 @@ const en = {
   'members.pending': 'pending',
   'context.label': 'Context',
   'context.tokens': '{used} / {max} tokens',
+  'context.estimatedTokens': 'Estimated: {used} / {max} tokens',
   'context.compactAt': 'Auto-compacts at {n}',
+  'context.estimatedCompactAt': 'Estimated auto-compact threshold: {n} tokens',
+  'context.configuredCompactAt': 'Configured auto-compact threshold: {n} tokens',
   'members.mismatch': 'mismatch',
   'members.risky': 'no approvals',
 
@@ -441,7 +792,6 @@ const en = {
   'add.name': 'Name',
   'add.sameName': 'A member named “{name}” already exists.',
   'add.workspace': 'Working folder',
-  'add.more': 'More settings',
   'add.worktree': 'Use a separate Git worktree',
   'add.chrome': 'Enable Claude in Chrome',
   'add.htBrowser': 'Use the Harness Team browser',
@@ -450,9 +800,8 @@ const en = {
   'add.kimiBrowser.no_extension': 'Kimi Browser Extension is not connected in Chrome or Edge',
   'add.kimiBrowser.not_running': 'The local Kimi Browser Extension service is not running',
   'add.kimiBrowser.not_installed': 'Kimi Browser Extension is not installed in Kimi',
-  'add.worktreeHelp': 'Creates a Git worktree for this member next to the repository: its own folder on a new branch ht/<handle>. Several members can then change code at the same time without overwriting each other. Merging the branch back is up to you.',
+  'add.worktreeHelp': 'Creates a separate working copy beside the repository on branch ht/<handle> for parallel work. The user controls when to merge the branch.',
   'add.handle': '@ name',
-  'add.handleAuto': 'Generated from the name',
   'add.submit': 'Add member',
   'add.busy': 'Adding…',
   'add.join': 'Add to chat',
@@ -469,45 +818,55 @@ const en = {
   'model.model': 'Model',
   'model.effort': 'Effort',
   'speed.label': 'Speed',
+  'context.window': 'Context window',
+  'context.autoCompact': 'Auto-compact at',
+  'context.compactWindow': 'Auto-compact window',
+  'context.compactPercent': 'Auto-compact at (% of window)',
+  'context.tier': 'Context tier',
+  'context.tierStandard': 'Standard',
+  'context.tierLong': 'Long context',
   'speed.standard': 'Standard',
   'speed.fast': 'Fast',
   'speed.ultrafast': 'Ultrafast',
   'speed.credits': 'usage credits',
   'perm.label': 'Permission mode',
-  'perm.help': 'Passed to {runtime} itself, so approvals still come only from its own requests. A change applies from the next turn, in the same session.',
-  'permHelp.follow': 'Nothing is passed: the member uses your own {runtime} settings.',
-  'permHelp.manual': 'File edits and commands each ask for approval in the chat.',
-  'permHelp.acceptEdits': 'File edits go through without asking; commands still ask in the chat.',
-  'permHelp.plan': 'Plans without changing files; when it wants to start, an approval appears in the chat. Each new turn starts in plan mode again.',
-  'permHelp.auto': 'Claude decides when to ask you. Your account must have auto mode; otherwise the message is not sent.',
-  'permHelp.read-only': 'Can read but not change files; asks you in the chat when it needs more.',
-  'permHelp.workspace-write': 'Can change files in the working folder; asks you in the chat when it needs more.',
-  'permHelp.untrusted': 'Most commands ask you in the chat first.',
-  'permHelp.dontAsk': 'Nothing asks you: tool calls not allowed in your Claude Code rules are refused.',
-  'permHelp.bypassPermissions': 'Nothing asks you: every tool call runs, including commands and edits outside the working folder.',
-  'permHelp.auto-review': 'Can change files in the working folder; when it needs more, Codex’s own reviewer decides instead of you.',
-  'permHelp.full-access': 'No sandbox and nothing asks you: commands can change anything this computer’s user can.',
-  'permHelp.antigravity.default': 'Edits and commands ask in the chat, per your Antigravity permission settings.',
-  'permHelp.antigravity.accept-edits': 'File edits in the working folder go through without asking.',
-  'permHelp.antigravity.auto': 'Antigravity’s Auto mode: edits and commands it considers safe go through; irreversible actions ask in the chat.',
-  'permHelp.antigravity.skip-permissions': 'Nothing asks you: Antigravity approves every tool permission request by itself.',
-  'permHelp.opencode.build': 'OpenCode’s Build mode: tools run as your OpenCode permission rules say.',
-  'permHelp.opencode.plan': 'OpenCode’s Plan mode: it plans, and changes are limited by OpenCode’s own rules.',
-  'permHelp.cursor.agent': 'Cursor’s Agent mode: tools that need confirmation ask in the chat.',
-  'permHelp.cursor.plan': 'Cursor’s Plan mode: it plans without changing files; starting on the plan needs your approval in the chat.',
-  'permHelp.cursor.ask': 'Cursor’s Ask mode: it answers questions and does not change files.',
-  'permHelp.kimi.default': 'Kimi’s default mode: file edits and commands each ask for approval in the chat.',
-  'permHelp.kimi.plan': 'Kimi’s Plan mode: it plans without changing files; starting on the plan needs your approval in the chat.',
-  'permHelp.kimi.auto': 'Kimi’s Auto mode: Kimi approves what it considers safe by itself; the rest asks in the chat.',
-  'permHelp.kimi.yolo': 'Nothing asks you: Kimi approves every tool call by itself.',
-  'permHelp.copilot.agent': 'Copilot’s Agent mode: tools, paths and URLs that need approval ask in the chat.',
-  'permHelp.copilot.plan': 'Copilot’s Plan mode: it works out a plan before making changes; tools still ask in the chat.',
-  'permHelp.copilot.autopilot': 'Nothing asks you: Copilot turns on allow-all and runs until the task is done.',
-  'permHelp.chat.read-only': 'No file writes or commands; reads the project only when project tools are on.',
-  'permHelp.chat.manual': 'Each file write and each command asks for approval in the chat.',
-  'permHelp.chat.acceptEdits': 'File writes inside the project go through; each command asks in the chat.',
-  'permHelp.chat.full-access': 'Nothing asks you, and commands have no sandbox: they can change anything this computer’s user can.',
-  'perm.chatHelp': 'Harness Team runs the tools and asks for the approvals itself; writes and commands need the chat’s project folder. A change applies from the next turn.',
+  'perm.nativeControls': 'Your {runtime} settings determine when approval is required.',
+  'perm.help': '{runtime} enforces the mode and issues approval requests. Changes apply on the next turn of this session.',
+  'permHelp.follow': 'Uses the local {runtime} permission settings.',
+  'permHelp.default': 'Uses the default permission rules for {runtime}.',
+  'permHelp.manual': 'Each file edit and command requires approval in chat.',
+  'permHelp.acceptEdits': 'File edits are approved automatically. Commands require approval in chat.',
+  'permHelp.plan': 'Each turn starts in plan mode. Planning leaves files unchanged. Starting the plan requires approval in chat.',
+  'permHelp.auto': 'Claude determines which actions require user approval. Delivery requires an account with auto mode enabled.',
+  'permHelp.read-only': 'File access is read-only. Additional permissions require approval in chat.',
+  'permHelp.workspace-write': 'Allows file changes in the workspace. Additional permissions require approval in chat.',
+  'permHelp.untrusted': 'Most commands require prior approval in chat.',
+  'permHelp.dontAsk': 'Only tool calls allowed by Claude Code rules can run. Other calls are denied without prompting.',
+  'permHelp.bypassPermissions': 'Tool calls run without approval, including commands and edits outside the workspace.',
+  'permHelp.auto-review': 'Allows workspace file changes. The Codex reviewer decides requests for additional permissions.',
+  'permHelp.full-access': 'Commands run with the current OS user’s permissions, without a sandbox or approval prompts.',
+  'permHelp.antigravity.default': 'Antigravity permission settings determine which edits and commands require approval in chat.',
+  'permHelp.antigravity.accept-edits': 'File edits within the workspace are approved automatically.',
+  'permHelp.antigravity.auto': 'Antigravity automatically approves edits and commands it classifies as safe. Irreversible actions require approval in chat.',
+  'permHelp.antigravity.plan': 'Uses Antigravity’s planning mode and its native approval rules.',
+  'permHelp.antigravity.skip-permissions': 'Antigravity automatically approves all tool permission requests.',
+  'permHelp.opencode.build': 'Tools run under OpenCode’s permission rules.',
+  'permHelp.opencode.plan': 'Used for planning. OpenCode’s permission rules limit which changes can be made.',
+  'permHelp.cursor.agent': 'Tool calls that require confirmation are submitted for approval in chat.',
+  'permHelp.cursor.plan': 'Planning leaves files unchanged. Starting the plan requires approval in chat.',
+  'permHelp.cursor.ask': 'Answers questions without modifying files.',
+  'permHelp.kimi.default': 'Each file edit and command requires approval in chat.',
+  'permHelp.kimi.plan': 'Planning leaves files unchanged. Starting the plan requires approval in chat.',
+  'permHelp.kimi.auto': 'Kimi automatically approves actions it classifies as safe. Other actions require approval in chat.',
+  'permHelp.kimi.yolo': 'Kimi automatically approves all tool calls.',
+  'permHelp.copilot.agent': 'Tools, paths and URLs that require permission are submitted for approval in chat.',
+  'permHelp.copilot.plan': 'Copilot plans before making changes. Tool calls that require permission still need approval in chat.',
+  'permHelp.copilot.autopilot': 'Copilot enables allow-all and runs until the task is complete without prompting for approval.',
+  'permHelp.chat.read-only': 'Enabling project tools permits read-only access to project files. File writes and commands are disabled.',
+  'permHelp.chat.manual': 'Each file write and command requires approval in chat.',
+  'permHelp.chat.acceptEdits': 'File writes in project folders are approved automatically. Each command requires approval in chat.',
+  'permHelp.chat.full-access': 'Commands run with the current OS user’s permissions, without a sandbox or approval prompts.',
+  'perm.chatHelp': 'Harness Team runs the tools and requests approval in chat. File writes and commands require a project folder for the chat. Changes apply on the next turn.',
   'perm.running': 'Permissions in effect',
   'perm.menu': 'Permission mode',
   'permRisk.title': 'Turn off approvals for {handle}?',
@@ -516,17 +875,17 @@ const en = {
   'permRisk.keep': 'Keep approvals',
   'permRisk.enable': 'Turn off approvals',
   'model.loading': 'Loading models…',
+  'model.noEffort': 'No effort options for this model',
   'model.error': 'Couldn’t load models: {error}',
   'model.pinned': 'Pinned versions',
   'model.notListed': '{model} (not listed)',
   'model.unsupported': '{value} (not supported)',
-  'model.opencodeHosted': 'hosted by OpenCode',
 
   'agent.save': 'Save',
   'agent.saved': 'Saved.',
   'collab.label': 'Collaboration mode',
   'collab.help':
-    'Restricted: only you wake Antigravity with an @mention; what it says does not wake other members, and Team MCP is read-only. Full: it takes part in auto-relay and Team MCP like other members. In both modes native permission requests need your approval.',
+    'In restricted mode, only an explicit user @mention wakes Antigravity. Its replies do not trigger relay, and Team MCP is read-only. Full mode enables member relay and Team MCP collaboration. Both modes require user approval for native permission requests.',
   'collab.restricted': 'Restricted',
   'collab.full': 'Full collaboration',
   'collab.riskTitle': 'Enable full collaboration mode?',
@@ -603,7 +962,6 @@ const en = {
   'sched.minInterval': 'The interval must be at least {n} minutes',
   'sched.fromTask': 'Sent by a scheduled task',
 
-  'ws.path': 'Folder path',
   'ws.browse': 'Browse…',
   'ws.recent': 'Recent',
   'ws.hide': 'Hide',
@@ -636,8 +994,9 @@ const en = {
   'diff.summary': 'Changed {n} file(s)',
   'diff.title': 'Changed files',
   'diff.titleBy': 'Files changed by @{handle} in this turn',
-  'diff.note': 'As reported by the runtime\'s edit tool. Changes made by shell commands are not listed; check git status in the workspace for the full picture.',
-  'diff.noteClaude': 'Claude Code reports the replaced text (−) and the new text (+) without line numbers. Changes made by shell commands are not listed; check git status in the workspace for the full picture.',
+  'diff.titleGit': 'Uncommitted changes in @{handle}’s folder',
+  'diff.note': 'Lists changes reported by the edit tool. Run git status in the workspace to check for other changes, including those made by shell commands.',
+  'diff.noteClaude': 'Claude Code reports replaced (−) and replacement (+) text without line numbers. Use git status in the workspace to check for changes made by shell commands.',
   'diff.kind_add': 'Added',
   'diff.kind_update': 'Modified',
   'diff.kind_edit': 'Edited',
@@ -658,8 +1017,30 @@ const en = {
   'settings.notifyApprovals': 'Notify me about permission requests',
   'settings.power': 'Sleep',
   'settings.browser': 'Browser',
-  'settings.browserNone': 'Not available',
+  'settings.relay': 'Relay',
+  'settings.relayQueue': 'Queue',
+  'settings.relaySteer': 'Add to turn',
   'settings.browserWhich': 'HT browser',
+  'settings.browserEmbedded': 'Built-in browser',
+  'terminal.title': 'Terminal',
+  'terminal.shell': 'Terminal shell',
+  'terminal.memberShell': 'Command shell',
+  'terminal.memberShellFollows': 'Follows the global terminal shell when configured',
+  'terminal.memberShellFollowsBash': 'Follows the global terminal shell for Git Bash. Otherwise uses the runtime default.',
+  'terminal.memberShellOwn': 'Uses the runtime’s own shell',
+  'terminal.shellUnavailable': 'Unavailable on this computer',
+  'terminal.tabs': 'Terminal tabs',
+  'terminal.new': 'New terminal',
+  'terminal.hide': 'Hide terminal',
+  'terminal.dockRight': 'Move terminal to the right',
+  'terminal.dockBottom': 'Move terminal to the bottom',
+  'terminal.closeTab': 'Close terminal tab: {name}',
+  'terminal.userTab': 'You',
+  'terminal.agentTab': 'Member',
+  'terminal.exited': 'Exited ({n})',
+  'terminal.syncLost': 'Some terminal output was missed. Retry to reload it.',
+  'settings.browserExternal': 'System browser',
+  'settings.browserNeedsExtension': 'The built-in browser is active until you install the Playwright extension in a Chrome or Edge profile.',
   'settings.browserNotInstalled': '{name} is not installed on this computer',
   'settings.browserTools': 'Browser tools',
   'settings.browserUpload': 'Upload files',
@@ -682,6 +1063,15 @@ const en = {
   'settings.openAtLogin': 'Open Harness Team when you sign in',
   'settings.window': 'Window',
   'settings.closeToTray': 'Minimize to the tray when the window is closed',
+  'settings.voice': 'Voice input',
+  'settings.voiceAbsent': 'Not installed',
+  'settings.voiceDownload': 'Download ({size})',
+  'settings.voiceDownloading': 'Downloading… {pct}%',
+  'settings.voiceReady': 'Installed: {model}',
+  'settings.voiceRemove': 'Remove',
+  'settings.voiceUnsupported': 'Not available on this system yet.',
+  'settings.voiceHelp':
+    'Enables dictation next to Send. The connected computer uses {model} to transcribe speech into the draft. Audio is neither stored nor uploaded to a cloud service. The model requires a one-time download of about {size}.\n\nSpeech model by FunASR / FunAudioLLM (Alibaba Group), licensed under {license}. Pause detection uses Silero VAD (Silero Team, MIT License).',
   'settings.notifyBlocked': 'Blocked by the system. Allow notifications for Harness Team to turn this on.',
   'settings.notifyUnsupported': 'Not supported here.',
   'settings.profile': 'Profile',
@@ -702,8 +1092,16 @@ const en = {
   'notify.docTitle': '({n}) Approval needed · Harness Team',
 
   'cp.providers': 'Model providers',
+  'cp.apiReasoning': 'API member thinking and summaries',
+  'cp.reasoningExpanded': 'Expanded by default',
+  'cp.reasoningCollapsed': 'Collapsed by default',
   'cp.addProvider': 'Add provider',
   'cp.custom': 'Custom',
+  'cp.bailianTitle': 'Token Plan is not supported',
+  'cp.bailianBody':
+    'Harness Team takes only pay-as-you-go API keys for Alibaba Cloud Bailian. Token Plan and Coding Plan keys are refused: by their terms, a subscription key may only be used interactively in the coding tools Alibaba lists, not by other applications, automation or scheduled calls, and breaking this may get the key banned.',
+  'cp.bailianTerms': 'Bailian Token Plan permissions and usage',
+  'cp.bailianGo': 'Add with a pay-as-you-go key',
   'cp.notFound': 'Not found',
   'cp.legacy': 'Needs format and key again',
   'cp.keyApp': 'Key ••••{hint}',
@@ -718,7 +1116,7 @@ const en = {
   'cp.vertexLocation': 'Location',
   'cp.key_app': 'Stored encrypted in the app',
   'cp.keyHelp':
-    'This is an API key from the provider itself. API members that use it are billed per token by that provider, to you; no membership plan is used.\n\nStored encrypted in the app: encrypted with the system key store (Windows DPAPI / macOS Keychain) and kept in the "secrets" folder of the app data folder on this computer. It is never uploaded and never goes into a Git repository.\nEnvironment variable: only the variable name is kept; you set the key in your system yourself.\n\nCheck connection only reads the model list and is not billed. Test… on a model sends one billed message, after asking you.',
+    'API usage is billed under the provider’s API terms, separately from subscription allowances.\n\nStored keys are encrypted with the system key store and saved in the local secrets folder. For environment variables, only the variable name is stored.\n\nCheck connection reads the model list without an inference charge. Test… sends one model request after confirmation and may incur a charge.',
   'cp.key_env': 'Environment variable',
   'cp.key_none': 'No key needed',
   'cp.keyAppUnavailable': 'Only the desktop app can store keys encrypted',
@@ -731,6 +1129,8 @@ const en = {
   'cp.checkFailed': 'Failed',
   'cp.modelId': 'Model ID',
   'cp.fromList': 'More from the provider ({n})',
+  'cp.searchModels': 'Search by model ID',
+  'cp.searchModelsEmpty': 'No matching models',
   'cp.fromPreset': 'More from the preset ({n})',
   'cp.deleteProvider': 'Delete provider…',
   'cp.deleteProviderTitle': 'Delete “{name}”?',
@@ -749,6 +1149,7 @@ const en = {
   'cp.reasoningMapping': 'Reasoning mapping (JSON)',
   'cp.speeds': 'Speeds',
   'cp.speedMapping': 'Speed mapping (JSON)',
+  'cp.proMapping': 'Pro reasoning mapping (JSON)',
   'cp.extraBody': 'Extra body (JSON)',
   'cp.extraHeaders': 'Extra headers (JSON)',
   'cp.price': 'Price (USD per 1M tokens)',
@@ -768,6 +1169,7 @@ const en = {
   'cp.testSpeedTitle': 'Send a test message to {model} at the {speed} speed?',
   'cp.testTier': 'Tier the API reported: {tier}',
   'cp.removeModel': 'Remove model…',
+  'cp.removeModelLabel': 'Remove model {model}',
   'cp.editModel': 'Edit model',
   'cp.removeModelTitle': 'Remove {model}?',
   'cp.provider': 'Provider',
@@ -777,12 +1179,19 @@ const en = {
   'cp.webFetch': 'Read web pages',
   'cp.webFetchUnsupported': 'This model has no tool use',
   'cp.browser': 'Use a browser',
+  'cp.pro': 'Pro reasoning',
   'cp.browserNoBrowser': 'No Google Chrome or Microsoft Edge found on this computer',
   'cp.browserNoPackage': 'Playwright MCP is not installed with this app',
   'cp.dailyTokenLimit': 'Daily token limit (0 = none)',
   'cp.maxToolRounds': 'Tool rounds per turn (0 = none)',
   'add.meteredChat': 'Billed per token by the provider, to your own API key.',
   'billing.metered': 'API',
+  'billing.free': 'Free',
+  'billing.included': 'Plan models',
+  'billing.byUse': 'Pay per use',
+  'billing.unknown': 'Billing unreported',
+  'plan.copilotSignIn': 'Copilot is signed out. Run copilot login in your own terminal, then refresh.',
+  'usage.runtimeUnreported': 'Token usage not reported',
   'billing.meteredTitle': 'Billed per token',
 };
 
@@ -832,15 +1241,16 @@ const zh: Record<Key, string> = {
   'layout.hideMembers': '收起成员栏',
   'members.defaultReply': '默认回复',
   'members.defaultReplyHelp':
-    '不带 @ 的消息发给默认回复的成员（勾了几个就一起回复）；没有设默认回复时，发给你上一条消息之后最后发言的成员；没人发言，就发给你上一条消息发给的成员。带 @ 的消息只发给被 @ 的成员。成员之间只有 @ 才会唤醒对方。',
+    '用户点名时仅投递给指定成员。未点名时，投递给所有默认回复成员。未设默认成员时，投递给上条用户消息后最后发言的成员；期间无人发言则沿用上条消息的收件人。成员间通过 @ 点名唤醒。',
 
   'sidebar.chats': '群聊',
   'sidebar.newChat': '新建群聊',
   'sidebar.noChats': '还没有群聊',
   'sidebar.ungrouped': '未分组',
   'sidebar.archived': '已归档',
-  'sidebar.pinned': '已置顶',
-  'sidebar.pending': '{n} 个请求等待你审批',
+  'sidebar.pending': '{n} 项等待你处理',
+  'cp.modelRate': '美元/百万 Token：输入 {input}，输出 {output}',
+  'cp.modelRateUnknown': '暂无价格',
   'sidebar.newInProject': '在 {name} 中新建群聊',
   'sidebar.usage': '用量',
   'sidebar.remote': '远程',
@@ -926,17 +1336,40 @@ const zh: Record<Key, string> = {
   'usage.hitRate': '缓存命中率',
   'usage.hitRateShort': '命中率',
   'usage.hitRateHint': '全部输入 Token 中从缓存读取的比例：缓存读取 ÷（输入 + 缓存读取 + 缓存写入）。',
+  'usage.hitRatePartial': '部分回合的 Token 计数不完整，命中率按已记录的输入和缓存计数计算。',
   'usage.byProject': '按项目',
   'usage.byModel': '按模型',
   'usage.byMember': '按成员',
   'usage.noProject': '未设项目目录',
   'usage.unknownModel': '未知模型',
   'usage.deletedMember': '已删除的成员',
-  'usage.note': '只统计群内成员在 Harness Team 中运行的回合，数据来自 Claude Code、Codex 和 Antigravity 自己的上报；在本应用之外使用 CLI 的用量不计入。运行时上报用量之前就结束的回合不会被记录。',
+  'usage.showAll': '查看全部用量',
+  'usage.note': '统计范围为群内成员回合。Token 数取自运行时或模型供应商，未上报的用量显示为「未知」。',
   'sidebar.settings': '设置',
   'room.pin': '置顶',
   'room.unpin': '取消置顶',
   'room.rename': '重命名…',
+  'chat.openWindow': '在新窗口中打开',
+  'share.title': '分享会话…',
+  'share.details': '包含工具调用和命令输出',
+  'share.images': '包含图片',
+  'share.save': '保存为网页',
+  'share.expiry': '链接有效期',
+  'share.day': '1 天',
+  'share.days': '{n} 天',
+  'share.create': '生成链接',
+  'share.creating': '正在生成…',
+  'share.copy': '复制链接',
+  'share.links': '已分享的链接',
+  'share.expires': '{time} 到期',
+  'share.count': '{n} 条消息',
+  'share.countSkipped': '{n} 条消息 · 较早的 {skipped} 条未包含',
+  'share.revoke': '撤销',
+  'share.revokeTitle': '撤销这个链接？',
+  'share.errRate': '分享太频繁或链接太多，请稍后再试，或撤销旧链接。',
+  'share.errFull': '分享服务器暂时无法保存，请稍后再试。',
+  'share.errLarge': '这个会话太大，无法生成链接。',
+  'share.errOffline': '无法连接分享服务器。',
   'room.setProject': '设置项目…',
   'room.archive': '归档',
   'room.unarchive': '取消归档',
@@ -959,6 +1392,8 @@ const zh: Record<Key, string> = {
 
   'project.title': '项目目录',
   'project.none': '不分组',
+  'project.more': '项目目录 {n}',
+  'project.removeFolder': '移除这个目录',
   'rename.title': '重命名群聊',
 
   'deleteRoom.title': '删除群聊「{name}」？',
@@ -967,8 +1402,10 @@ const zh: Record<Key, string> = {
   'chat.members': '{n} 位成员',
   'chat.member': '1 位成员',
   'chat.queued': '{n} 条待投递',
+  'chat.expandQueue': '展开待投递消息',
+  'chat.collapseQueue': '收起待投递消息',
   'chat.relay': '接力',
-  'chat.relayHelp': '成员回复里 @ 了另一位成员时，消息会自动转给对方，这算一轮接力。这里限制最多连续接力几轮，到了上限就停下来等你回复。暂停后，成员之间的 @ 会先排队，恢复后按顺序转给对方；你发的消息不受影响。',
+  'chat.relayHelp': '成员回复中每转发一次 @ 提及，计一轮接力。达到上限后，接力等待下一条用户消息。暂停期间，成员间的提及排队，恢复后按顺序投递。用户仍可发送消息。',
   'chat.relayOff': '关闭',
   'chat.relayUnlimited': '不限',
   'chat.relayRounds': '{n} 轮',
@@ -980,10 +1417,20 @@ const zh: Record<Key, string> = {
   'chat.paused': '接力已暂停，成员之间的 @ 会先排队。',
   'chat.mock': '本群聊有模拟成员，它们不调用真实模型。',
   'chat.metered': '按 token 计费：{list}',
+  'codexUpdate.blocked': 'Codex 桌面版 {to} 装不上：Codex 成员正在使用 {from}',
+  'codexUpdate.release': '释放并更新',
+  'codexUpdate.releasing': '等 Codex 成员的当前回合结束后释放 Codex 桌面版',
+  'codexUpdate.released': '已释放，请打开 Codex 桌面版完成更新',
+  'codexUpdate.releasedLeft': '已释放，但有 {n} 个相关进程没能结束。请打开 Codex 桌面版完成更新',
+  'codexUpdate.releasedUnverified': '已释放，但无法确认相关进程都已结束。请打开 Codex 桌面版完成更新',
+  'codexUpdate.resume': '继续使用',
+  'codexUpdate.stale': 'Codex 桌面版已更新，请打开一次',
+  'update.copy': '复制更新命令',
   'chat.noMembers': '添加成员开始使用。',
   'chat.addMember': '添加成员',
   'titlebar.menu': '菜单',
   'chat.noMessages': '发条消息，或 @ 某个成员。',
+  'chat.toLatest': '回到最新消息',
 
   'composer.placeholder': '发消息到 #{room}',
   'composer.send': '发送',
@@ -991,25 +1438,326 @@ const zh: Record<Key, string> = {
   'composer.steerUnsupported': '{handles} 不支持插话，已排到下一轮',
   'composer.everyone': '所有成员',
   'composer.mentions': '提及成员',
-  'composer.commands': '@{handle} 的命令',
+  'composer.slashCommands': '斜杠命令',
+  'composer.htCommands': 'HT 命令',
+  'composer.commands': '@{handle} 的 Harness 命令',
   'composer.commandsDefault': '发给 @{handle}（{model}）。要发给其他成员，请先 @ 该成员',
   'composer.commandHint': '命令发给某个成员：先输入 @成员，再输入 /',
   'composer.noCommand': '@{handle} 没有命令 /{name}，会作为普通消息发送',
-  'composer.compactAll': '压缩 {who} 的上下文',
-  'composer.allOnlyCompact': '@all 只能用 /compact；其他命令请单独 @ 成员',
-  'composer.noCompact': '群里没有成员有 /compact',
-  'composer.compactAllTitle': '压缩所有成员的上下文？',
+  'composer.sharedCommands': '所有被提及成员的共同命令',
+  'composer.noSharedCommands': '这些成员没有匹配的共同命令。',
+  'composer.compactAllTitle': '压缩所选成员的上下文？',
   'composer.compactAllBilled': '{who} 通过模型供应商的 API 生成摘要：最多 {n} 次计费请求（没有可压缩内容的成员不发请求）。',
   'composer.compactAllConfirm': '压缩',
   'composer.inSettings': '成员设置',
   'composer.skills': 'Skills',
   'composer.skillsLoading': '正在读取 Skills…',
   'composer.skillsRefresh': '刷新',
-  'composer.noSkills': '这个成员没有安装 Skills',
-  'composer.skillsFailed': '无法读取 Skills',
+  'composer.skillsFailed': '无法读取 Skills：{reason}',
+  'composer.skillsUnreachable': '没有连上电脑',
   'attach.add': '添加附件',
+  'voice.start': '语音输入',
+  'voice.starting': '正在开始语音输入…',
+  'voice.listening': '正在听，边说边出字。再点一下或按 Esc 停止；按 Enter 或点发送，最后几个字识别完就直接发送',
+  'voice.finishing': '正在识别最后几个字…',
+  'voice.limit': '语音输入已到 10 分钟上限，已停止。',
+  'voice.lost': '语音输入中断：{why}',
+  'voice.edited': '草稿在这期间被改动，语音输入已停止，后面的文字没有填入。',
+  'voice.lostStart': '没有连上电脑，这次语音输入没有识别。',
+  'voice.lostUpload': '最后一段录音没能传到电脑，已识别的文字留在草稿里，不会发送。',
+  'voice.sendChanged': '等最后几个字时附件、引用或收件人有变动，消息没有发送，请检查后再发。',
+  'voice.notSentEdited': '等最后几个字时草稿被改动，消息没有发送，最后几个字也没有填入。',
+  'voice.notSentLeft': '等最后几个字时又回到这个群并离开过，消息没有发送；文字已留在草稿里，请检查后再发。',
+  'voice.empty': '没有识别到说话内容。',
+  'voice.denied': '麦克风权限被拒绝。请在浏览器中允许此网站使用麦克风，然后重试。',
+  'voice.deniedDesktop': '麦克风权限被拒绝。请在 Windows 设置 → 隐私 → 麦克风中允许访问后重试。',
+  'voice.deniedIos': '麦克风权限被拒绝。在 Safari 中打开此网站的「网站设置」，将麦克风设为「询问」或「允许」后重试。',
+  'voice.deniedIosApp': '主屏幕应用未获得麦克风权限。请完全退出并重新打开应用，再点一下麦克风。',
+  'voice.noDevice': '没有找到麦克风。',
+  'voice.failed': '录音失败：{why}',
   'quote.add': '引用',
+  'handoff.menu': '交给',
+  'flow.title': '工作流',
+  'flow.templates': '工作流模板',
+  'flow.start': '启动工作流',
+  'flow.proposal': '工作流提议',
+  'flow.proposedBy': '{who} 提议',
+  'flow.proposalPending': '等你确认',
+  'flow.finishDraftFirst': '请先结束当前编辑或发送，再打开另一项提议或交接。',
+  'flow.waitOwner': '用户确认',
+  'flow.timedWaitOwner': '用户确认 · {minutes} 分钟后自动继续',
+  'flow.proposalStarted': '已开始',
+  'flow.originalProposal': '成员的原提议',
+  'flow.userConfirmed': '你确认启动的工作流',
+  'flow.awaitingStart': '正在启动工作流，已提交的任务暂时只读。',
+  'flow.startUnconfirmed': '尚未确认工作流是否已启动，已提交的任务暂时只读。',
+  'flow.checkStart': '核对启动结果',
+  'flow.backToMessage': '返回普通草稿',
+  'queue.ordinaryDraftFirst': '请先回到普通消息输入框，再编辑副本。这条消息仍在排队。',
+  'flow.proposalDismissed': '已忽略',
+  'flow.editTemplate': '编辑模板',
+  'flow.dismissProposal': '忽略',
+  'flow.proposalTemplateMissing': '这个提议用的模板已经不存在了',
+  'flow.task': '任务说明（可选）',
+  'flow.remove': '移除工作流',
+  'flow.draftRecovery': '工作流设置恢复失败。请重新选择模板并绑定成员。',
+  'flow.rebind': '重新选择模板',
+  'flow.configure': '编辑模板',
+  'flow.save': '另存为模板',
+  'flow.saved': '模板已保存',
+  'flow.command': '选择工作流模板',
+  'flow.manage': '工作流',
+  'flow.shortcutSetting': '在聊天栏显示工作流按钮',
+  'flow.shortcutLabel': '选择工作流',
+  'flow.startHint': '在群聊输入 /flow，选择模板即可启动。',
+  'flow.editor.new': '新建模板',
+  'flow.editor.copy': '复制',
+  'flow.editor.copyName': '{name}的副本',
+  'flow.editor.edit': '编辑模板',
+  'flow.editor.check': '校验',
+  'flow.editor.valid': '模板校验通过',
+  'flow.editor.import': '导入模板',
+  'flow.editor.export': '导出',
+  'flow.editor.badFile': '请选择 Harness Team 的工作流 JSON 或 YAML 文件。',
+  'flow.editor.tooLarge': '工作流文件须小于 1 MB。',
+  'flow.editor.noTemplates': '没有工作流模板',
+  'flow.editor.loading': '正在加载工作流模板…',
+  'flow.editor.outline': '流程',
+  'flow.editor.discardTitle': '放弃未保存的修改？',
+  'flow.editor.discard': '放弃修改',
+  'flow.editor.keep': '继续编辑',
+  'flow.outline.end': '结束',
+  'flow.outline.pass': '通过 → {to}',
+  'flow.outline.allPass': '全部通过 → {to}',
+  'flow.outline.anyFix': '有待修问题 → {to}',
+  'flow.outline.next': '→ {to}',
+  'flow.outline.fix': '需修复 → {to}',
+  'flow.moveUp': '上移',
+  'flow.moveDown': '下移',
+  'flow.problem.name': '请填写模板名称。',
+  'flow.problem.limits': '修复轮数上限需为 1–10，回合上限需为 1–50。',
+  'flow.problem.noSteps': '请至少添加一个步骤。',
+  'flow.problem.roleName': '有角色还没有名称。',
+  'flow.problem.roleUnused': '没有步骤使用角色「{role}」。',
+  'flow.problem.stepName': '有步骤还没有名称。',
+  'flow.problem.stepRole': '请为「{step}」选择角色。',
+  'flow.problem.duplicateAuditRoles': '「{step}」的各个审计分支须使用不同角色。',
+  'flow.invalidAuditRoles': '各个审计分支须使用不同角色。请在「设置 → 工作流」里编辑模板。',
+  'flow.problem.stepPrompt': '「{step}」还没有写指令。',
+  'flow.routesUpdated': '步骤去向已更新',
+  'flow.undoRoutes': '撤销改线',
+  'flow.startMoveBlocked': '这样移动会改变起点，导致已有步骤无法到达。请先调整这些步骤的去向。',
+  'flow.entryChanged': '起点：{before} → {after}',
+  'flow.problems': '模板问题',
+  'flow.problemCount': '发现 {n} 个模板问题',
+  'flow.problem.missingRoute': '检查「{step}」的去向，原目标已不存在。',
+  'flow.problem.forwardLoop': '「{step}」所在路线形成了循环。要重复修复，请使用复核的「需修复」去向。',
+  'flow.problem.unreachable': '没有步骤通向「{step}」。请在前面的步骤里选择它作为去向。',
+  'flow.problem.missingVariable': '「{step}」的指令引用了「{source}」的结果，但来源已不存在。',
+  'flow.problem.invalidVariable': '「{step}」的指令里有不可用的变量，可以移除或换一个。',
+  'flow.missingSource': '已移除的步骤',
+  'flow.connectAfter': '接到「{step}」后',
+  'flow.removeReference': '移除变量',
+  'flow.addToBranch': '添加到「{branch}」',
+  'flow.addStepPosition': '添加步骤的位置',
+  'flow.addAfterParallel': '添加到并行块之后',
+  'flow.pendingNotice': '工作流「{name}」在等你：{reason}',
+  'flow.openRun': '去处理',
+  'flow.pendingTitle': '（{n}）待处理 · Harness Team',
+  'flow.verdictNeeded': '等你确认复核结论',
+  'flow.reviewReply': '复核者的回复',
+  'flow.submitReview': '提交复核结论',
+  'flow.submitBrief': '提交审计说明',
+  'flow.approveWorkflowTool': '是否允许这项工作流操作：{operation}？',
+  'flow.rawApprovalDetails': '原始请求',
+  'flow.reviewReplyMissing': '复核者没有正式提交结论。请查看回复后在下面确认。',
+  'flow.roles': '角色',
+  'flow.roleName': '角色',
+  'flow.roleDefault': '角色 {n}',
+  'flow.roleInUse': '有步骤正在使用这个角色。',
+  'flow.removeRole': '移除角色',
+  'flow.addRole': '添加角色',
+  'flow.selectRole': '选择角色',
+  'flow.stepName': '步骤名称',
+  'flow.kind.task': '成员任务',
+  'flow.kind.review': '复核',
+  'flow.kind.wait': '等待',
+  'flow.kind.parallel': '并行分支',
+  'flow.branchDefault': '分支 {n}',
+  'flow.branchName': '分支名称',
+  'flow.removeBranch': '移除分支',
+  'flow.addBranch': '添加分支',
+  'flow.removeStep': '移除步骤',
+  'flow.addStep': '添加步骤',
+  'flow.edge.next': '下一步',
+  'flow.edge.allPass': '全部复核通过时',
+  'flow.edge.anyFix': '未全部通过时',
+  'flow.edge.keepNext': '不按复核结论分流',
+  'flow.edge.onPass': '通过时',
+  'flow.edge.onNeedsFix': '需要修复时',
+  'flow.endBranch': '结束此分支',
+  'flow.endWorkflow': '结束工作流',
+  'flow.endNeedsFix': '结束并保留待修问题',
+  'flow.waitNote': '等待说明',
+  'flow.hold.wait': '这个步骤正在等待你确认。',
+  'flow.waitContinue': '继续工作流',
+  'flow.waitContinueEarly': '立即继续',
+  'flow.waitMinutes': '自动继续前等待的分钟数（留空则人工确认）',
+  'flow.waitScheduled': '等你确认 · {remaining} 后自动继续',
+  'flow.waitPausedScheduled': '已暂停 · {remaining} 后到期',
+  'flow.waitElapsed': '已到期，正在继续…',
+  'flow.waitPausedElapsed': '已到期，恢复后继续。',
+  'flow.variableInsert': '插入变量',
+  'flow.variable.task': '原始任务',
+  'flow.variable.reply': '成员回复',
+  'flow.variable.summary': '复核总结',
+  'flow.variable.findings': '问题清单',
+  'flow.variable.brief': '审计说明',
+  'flow.variablePreview': '提示词预览',
+  'flow.variableNoTask': '［任务正文］',
+  'flow.variableNoResult': '［这一步还没有结果］',
+  'flow.editor.nameNew': '未命名工作流',
+  'flow.parallelConflict': '部分并行分支共用工作目录，执行时可能排队。',
+  'flow.selectMember': '选择成员',
+  'flow.maxRounds': '修复和复审轮数上限',
+  'flow.maxTurns': '回合上限',
+  'flow.readOnlyRequired': '要求只读复核',
+  'flow.reviewReadOnly': '只读复核',
+  'flow.reviewOrdinary': '普通复核',
+  'flow.reviewMixed': '部分步骤只读',
+  'flow.progress': '{used}/{limit} 回合 · {round}/{roundLimit} 轮修复',
+  'flow.paused': '已暂停',
+  'flow.running': '进行中',
+  'flow.completed': '已完成',
+  'flow.cancelled': '已取消',
+  'flow.pending': '待执行',
+  'flow.failed': '失败',
+  'flow.interrupted': '已中断',
+  'flow.unknown': '结果未知',
+  'flow.executed': '执行结束',
+  'flow.pass': '标为通过',
+  'flow.needsFix': '标为需修复',
+  'flow.retry': '重跑这步',
+  'flow.approve': '批准此步骤',
+  'flow.cancel': '取消工作流',
+  'flow.cancelConfirm': '取消这次工作流？',
+  'flow.cancelHint': '待执行步骤将取消，已经开始的步骤仍可能完成。',
+  'flow.result': '复核结论',
+  'flow.step': '工作流步骤',
+  'flow.startedBy': '由{name}启动',
+  'flow.cost': '估算费用 {value}',
+  'flow.templateName': '模板名称',
+  'flow.memberMissing': '成员不可用',
+  'flow.templateNotHere': '{name}（不用于这个群）',
+  'flow.readOnlyUnavailable': '无法只读',
+  'flow.otherReviewer': '已负责另一份审计',
+  'flow.distinctReviewers': '每份审计须由不同的成员担任。',
+  'flow.readOnlyPreferred': '支持时使用只读',
+  'flow.reviewPermission': '复核权限',
+  'flow.blind': '盲审',
+  'flow.blindUnavailable': '不支持盲审',
+  'flow.limits': '最多 {rounds} 轮修复 · {turns} 个回合',
+  'flow.prompt': '本步骤的指令',
+  'flow.confirmBefore': '批准后才开始此步骤',
+  'flow.templatesFailed': '无法加载工作流模板。',
+  'flow.deleteAction': '删除{name}',
+  'flow.deleteTitle': '删除「{name}」？',
+  'flow.deleteHint': '此模板会从所有群聊的模板列表移除。已有运行仍沿用各自的定义。',
+  'flow.restoreDefault': '恢复默认',
+  'flow.restoreTitle': '把「{name}」恢复为默认？',
+  'flow.scopeLabel': '用于',
+  'flow.scopeAll': '所有群',
+  'flow.scopeSome': '只在这些群',
+  'flow.scopeCount': '{n} 个群',
+  'flow.scopeNone': '未用于任何群',
+  'flow.switchTemplate': '模板',
+  'flow.accept': '将此步骤标为完成',
+  'flow.allowNext': '允许执行下一步',
+  'flow.allowMoreTurns': '放行更多回合',
+  'flow.noLimitThisRun': '本次不限',
+  'flow.moreTurnsCount': '额外回合数（1–50）',
+  'flow.moreTurnsSave': '确认放行',
+  'flow.moreTurnsHint': '放行 1 个回合用于此步骤。放行多个时，各分支共用额外回合。',
+  'flow.rebindTitle': '更换「{role}」的成员',
+  'flow.rebindMember': '新成员',
+  'flow.rebindSave': '确认换人',
+  'flow.rebindHint': '尚未开始的步骤（包括排队中）和重跑会交给新成员。正在执行的回合由原成员继续。',
+  'flow.rebindNone': '本群没有其他成员。',
+  'flow.hold.approval': '此步骤正在等待你批准。',
+  'flow.hold.roundLimit': '已达到修复轮数上限。',
+  'flow.hold.turnLimit': '已达到回合上限。',
+  'flow.hold.outcome': '此步骤失败、被中断或结果未知。继续前请先检查已产生的结果。',
+  'flow.hold.noVerdict': '复核成员没有正式提交结论。',
+  'flow.hold.blocked': '复核成员报告了阻塞。',
+  'flow.hold.needsFix': '复核发现待修问题，但这个步骤没有配置修复去向。',
+  'flow.hold.dispute': '有复审分歧待裁决。',
+  'flow.hold.member': '此步骤绑定的成员已在本群不可用。',
+  'flow.hold.user': '工作流已由你暂停。',
+  'flow.verdict.pass': '通过',
+  'flow.verdict.needs_fix': '需修复',
+  'flow.verdict.blocked': '受阻',
+  'common.advanced': '高级',
+  'flow.blockedBy': '{who} 的复核受阻',
+  'flow.changeReviewer': '更换复核成员',
+  'flow.awaitingApproval': '等你批准',
+  'flow.awaitingConfirmation': '等你确认',
+  'flow.finishingAfterPause': '当前步骤会继续跑完',
+  'flow.turnProgress': '{used}/{limit} 回合',
+  'flow.turnsOnly': '最多 {turns} 个回合',
+  'flow.inheritedBinding': '沿用上次成员',
+  'flow.stepKey': '步骤 key',
+  'flow.autoMaterials': '自动收到的材料',
+  'flow.branchMaterial': '{branch} · 分支结果',
+  'flow.redirected': '删除「{step}」后调整了以下去向',
+  'flow.removedStep': '已移除「{step}」',
+  'flow.routeChange': '{step} · {edge}：{before} → {after}',
+  'flow.undoRemoval': '撤销删除',
+  'flow.exportStarted': '已发起下载 {file}',
+  'flow.decidedByUser': '用户裁定',
+  'flow.decidedByAgent': '成员结论',
+  'flow.brief': '审计说明',
+  'flow.brief.scope': '范围',
+  'flow.brief.design': '设计依据',
+  'flow.brief.verify': '验证方法',
+  'flow.brief.intent': '实现与修复说明',
+  'flow.brief.gaps': '尚未验证或完成',
+  'flow.brief.responses': '逐条回应',
+  'flow.stance.fixed': '已修复',
+  'flow.stance.disputed': '不同意',
+  'flow.stance.partial': '部分处理',
+  'flow.dispute.title': '分歧裁决',
+  'flow.dispute.fixer': '修复者',
+  'flow.dispute.reviewer': '复审者',
+  'flow.dispute.fix': '按审计修',
+  'flow.dispute.skip': '不修',
+  'flow.dispute.submit': '提交裁决',
+  'flow.dispute.unfinished': '复审未正常结束时记录的异议',
+  'flow.suggestions': '设计意见',
+  'flow.adopt': '采纳并修复',
+  'flow.adopted': '已采纳',
+  'flow.skipped': '已跳过',
+  'flow.attempt': '第 {round} 轮修复 · 第 {attempt} 次尝试',
+  'flow.initialAttempt': '首轮 · 第 {attempt} 次尝试',
+  'handoff.to': '交给 @{handle}',
+  'handoff.reviewBy': '请 @{handle} 复核',
+  'handoff.review': '普通复核',
+  'handoff.readOnly': '只读复核',
+  'handoff.reviewPending': '复核',
+  'handoff.remove': '移除交接',
+  'handoff.sourceAction': '原成员的回合',
+  'handoff.waitOption': '等 @{handle} 做完',
+  'handoff.stopOption': '先停止 @{handle}',
+  'handoff.previewBusy': '原回合结束后会补入最终回复和改动。',
+  'handoff.fromWorkspace': '原成员目录',
+  'handoff.toWorkspace': '接收者目录',
+  'handoff.targetMissing': '接收者在本群已不可用。',
+  'handoff.refresh': '刷新预览',
+  'handoff.waiting': '等待原回合结束。',
+  'handoff.waitingStop': '等待原回合停止。',
+  'handoff.confirm': '原回合结果未知，请检查后再发出。',
+  'handoff.release': '仍然发出',
   'quote.n': '引用 {n}',
+  'quote.browserN': '网页批注 {n}',
   'quote.note': '添加备注',
   'quote.text': '引用内容',
   'quote.list': '引用',
@@ -1022,6 +1770,11 @@ const zh: Record<Key, string> = {
   'attach.remove': '移除 {name}',
   'attach.open': '查看 {name}',
   'attach.uploading': '上传中…',
+  'attach.checking': '正在检查附件…',
+  'attach.interruptedName': '未完成的上传',
+  'attach.reattach': '附件不可用。请移除后重新添加文件。',
+  'attach.claimed': '此附件已用于另一项任务。请移除后重新添加文件。',
+  'attach.checkFailed': '无法检查附件。请重试发送。',
   'attach.failed': '上传失败',
   'attach.empty': '空文件',
   'attach.tooLarge': '超过 {mb} MB',
@@ -1031,7 +1784,7 @@ const zh: Record<Key, string> = {
   'attach.missing': '找不到文件',
   'attach.failedOpen': '无法打开',
   'attach.revealedInstead': '已在文件夹中显示（这类文件不直接打开）',
-  'attach.filesHelp': '图片会随消息直接发给成员。其他文件不随消息发送：成员只拿到文件路径，用自己的工具读取，可能会请你批准。',
+  'attach.filesHelp': '图片随消息发送。其他附件以文件路径提供，成员通过工具读取，可能需要审批。',
   'attach.tooMany': '每条消息最多 {n} 个附件',
   'attach.drop': '松开以添加附件',
   'attach.notReady': '请等待上传完成，或移除上传失败的附件',
@@ -1046,6 +1799,7 @@ const zh: Record<Key, string> = {
   'msg.withdraw': '撤回',
   'msg.withdrawEdit': '编辑',
   'msg.cancelQueued': '取消排队',
+  'msg.editQueuedCopy': '取消排队并编辑副本',
   'msg.withdrawn': '你撤回了一条消息',
   'msg.copied': '已复制',
   'msg.interrupted': '已中断',
@@ -1098,31 +1852,37 @@ const zh: Record<Key, string> = {
   'activity.showLess': '收起',
 
   'approval.title': '权限请求',
-  'approval.help': '这是 Claude Code 或 Codex 自己发出的请求，你的选择会直接回给它。',
-  'approval.help_allow': '允许一次：只放行这一次。',
-  'approval.help_allow_session': '本会话允许：该成员当前会话里类似的请求不再询问（什么算类似由 Claude Code / Codex 决定）。',
-  'approval.help_deny': '拒绝：成员会收到拒绝，可以换个做法。',
-  'approval.help_chat': '这个成员的工具由 Harness Team 自己执行，你回答之前什么都不会运行。',
-  'approval.help_allow_session_command': '本会话允许这条命令：完全相同的命令不再询问，直到 /clear、切换权限模式或模型、或重启应用。',
-  'approval.help_allow_session_file': '本会话允许修改这个文件：之后改这个文件不再询问，直到 /clear、切换权限模式或模型、或重启应用。',
-  'approval.help_allow_session_site': '本会话允许访问这个网站：之后读取同一网站的网页不再询问，直到 /clear、切换权限模式或模型、或重启应用。',
-  'approval.help_allow_prefix': '本会话允许以所示内容开头的命令：如果命令还串接了别的命令（; && | > 等），仍会询问。',
-  'approval.help_allow_all_edits': '本会话允许修改所有文件：项目目录里的写文件不再询问，相当于「自动接受编辑」；命令仍会询问。',
+  'approval.help': '请求由成员的运行时发起，审批结果直接返回该运行时。',
+  'approval.help_allow': '「允许一次」仅批准当前请求。',
+  'approval.help_allow_session': '「本会话允许」对当前成员会话中的同类请求生效，匹配规则由运行时决定。',
+  'approval.help_deny': '「拒绝」驳回当前请求。成员可尝试其他操作。',
+  'approval.help_chat': '此操作由 Harness Team 执行，须先获得批准。',
+  'approval.help_allow_session_command': '会话授权仅适用于完全相同的命令。执行 /clear、更改权限模式或模型、重启应用后失效。',
+  'approval.help_allow_session_file': '会话授权仅适用于此文件的后续修改。执行 /clear、更改权限模式或模型、重启应用后失效。',
+  'approval.help_allow_session_site': '会话授权允许读取同一站点的其他网页。执行 /clear、更改权限模式或模型、重启应用后失效。',
+  'approval.help_allow_prefix': '前缀授权仅适用于本会话中以指定前缀开头的命令。含命令串接、管道或重定向的命令仍需审批。',
+  'approval.help_allow_all_edits': '批量编辑授权涵盖本会话中项目目录内的文件写入。运行命令仍需审批。',
   'approval.pending': '等待你处理',
   'approval.reason': '原因：',
   'choice.title': '会话无法续接',
   'choice.waiting': '消息等待中',
   'choice.decided': '已处理',
   'quota.title': '订阅额度已达上限',
+  'quota.apiTitle': 'API 成员额度已达上限',
+  'quota.workflow': '请在工作流运行卡片上重跑或处理这一步。',
   'quota.resend': '重置后再发',
   'quota.resendAt': '重置后再发（{time}）',
+  'quota.retryNow': '立即重试',
   'quota.handoffTo': '交给',
   'quota.handoff': '交给 @{handle}',
   'quota.didResend': '已定时在 {time} 再发',
+  'quota.resent': '已发出重试请求',
   'quota.didHandoff': '已交给 @{handle}',
   'resume.title': '回合被中断',
   'resume.continue': '继续',
+  'resume.ignore': '忽略',
   'resume.didContinue': '已让 {handles} 继续',
+  'resume.didIgnore': '已忽略 {handles} 的恢复提示',
   'choice.restore': '恢复原对话',
   'choice.retry': '重试',
   'choice.new': '新开会话',
@@ -1147,11 +1907,11 @@ const zh: Record<Key, string> = {
   'approval.allow_session_scope': '本会话允许：{scope}',
   'approval.allow_always': '始终允许',
   'approval.allow_always_scope': '始终允许：{scope}',
-  'approval.help_allow_always': '始终允许：以后所有群聊、重启后，同样的请求都直接放行，直到你在 设置 → 浏览器 里移除。',
+  'approval.help_allow_always': '「始终允许」对所有群聊中的匹配请求生效，重启后保留。',
   'approval.allow_session_command': '本会话允许这条命令',
   'approval.allow_session_file': '本会话允许修改这个文件',
   'approval.allow_session_site': '本会话允许访问这个网站',
-  'approval.help_allow_session_browser': '本会话允许使用这个网站：之后打开它的网页、在上面点击和输入不再询问，直到 /clear、切换权限模式或模型、或重启应用。',
+  'approval.help_allow_session_browser': '会话授权允许在同一站点打开网页、点击和输入。执行 /clear、更改权限模式或模型、重启应用后失效。',
   'approval.allow_prefix': '本会话允许以「{prefix}」开头的命令',
   'approval.allow_all_edits': '本会话允许修改所有文件',
   'approval.deny': '拒绝',
@@ -1178,10 +1938,6 @@ const zh: Record<Key, string> = {
   'members.title': '成员',
   'members.add': '添加',
   'members.added': '已添加 @{handle}',
-  'members.none': '还没有成员',
-  'members.runtimes': '运行时',
-  'members.ready': '可用',
-  'members.notFound': '未找到',
   'members.stop': '中断',
   'members.cancelWait': '取消等待',
   'members.details': '详情…',
@@ -1191,7 +1947,10 @@ const zh: Record<Key, string> = {
   'members.pending': '待生效',
   'context.label': '上下文',
   'context.tokens': '{used} / {max} tokens',
+  'context.estimatedTokens': '估算占用 {used} / {max} Token',
   'context.compactAt': '{n} 时自动压缩',
+  'context.estimatedCompactAt': '预计在 {n} Token 时自动压缩',
+  'context.configuredCompactAt': '已设置自动压缩阈值 {n} Token',
   'members.mismatch': '不一致',
   'members.risky': '不审批',
 
@@ -1213,7 +1972,6 @@ const zh: Record<Key, string> = {
   'add.name': '名称',
   'add.sameName': '已有同名成员「{name}」。',
   'add.workspace': '工作目录',
-  'add.more': '更多设置',
   'add.worktree': '使用独立 Git worktree',
   'add.chrome': '启用 Claude in Chrome',
   'add.htBrowser': '使用 Harness Team 浏览器',
@@ -1222,9 +1980,8 @@ const zh: Record<Key, string> = {
   'add.kimiBrowser.no_extension': 'Chrome 或 Edge 中的 Kimi 浏览器扩展没有连接',
   'add.kimiBrowser.not_running': 'Kimi 浏览器扩展的本地服务没有运行',
   'add.kimiBrowser.not_installed': 'Kimi 中没有安装 Kimi 浏览器扩展',
-  'add.worktreeHelp': '在仓库旁边为这个成员建一个 Git worktree：单独的文件夹，在新分支 ht/<名字> 上。这样多个成员同时改代码不会互相覆盖；改完的分支由你自己合并。',
+  'add.worktreeHelp': '在仓库旁为此成员创建独立工作目录和分支 ht/<成员名>，供并行开发。分支由用户合并。',
   'add.handle': '@ 名称',
-  'add.handleAuto': '根据名称自动生成',
   'add.submit': '添加成员',
   'add.busy': '正在添加…',
   'add.join': '加入群聊',
@@ -1241,46 +1998,55 @@ const zh: Record<Key, string> = {
   'model.model': '模型',
   'model.effort': '推理强度',
   'speed.label': '速度',
+  'context.window': '上下文窗口',
+  'context.autoCompact': '自动压缩阈值',
+  'context.compactWindow': '自动压缩窗口',
+  'context.compactPercent': '自动压缩比例（%）',
+  'context.tier': '上下文档位',
+  'context.tierStandard': '标准',
+  'context.tierLong': '长上下文',
   'speed.standard': '标准',
   'speed.fast': '快速',
   'speed.ultrafast': '超快',
   'speed.credits': '用量额度计费',
-  'model.opencodeHosted': 'OpenCode 托管',
   'perm.label': '权限模式',
-  'perm.help': '由 {runtime} 自己执行，审批仍然只来自它的真实请求。修改后从下一回合起生效，继续使用同一会话。',
-  'permHelp.follow': '不传任何参数：使用你自己的 {runtime} 设置。',
-  'permHelp.manual': '改文件和运行命令都在群里请求审批。',
-  'permHelp.acceptEdits': '改文件不再询问；运行命令仍在群里请求审批。',
-  'permHelp.plan': '只做规划、不改文件；它要开始执行时，群里会出现一条审批。每个新回合都重新从规划开始。',
-  'permHelp.auto': '由 Claude 判断何时需要问你。需要你的账号可以使用 auto 模式，否则消息不会发送。',
-  'permHelp.read-only': '只能读取、不能改文件；需要更多权限时在群里向你申请。',
-  'permHelp.workspace-write': '可以直接改工作目录中的文件；需要更多权限时在群里向你申请。',
-  'permHelp.untrusted': '大部分命令都要先在群里问你。',
-  'permHelp.dontAsk': '不会问你：你的 Claude Code 规则没有允许的工具调用直接被拒绝。',
-  'permHelp.bypassPermissions': '不会问你：所有工具调用都直接执行，包括工作目录以外的命令和修改。',
-  'permHelp.auto-review': '可以直接改工作目录中的文件；需要更多权限时由 Codex 自己的审核代理决定，不再问你。',
-  'permHelp.full-access': '没有沙箱，也不会问你：命令可以改动这台电脑上当前用户能改的任何东西。',
-  'permHelp.antigravity.default': '改文件和运行命令按你的 Antigravity 权限设置在群里请求审批。',
-  'permHelp.antigravity.accept-edits': '工作目录中的文件修改不再询问。',
-  'permHelp.antigravity.auto': 'Antigravity 的 Auto 模式：它认为安全的编辑和命令直接执行，不可逆的操作在群里请求审批。',
-  'permHelp.antigravity.skip-permissions': '不会问你：Antigravity 自动批准所有工具的权限请求。',
-  'permHelp.opencode.build': 'OpenCode 的 Build 模式：工具按你的 OpenCode 权限规则执行。',
-  'permHelp.opencode.plan': 'OpenCode 的 Plan 模式：只做规划，改动受 OpenCode 自己的规则限制。',
-  'permHelp.cursor.agent': 'Cursor 的 Agent 模式：需要确认的工具在群里请求审批。',
-  'permHelp.cursor.plan': 'Cursor 的 Plan 模式：只做规划、不改文件；要按计划开始时需要你在群里批准。',
-  'permHelp.cursor.ask': 'Cursor 的 Ask 模式：只回答问题，不改文件。',
-  'permHelp.kimi.default': 'Kimi 的默认模式：改文件和运行命令都在群里请求审批。',
-  'permHelp.kimi.plan': 'Kimi 的 Plan 模式：只做规划、不改文件；要按计划开始时需要你在群里批准。',
-  'permHelp.kimi.auto': 'Kimi 的 Auto 模式：Kimi 认为安全的操作自动批准，其余在群里请求审批。',
-  'permHelp.kimi.yolo': '不会问你：Kimi 自动批准所有工具调用。',
-  'permHelp.copilot.agent': 'Copilot 的 Agent 模式：需要确认的工具、路径和网址在群里请求审批。',
-  'permHelp.copilot.plan': 'Copilot 的 Plan 模式：先制定计划再改动；工具仍在群里请求审批。',
-  'permHelp.copilot.autopilot': '不会问你：Copilot 打开 allow-all，一直运行到任务完成。',
-  'permHelp.chat.read-only': '不能写文件或运行命令；打开项目工具时只读查看项目。',
-  'permHelp.chat.manual': '每次写文件、每条命令都在群里请求审批。',
-  'permHelp.chat.acceptEdits': '项目里的写文件直接执行；每条命令在群里请求审批。',
-  'permHelp.chat.full-access': '不会问你，命令也没有沙箱：可以改动这台电脑上当前用户能改的任何东西。',
-  'perm.chatHelp': '工具由 Harness Team 执行，审批也由它在群里发起；写文件和命令需要群的项目目录。修改后从下一回合起生效。',
+  'perm.nativeControls': '是否需要批准，由你在 {runtime} 中的权限设置决定。',
+  'perm.help': '{runtime} 执行所选权限模式并发起审批。变更从当前会话的下一回合生效。',
+  'permHelp.follow': '沿用 {runtime} 的本机权限设置。',
+  'permHelp.default': '使用 {runtime} 的默认权限规则。',
+  'permHelp.manual': '每次编辑文件或运行命令均需在群内审批。',
+  'permHelp.acceptEdits': '文件编辑自动批准，运行命令仍需在群内审批。',
+  'permHelp.plan': '每回合从规划开始，规划期间不修改文件。执行计划前需在群内审批。',
+  'permHelp.auto': 'Claude 决定哪些操作需要人工审批。账号未启用自动模式时，消息不会发送。',
+  'permHelp.read-only': '文件访问限于读取。额外权限需在群内审批。',
+  'permHelp.workspace-write': '允许修改工作目录中的文件。额外权限需在群内审批。',
+  'permHelp.untrusted': '大多数命令需先在群内审批。',
+  'permHelp.dontAsk': '仅执行 Claude Code 权限规则允许的工具调用，其他调用直接拒绝。',
+  'permHelp.bypassPermissions': '工具调用无需审批，可运行命令并修改工作目录外的文件。',
+  'permHelp.auto-review': '允许修改工作目录中的文件。额外权限由 Codex 审核代理审批。',
+  'permHelp.full-access': '命令以当前系统用户权限运行，无沙箱限制，无需审批。',
+  'permHelp.antigravity.default': '文件编辑和命令按 Antigravity 权限设置在群内审批。',
+  'permHelp.antigravity.accept-edits': '工作目录内的文件编辑自动批准。',
+  'permHelp.antigravity.auto': 'Antigravity 自动批准其判定为安全的编辑和命令。不可逆操作需在群内审批。',
+  'permHelp.antigravity.plan': '使用 Antigravity 的规划模式，审批遵循其原生规则。',
+  'permHelp.antigravity.skip-permissions': 'Antigravity 自动批准所有工具权限请求，无需人工审批。',
+  'permHelp.opencode.build': '工具按 OpenCode 的权限规则执行。',
+  'permHelp.opencode.plan': '用于制定计划。可执行的更改由 OpenCode 权限规则限定。',
+  'permHelp.cursor.agent': '需要确认的工具调用须在群内审批。',
+  'permHelp.cursor.plan': '规划期间不修改文件。执行计划前需在群内审批。',
+  'permHelp.cursor.ask': '仅回答问题，不修改文件。',
+  'permHelp.kimi.default': '每次编辑文件或运行命令均需在群内审批。',
+  'permHelp.kimi.plan': '规划期间不修改文件。执行计划前需在群内审批。',
+  'permHelp.kimi.auto': 'Kimi 自动批准其判定为安全的操作，其余操作需在群内审批。',
+  'permHelp.kimi.yolo': 'Kimi 自动批准所有工具调用，无需人工审批。',
+  'permHelp.copilot.agent': '需要授权的工具、路径和网址均在群内审批。',
+  'permHelp.copilot.plan': '先制定计划，再执行更改。需要授权的工具调用仍在群内审批。',
+  'permHelp.copilot.autopilot': 'Copilot 启用 allow-all，无需审批，持续运行至任务完成。',
+  'permHelp.chat.read-only': '启用项目工具后可读取项目文件。禁止写入文件或运行命令。',
+  'permHelp.chat.manual': '每次写入文件或运行命令均需在群内审批。',
+  'permHelp.chat.acceptEdits': '项目目录内的文件写入自动批准。每条命令仍需在群内审批。',
+  'permHelp.chat.full-access': '命令以当前系统用户权限运行，无沙箱限制，无需审批。',
+  'perm.chatHelp': 'Harness Team 执行工具并在群内请求审批。写入文件和运行命令需要群聊设置项目目录。变更从下一回合生效。',
   'perm.running': '当前权限',
   'perm.menu': '权限模式',
   'permRisk.title': '关闭 {handle} 的审批？',
@@ -1289,6 +2055,7 @@ const zh: Record<Key, string> = {
   'permRisk.keep': '保留审批',
   'permRisk.enable': '关闭审批',
   'model.loading': '正在读取模型…',
+  'model.noEffort': '当前模型没有可选的推理强度',
   'model.error': '无法读取模型：{error}',
   'model.pinned': '固定版本',
   'model.notListed': '{model}（未列出）',
@@ -1298,7 +2065,7 @@ const zh: Record<Key, string> = {
   'agent.saved': '已保存。',
   'collab.label': '协作模式',
   'collab.help':
-    '受限模式：只有你 @ 能唤醒 Antigravity，它的发言不会自动唤醒其他成员，Team MCP 仅可读取。完整协作模式：和其他成员一样参与自动接力和 Team MCP 协作。两种模式下原生权限请求都需要你批准。',
+    '受限模式下，仅用户显式 @ 提及可唤醒 Antigravity。成员回复不触发接力，Team MCP 为只读。完整协作模式支持成员间接力和 Team MCP 协作。两种模式下的原生审批请求均由用户处理。',
   'collab.restricted': '受限模式',
   'collab.full': '完整协作模式',
   'collab.riskTitle': '启用完整协作模式？',
@@ -1374,7 +2141,6 @@ const zh: Record<Key, string> = {
   'sched.minInterval': '间隔至少 {n} 分钟',
   'sched.fromTask': '由定时任务发送',
 
-  'ws.path': '文件夹路径',
   'ws.browse': '浏览…',
   'ws.recent': '最近',
   'ws.hide': '收起',
@@ -1407,8 +2173,9 @@ const zh: Record<Key, string> = {
   'diff.summary': '改动了 {n} 个文件',
   'diff.title': '改动的文件',
   'diff.titleBy': '@{handle} 本回合改动的文件',
-  'diff.note': '来自运行时编辑工具自己的报告。通过命令行做的改动不在此列；完整情况请在工作区查看 git status。',
-  'diff.noteClaude': 'Claude Code 只报告被替换的原文（−）和新文本（+），没有行号。通过命令行做的改动不在此列；完整情况请在工作区查看 git status。',
+  'diff.titleGit': '@{handle} 工作目录中未提交的改动',
+  'diff.note': '此列表仅包含编辑工具报告的改动。可在工作区运行 git status 查看其他改动，包括命令行产生的改动。',
+  'diff.noteClaude': 'Claude Code 提供替换前（−）和替换后（+）的文本，未提供行号。命令行产生的改动可在工作区用 git status 查看。',
   'diff.kind_add': '新增',
   'diff.kind_update': '修改',
   'diff.kind_edit': '编辑',
@@ -1429,8 +2196,30 @@ const zh: Record<Key, string> = {
   'settings.notifyApprovals': '有权限请求时通知我',
   'settings.power': '休眠',
   'settings.browser': '浏览器',
-  'settings.browserNone': '不可用',
+  'settings.relay': '接力',
+  'settings.relayQueue': '排队',
+  'settings.relaySteer': '插话',
   'settings.browserWhich': 'HT 浏览器',
+  'settings.browserEmbedded': '内置浏览器',
+  'terminal.title': '终端',
+  'terminal.shell': '终端 Shell',
+  'terminal.memberShell': '命令 Shell',
+  'terminal.memberShellFollows': '选过全局终端 Shell 后跟随该设置',
+  'terminal.memberShellFollowsBash': '全局终端选 Git Bash 时跟随，其余情况用运行时默认 Shell。',
+  'terminal.memberShellOwn': '使用运行时自己的 Shell',
+  'terminal.shellUnavailable': '这台电脑不支持',
+  'terminal.tabs': '终端标签页',
+  'terminal.new': '新建终端',
+  'terminal.hide': '收起终端',
+  'terminal.dockRight': '把终端移到右侧',
+  'terminal.dockBottom': '把终端移到底部',
+  'terminal.closeTab': '关闭终端标签页：{name}',
+  'terminal.userTab': '你',
+  'terminal.agentTab': '成员',
+  'terminal.exited': '已退出（{n}）',
+  'terminal.syncLost': '部分终端输出未收到，请重试加载。',
+  'settings.browserExternal': '本机浏览器',
+  'settings.browserNeedsExtension': '当前仍使用内置浏览器。在 Chrome 或 Edge 的个人资料中安装 Playwright 扩展后，即可使用本机浏览器。',
   'settings.browserNotInstalled': '这台电脑上没有安装 {name}',
   'settings.browserTools': '浏览器工具',
   'settings.browserUpload': '上传文件',
@@ -1453,6 +2242,15 @@ const zh: Record<Key, string> = {
   'settings.openAtLogin': '开机登录后自动打开 Harness Team',
   'settings.window': '窗口',
   'settings.closeToTray': '关闭窗口时最小化到托盘',
+  'settings.voice': '语音输入',
+  'settings.voiceAbsent': '未安装',
+  'settings.voiceDownload': '下载（{size}）',
+  'settings.voiceDownloading': '正在下载… {pct}%',
+  'settings.voiceReady': '已安装：{model}',
+  'settings.voiceRemove': '删除',
+  'settings.voiceUnsupported': '这台电脑的系统暂不支持。',
+  'settings.voiceHelp':
+    '启用后可用发送按钮旁的麦克风听写。{model} 在连接的电脑上实时转写到草稿，录音不上传至云端，也不保存。首次使用需下载约 {size} 的模型。\n\n转写模型由 FunASR / FunAudioLLM（阿里巴巴集团）提供，许可为 {license}。停顿检测使用 Silero VAD（Silero Team，MIT 许可）。',
   'settings.notifyBlocked': '已被系统阻止。请在系统设置中允许 Harness Team 发送通知。',
   'settings.notifyUnsupported': '当前环境不支持。',
   'settings.profile': '个人资料',
@@ -1473,8 +2271,16 @@ const zh: Record<Key, string> = {
   'notify.docTitle': '（{n}）待审批 · Harness Team',
 
   'cp.providers': '模型供应商',
+  'cp.apiReasoning': 'API 成员的思维链和摘要',
+  'cp.reasoningExpanded': '默认展开',
+  'cp.reasoningCollapsed': '默认收起',
   'cp.addProvider': '添加供应商',
   'cp.custom': '自定义',
+  'cp.bailianTitle': '不支持 Token Plan',
+  'cp.bailianBody':
+    'Harness Team 只接受阿里云百炼按量付费的 API Key，不接受 Token Plan 和 Coding Plan 的 Key：按其条款，订阅的 Key 只能在阿里云列出的编程工具里交互使用，不能用于其他应用、自动化或定时调用，违规可能导致 Key 被封禁。',
+  'cp.bailianTerms': '百炼 Token Plan 权限与使用说明',
+  'cp.bailianGo': '用按量付费的 Key 添加',
   'cp.notFound': '未找到',
   'cp.legacy': '需要重新填写格式和 Key',
   'cp.keyApp': 'Key ••••{hint}',
@@ -1489,7 +2295,7 @@ const zh: Record<Key, string> = {
   'cp.vertexLocation': '区域',
   'cp.key_app': '应用内加密保存',
   'cp.keyHelp':
-    '这里填的是你在该供应商开的 API Key。使用它的 API 成员按 token 计费，由供应商直接向你收费，不用任何会员额度。\n\n应用内加密保存：用系统密钥库加密（Windows DPAPI / macOS 钥匙串），存在本机应用数据目录的 secrets 文件夹，不会上传，也不会进 Git 仓库。\n环境变量：只记变量名，Key 由你自己在系统里设置。\n\n「检查连接」只读取模型列表，不计费；模型的「测试…」会发一条计费消息，发送前会再问你。',
+    'API 调用按供应商的 API 计费规则结算，独立于订阅额度。\n\n应用内保存使用系统密钥库加密，密文保存在本机数据目录的 secrets 文件夹。使用环境变量时，仅保存变量名。\n\n「检查连接」仅读取模型列表，不产生推理费用。「测试…」经确认后发送一次模型请求，可能产生费用。',
   'cp.key_env': '环境变量',
   'cp.key_none': '不需要 Key',
   'cp.keyAppUnavailable': '只有桌面版能加密保存 Key',
@@ -1502,6 +2308,8 @@ const zh: Record<Key, string> = {
   'cp.checkFailed': '失败',
   'cp.modelId': '模型 ID',
   'cp.fromList': '供应商列出的其他模型（{n}）',
+  'cp.searchModels': '搜索模型 ID',
+  'cp.searchModelsEmpty': '没有匹配的模型',
   'cp.fromPreset': '预设里的其他模型（{n}）',
   'cp.deleteProvider': '删除供应商…',
   'cp.deleteProviderTitle': '删除「{name}」？',
@@ -1520,6 +2328,7 @@ const zh: Record<Key, string> = {
   'cp.reasoningMapping': '推理参数映射（JSON）',
   'cp.speeds': '速度档',
   'cp.speedMapping': '速度参数映射（JSON）',
+  'cp.proMapping': 'Pro 推理参数映射（JSON）',
   'cp.extraBody': '额外请求体（JSON）',
   'cp.extraHeaders': '额外请求头（JSON）',
   'cp.price': '价格（美元 / 百万 token）',
@@ -1539,6 +2348,7 @@ const zh: Record<Key, string> = {
   'cp.testSpeedTitle': '以「{speed}」速度向 {model} 发送测试消息？',
   'cp.testTier': 'API 报告的速度档：{tier}',
   'cp.removeModel': '移除模型…',
+  'cp.removeModelLabel': '移除模型 {model}',
   'cp.editModel': '编辑模型',
   'cp.removeModelTitle': '移除 {model}？',
   'cp.provider': '供应商',
@@ -1548,12 +2358,19 @@ const zh: Record<Key, string> = {
   'cp.webFetch': '读取网页',
   'cp.webFetchUnsupported': '这个模型不支持工具调用',
   'cp.browser': '使用浏览器',
+  'cp.pro': 'Pro 推理',
   'cp.browserNoBrowser': '这台电脑上没有找到 Google Chrome 或 Microsoft Edge',
   'cp.browserNoPackage': '这个版本没有带 Playwright MCP',
   'cp.dailyTokenLimit': '每日 token 上限（0 为不限）',
   'cp.maxToolRounds': '每回合工具调用轮数上限（0 为不限）',
   'add.meteredChat': '由供应商按 token 计费，使用你自己的 API Key。',
   'billing.metered': '按量',
+  'billing.free': '免费',
+  'billing.included': '套餐内',
+  'billing.byUse': '按量计费',
+  'billing.unknown': '计费方式未知',
+  'plan.copilotSignIn': 'Copilot 未登录。请在自己的终端运行 copilot login，然后刷新。',
+  'usage.runtimeUnreported': '运行时未提供 Token 用量',
   'billing.meteredTitle': '按 token 计费',
 };
 
@@ -1569,15 +2386,83 @@ function translate(lang: Lang, key: Key, vars?: Record<string, string | number>)
 // ---- persisted preferences ----
 
 const PREFS_KEY = 'ht.prefs';
+const WORKFLOW_SHORTCUT_KEY = 'ht.workflowShortcut';
 interface Prefs {
   lang: Lang;
   theme: Theme;
   palette: PaletteId;
   /** Your name as this app shows it; empty = the default "You". Display only: agents never see it. */
   userName: string;
+  expandApiReasoning: boolean;
+  /** The workflow button next to Relay in chats; saved on the computer with the others (#17192). */
+  showWorkflowShortcut: boolean;
 }
 export const USER_NAME_MAX = UI_USER_NAME_MAX;
-const DEFAULT_PREFS: Prefs = { lang: 'en', theme: 'system', palette: 'default', userName: '' };
+const DEFAULT_PREFS: Prefs = { lang: 'en', theme: 'system', palette: 'default', userName: '', expandApiReasoning: true, showWorkflowShortcut: false };
+
+/** Before #17192 the workflow button's setting was kept in this browser only: taken over once. */
+function legacyShortcut(): boolean {
+  try { return localStorage.getItem(WORKFLOW_SHORTCUT_KEY) === '1'; } catch { return false; }
+}
+
+/**
+ * Changes made in this browser that the computer has not confirmed yet, field by field (#17244): kept across a reload
+ * or a closed window, sent when connected, and not replaced by the computer's older values meanwhile. One list for all
+ * windows of this browser. Each change has an id of its own: a confirmed write takes out only the changes it sent, so
+ * one made again since, in any window and even to the same value, is still sent (#18137).
+ */
+const PENDING_KEY = 'ht.prefs.pending';
+interface PendingChange {
+  v: unknown;
+  id: string;
+}
+type PendingList = Record<string, PendingChange>;
+/** The stored list; null when this browser's storage cannot be used (then each window keeps its own). */
+function readPending(): PendingList | null {
+  let text: string | null;
+  try {
+    text = localStorage.getItem(PENDING_KEY);
+  } catch {
+    return null;
+  }
+  try {
+    const v = JSON.parse(text ?? 'null') as unknown;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    return Object.fromEntries(
+      Object.entries(v as Record<string, unknown>).filter(([, c]) => !!c && typeof c === 'object' && typeof (c as PendingChange).id === 'string' && 'v' in (c as object)),
+    ) as PendingList;
+  } catch {
+    return {};
+  }
+}
+/** False when the browser refused it (full, say): the window then keeps its own copy. */
+function writePending(list: PendingList): boolean {
+  try {
+    if (Object.keys(list).length) localStorage.setItem(PENDING_KEY, JSON.stringify(list));
+    else localStorage.removeItem(PENDING_KEY);
+    return true;
+  } catch {
+    // An emptied list that cannot be removed is written empty: nothing confirmed is sent again after a reload (#18025).
+    if (Object.keys(list).length) return false;
+    try {
+      localStorage.setItem(PENDING_KEY, '{}');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+/** The values of a list, as sent to the computer. */
+const valuesOf = (list: PendingList): Partial<UiPrefs> => Object.fromEntries(Object.entries(list).map(([key, c]) => [key, c.v])) as Partial<UiPrefs>;
+/** Without the changes a confirmed write sent (one made again since has another id and stays). */
+const withoutSent = (list: PendingList, sent: PendingList): PendingList => Object.fromEntries(Object.entries(list).filter(([key, c]) => sent[key]?.id !== c.id));
+let changeCount = 0;
+const changeId = () => `${Date.now().toString(36)}-${(++changeCount).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+/**
+ * The browser lock one window holds while it writes preferences (where the browser has locks), until the write's
+ * result is known: a write given up on while still on its way could land after a newer one (#18025).
+ */
+const WRITE_LOCK = 'ht.prefs.write';
 
 function loadPrefs(): Prefs {
   try {
@@ -1587,6 +2472,8 @@ function loadPrefs(): Prefs {
       theme: v?.theme === 'light' || v?.theme === 'dark' || v?.theme === 'system' ? v.theme : DEFAULT_PREFS.theme,
       palette: isPaletteId(v?.palette) ? v.palette : DEFAULT_PREFS.palette,
       userName: typeof v?.userName === 'string' ? v.userName.slice(0, USER_NAME_MAX) : DEFAULT_PREFS.userName,
+      expandApiReasoning: v?.expandApiReasoning !== false,
+      showWorkflowShortcut: typeof v?.showWorkflowShortcut === 'boolean' ? v.showWorkflowShortcut : legacyShortcut(),
     };
   } catch {
     return DEFAULT_PREFS;
@@ -1613,6 +2500,9 @@ function savePrefs(p: Prefs) {
   }
 }
 
+/** Saves some preferences on the computer: what it then has, and where that stands among its events. */
+type PrefsWrite = (p: Partial<UiPrefs>) => Promise<{ prefs: UiPrefs; eventSeq?: number }>;
+
 interface PrefsContext extends Prefs {
   t: TFunc;
   locale: string;
@@ -1620,6 +2510,9 @@ interface PrefsContext extends Prefs {
   setTheme: (t: Theme) => void;
   setPalette: (p: PaletteId) => void;
   setUserName: (name: string) => void;
+  setExpandApiReasoning: (expand: boolean) => void;
+  showWorkflowShortcut: boolean;
+  setShowWorkflowShortcut: (show: boolean) => void;
   /** The name shown for you: your own name, or the default "You". */
   userLabel: string;
   /** Your avatar image (data URL), or null for the default letter. */
@@ -1628,13 +2521,15 @@ interface PrefsContext extends Prefs {
   setUserAvatar: (dataUrl: string | null) => boolean;
   /** Whether the dark tone is in effect (explicit choice or the system setting). */
   dark: boolean;
-  /** Saves changes made here on the computer through `write` (null: not connected). */
-  syncWith: (write: ((p: UiPrefs) => Promise<unknown>) | null) => void;
+  /** Saves changes made here on the computer through `write`, only the fields changed (null: not connected). */
+  syncWith: (write: PrefsWrite | null) => void;
   /**
    * Takes the computer's preferences unless a change made here is still being saved. null = the computer has none
    * yet: with `seed`, this window's are saved there.
    */
-  adoptShared: (p: UiPrefs | null, seed: boolean) => void;
+  adoptShared: (snapshot: UiPrefsSnapshot, seed: boolean) => void;
+  /** A new connection to the computer: its events are numbered afresh (it may have restarted). */
+  newConnection: () => void;
 }
 
 const darkQuery = (): MediaQueryList | null =>
@@ -1660,18 +2555,94 @@ export const activeLang = (): Lang => currentLang;
 
 export function PrefsProvider({ children }: { children: ReactNode }) {
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
+  // The computer's latest preferences seen here: taken again once a write is confirmed, since one from another window
+  // may have come while it was on its way.
+  const shared = useRef<UiPrefsSnapshot | null>(null);
+  // The changes made in this window and not confirmed yet: what it sends when the browser's storage cannot be used (the
+  // stored list otherwise). Another window's changes are that window's to send (#18137).
+  const pending = useRef<PendingList>({});
+  // Off for this window once the stored list could not be read or written (full storage, say): its own copy counts
+  // then, so a change is still sent and a confirmed one is not sent again (#17935).
+  const stored = useRef(true);
+  // The ids of this window's changes the stored list has held: there another window can replace or confirm them.
+  const listed = useRef(new Set<string>());
+  // For a change only this window holds (the list could not take it): what the computer had in that field when it was
+  // made (null: nothing seen yet). Once the computer has something else there, the field was changed since (in another
+  // window or on another device, or by this change itself) and the older change here is not sent over it (#18184).
+  const basis = useRef(new Map<string, { value: unknown } | null>());
+  // The values this window has sent for each field (the last few): the computer showing one of them is this window's own
+  // write coming back, not a change made elsewhere (#18259).
+  const sentHere = useRef(new Map<string, unknown[]>());
+  /**
+   * A change only this window holds is dropped once the computer has something else in that field than when it was
+   * made, unless that is a value this window sent itself: a newer change from another window or device is not
+   * overwritten by it, whichever way the computer's state arrives (a broadcast or a write's answer, #18259).
+   */
+  const dropOverwritten = (prefs: UiPrefs) => {
+    const now = prefs as unknown as Record<string, unknown>;
+    pending.current = Object.fromEntries(
+      Object.entries(pending.current).filter(([key, c]) => {
+        if (listed.current.has(c.id)) return true;
+        const was = basis.current.get(c.id);
+        if (!was || sentHere.current.get(key)?.some((v) => v === now[key])) {
+          basis.current.set(c.id, { value: now[key] });
+          return true;
+        }
+        return now[key] === was.value;
+      }),
+    );
+  };
+  /** This window's own copy: without its listed changes another window has since replaced or confirmed (#18137). */
+  const own = (): PendingList => {
+    const list = readPending();
+    if (list) pending.current = Object.fromEntries(Object.entries(pending.current).filter(([key, c]) => !listed.current.has(c.id) || list[key]?.id === c.id));
+    return pending.current;
+  };
+  const unconfirmed = (): PendingList => {
+    if (!stored.current) return own();
+    const list = readPending();
+    if (list) return list;
+    stored.current = false;
+    return own();
+  };
+  const remember = (change: Partial<UiPrefs>) => {
+    const changes: PendingList = Object.fromEntries(Object.entries(change).map(([key, v]) => [key, { v, id: changeId() }]));
+    if (stored.current) {
+      const list = readPending();
+      if (list && writePending({ ...list, ...changes })) {
+        for (const c of Object.values(changes)) listed.current.add(c.id);
+        pending.current = { ...pending.current, ...changes };
+        return;
+      }
+      stored.current = false;
+    }
+    // Not in the stored list (full, say): kept in this window's own copy with what the computer has there now, and
+    // the list drops what it holds for these fields: older than this change, it must not come back after a reload (a
+    // shorter write, #18099).
+    const seen = shared.current?.prefs as Record<string, unknown> | null | undefined;
+    for (const [key, c] of Object.entries(changes)) basis.current.set(c.id, seen ? { value: seen[key] } : null);
+    pending.current = { ...own(), ...changes };
+    const list = readPending();
+    if (list && Object.keys(change).some((key) => key in list)) writePending(Object.fromEntries(Object.entries(list).filter(([key]) => !(key in change))));
+  };
   currentLang = prefs.lang;
   const [userAvatar, setAvatarState] = useState<string | null>(loadAvatar);
   const systemDark = useSystemDark();
-  const dark = prefs.theme === 'dark' || (prefs.theme === 'system' && systemDark);
-  const writer = useRef<((p: UiPrefs) => Promise<unknown>) | null>(null);
-  // A change made here that the computer does not have yet; `edits` tells a newer change from the one being saved.
-  const dirty = useRef(false);
-  const edits = useRef(0);
-  const edited = () => {
-    dirty.current = true;
-    edits.current++;
+  const [hostSystemTheme, setHostSystemTheme] = useState<UiPrefsSnapshot['systemTheme']>();
+  const effectiveTheme = prefs.theme === 'system' ? hostSystemTheme : prefs.theme;
+  const dark = effectiveTheme ? effectiveTheme === 'dark' : systemDark;
+  const writer = useRef<PrefsWrite | null>(null);
+  // Fields changed here that the computer does not have yet (kept in this browser until it confirms them).
+  const [pendingVersion, setPendingVersion] = useState(0);
+  const edited = (change: Partial<UiPrefs>) => {
+    remember(change);
+    setPendingVersion((n) => n + 1);
   };
+  // Counts connections: a write's answer counts only on the connection it was sent on; `sharedOn` is the one the
+  // latest preferences seen here came on.
+  const generation = useRef(0);
+  const sharedOn = useRef(0);
+  const apply = useRef<(snapshot: UiPrefsSnapshot) => void>(() => {});
   const latest = useRef<UiPrefs>({ ...prefs, userAvatar });
   latest.current = { ...prefs, userAvatar };
   // One write at a time, of what is current when it starts; anything asked for meanwhile goes after it.
@@ -1680,48 +2651,94 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
   const flush = useRef(() => {});
   flush.current = () => {
     const write = writer.current;
-    if (!dirty.current || !write) return;
+    if (!write || !Object.keys(unconfirmed()).length) return;
     if (writing.current) {
       again.current = true;
       return;
     }
     writing.current = true;
     again.current = false;
-    const sent = edits.current;
-    // Kept as a change to send until the computer has it: a failed write is sent again when the computer answers next.
-    const done = (ok: boolean) => {
+    // Kept to send until the computer has it: a failed write is sent again when the computer answers next.
+    const done = (sent: PendingList, saved: { prefs: UiPrefs; eventSeq?: number } | null, sameConnection: boolean) => {
+      const ok = saved !== null;
       writing.current = false;
-      if (ok && sent === edits.current) dirty.current = false;
-      if (again.current) flush.current();
+      if (ok) {
+        // Confirmed: the changes it sent, not one made since (another id, even with the same value).
+        pending.current = withoutSent(pending.current, sent);
+        // Taken out of the stored list too, also when this window keeps its own copy: a refused write left the
+        // list as it was, and a reload must not send a confirmed value again (#18025).
+        const list = readPending();
+        if (list && !writePending(withoutSent(list, sent))) stored.current = false;
+        // Then shown as the computer has them: from this answer, or from another window's change seen since. An
+        // answer from before a new connection (the computer may have restarted) is not taken: what the new
+        // connection has sent is shown, and before it sent anything what is shown stays (#18099, #18137).
+        if (sameConnection) {
+          const seen = shared.current;
+          const newer = typeof saved.eventSeq === 'number' && (seen?.eventSeq === undefined || saved.eventSeq >= seen.eventSeq);
+          if (newer || !seen) {
+            shared.current = { ...seen, prefs: saved.prefs, eventSeq: saved.eventSeq };
+            sharedOn.current = generation.current;
+          }
+          if (shared.current!.prefs) dropOverwritten(shared.current!.prefs);
+          apply.current(shared.current!);
+        } else if (shared.current && sharedOn.current === generation.current) {
+          if (shared.current.prefs) dropOverwritten(shared.current.prefs);
+          apply.current(shared.current);
+        }
+      }
+      if (again.current || (ok && Object.keys(unconfirmed()).length)) flush.current();
     };
-    void write(latest.current).then(
-      () => done(true),
-      () => done(false),
-    );
+    // One window of this browser writes at a time, sending what is unconfirmed when its turn comes: a value another
+    // window has sent or changed since is not sent again from an older copy (#17935).
+    const turn = async () => {
+      const sent = { ...unconfirmed() };
+      if (!Object.keys(sent).length) {
+        writing.current = false;
+        if (again.current) flush.current();
+        return;
+      }
+      let saved: { prefs: UiPrefs; eventSeq?: number } | null;
+      const connection = generation.current;
+      try {
+        for (const [key, v] of Object.entries(valuesOf(sent))) sentHere.current.set(key, [...(sentHere.current.get(key) ?? []), v].slice(-4));
+        const answer = await write(valuesOf(sent));
+        saved = answer && typeof answer === 'object' && answer.prefs ? answer : { prefs: { ...latest.current } };
+      } catch {
+        saved = null;
+      }
+      done(sent, saved, connection === generation.current);
+    };
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    void (locks ? locks.request(WRITE_LOCK, turn) : turn()).catch(() => {
+      writing.current = false;
+    });
   };
   useEffect(() => {
-    if (!dirty.current || !writer.current) return;
+    if (!Object.keys(unconfirmed()).length || !writer.current) return;
     const timer = setTimeout(() => flush.current(), 300);
     return () => clearTimeout(timer);
-  }, [prefs, userAvatar]);
-  const syncWith = useCallback((write: ((p: UiPrefs) => Promise<unknown>) | null) => {
+  }, [pendingVersion]);
+  const syncWith = useCallback((write: PrefsWrite | null) => {
     writer.current = write;
     flush.current();
   }, []);
-  const adoptShared = useCallback((p: UiPrefs | null, seed: boolean) => {
-    if (!p && seed) dirty.current = true;
-    if (!p || dirty.current) {
-      flush.current();
-      return;
-    }
+  apply.current = (snapshot: UiPrefsSnapshot) => {
+    const remote = !!remoteHost();
+    const saved = snapshot.prefs ?? (remote ? { ...DEFAULT_PREFS, userAvatar: null } : null);
+    if (!saved) return;
+    // Fields changed here and not confirmed yet keep the value set here; the others take the computer's.
+    const p = { ...saved, ...valuesOf(unconfirmed()) } as UiPrefs;
     const next: Prefs = {
       lang: p.lang === 'zh' ? 'zh' : 'en',
       theme: p.theme === 'light' || p.theme === 'dark' ? p.theme : 'system',
       palette: isPaletteId(p.palette) ? p.palette : DEFAULT_PREFS.palette,
       userName: p.userName.slice(0, USER_NAME_MAX),
+      expandApiReasoning: p.expandApiReasoning !== false,
+      showWorkflowShortcut: p.showWorkflowShortcut === true,
     };
     setPrefs((cur) =>
-      cur.lang === next.lang && cur.theme === next.theme && cur.palette === next.palette && cur.userName === next.userName ? cur : next,
+      cur.lang === next.lang && cur.theme === next.theme && cur.palette === next.palette && cur.userName === next.userName &&
+        cur.expandApiReasoning === next.expandApiReasoning && cur.showWorkflowShortcut === next.showWorkflowShortcut ? cur : next,
     );
     const avatar = isAgentAvatar(p.userAvatar) ? p.userAvatar : null;
     setAvatarState(avatar);
@@ -1731,40 +2748,74 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
     } catch {
       // only the copy for the first paint
     }
+  };
+  const adoptShared = useCallback((snapshot: UiPrefsSnapshot, seed: boolean) => {
+    if (remoteHost()) setHostSystemTheme(snapshot.systemTheme);
+    // An event older than what a confirmed write here showed changes nothing (a read when connecting always counts:
+    // after a restart of the computer its events count from the start again).
+    const event = (snapshot as { type?: string }).type === 'ui-prefs.updated';
+    const seen = shared.current?.eventSeq;
+    if (event && seen !== undefined && snapshot.eventSeq !== undefined && snapshot.eventSeq < seen) return;
+    shared.current = snapshot;
+    sharedOn.current = generation.current;
+    if (snapshot.prefs) dropOverwritten(snapshot.prefs);
+    // The computer has none yet: this window's become them.
+    if (!snapshot.prefs && seed) remember({ ...latest.current, ...valuesOf(unconfirmed()) });
+    // The workflow button turned on in this browser before #17192: taken over while the computer has no choice for it
+    // (one made since, on or off, is newer and stays).
+    if (snapshot.prefs && snapshot.prefs.showWorkflowShortcut === undefined && legacyShortcut() && !('showWorkflowShortcut' in unconfirmed())) {
+      remember({ showWorkflowShortcut: true });
+    }
+    apply.current(snapshot);
+    flush.current();
+  }, []);
+  const newConnection = useCallback(() => {
+    // What is shown stays; only the numbering a newer event is told by starts over (#17935).
+    generation.current++;
+    if (shared.current) shared.current = { ...shared.current, eventSeq: undefined };
   }, []);
   // Layout effect: apply colors before paint so switching (and first load) does not flash the default palette.
   useLayoutEffect(() => {
     savePrefs(prefs);
     const root = document.documentElement;
     root.lang = prefs.lang === 'zh' ? 'zh-CN' : 'en';
-    if (prefs.theme === 'system') root.removeAttribute('data-theme');
-    else root.setAttribute('data-theme', prefs.theme);
+    if (effectiveTheme) root.setAttribute('data-theme', effectiveTheme);
+    else root.removeAttribute('data-theme');
     const vars = paletteVars(prefs.palette, dark);
     for (const name of PALETTE_VAR_NAMES) root.style.removeProperty(name);
     if (vars) for (const [name, v] of Object.entries(vars)) root.style.setProperty(name, v);
     root.dataset.palette = prefs.palette;
-  }, [prefs, dark]);
+  }, [prefs, effectiveTheme, dark]);
   const value = useMemo<PrefsContext>(
     () => ({
       ...prefs,
+      setShowWorkflowShortcut: (showWorkflowShortcut) => {
+        edited({ showWorkflowShortcut });
+        setPrefs((p) => ({ ...p, showWorkflowShortcut }));
+      },
       dark,
       locale: prefs.lang === 'zh' ? 'zh-CN' : 'en-US',
       t: (key, vars) => translate(prefs.lang, key, vars),
       setLang: (lang) => {
-        edited();
+        edited({ lang });
         setPrefs((p) => ({ ...p, lang }));
       },
       setTheme: (theme) => {
-        edited();
+        edited({ theme });
         setPrefs((p) => ({ ...p, theme }));
       },
       setPalette: (palette) => {
-        edited();
+        edited({ palette });
         setPrefs((p) => ({ ...p, palette }));
       },
-      setUserName: (userName) => {
-        edited();
-        setPrefs((p) => ({ ...p, userName: userName.slice(0, USER_NAME_MAX) }));
+      setUserName: (name) => {
+        const userName = name.slice(0, USER_NAME_MAX);
+        edited({ userName });
+        setPrefs((p) => ({ ...p, userName }));
+      },
+      setExpandApiReasoning: (expandApiReasoning) => {
+        edited({ expandApiReasoning });
+        setPrefs((p) => ({ ...p, expandApiReasoning }));
       },
       userLabel: prefs.userName.trim() || translate(prefs.lang, 'common.you'),
       userAvatar,
@@ -1776,14 +2827,15 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
           // Without the copy here it still lives on the computer.
           if (!writer.current) return false;
         }
-        edited();
+        edited({ userAvatar: dataUrl });
         setAvatarState(dataUrl);
         return true;
       },
       syncWith,
       adoptShared,
+      newConnection,
     }),
-    [prefs, dark, userAvatar, syncWith, adoptShared],
+    [prefs, dark, userAvatar, syncWith, adoptShared, newConnection],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

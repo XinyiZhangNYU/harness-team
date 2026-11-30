@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ATTACHMENT_LIMITS, IMAGE_MIME_TYPES, type AttachmentInfo } from '../../shared/protocol.ts';
 import { api } from './api.ts';
-import { viewQuery } from './auth.ts';
+import { authHeaders, viewQuery } from './auth.ts';
 import type { TFunc } from './i18n.tsx';
 
 /** An attachment in the composer before the message is sent. */
@@ -13,7 +13,7 @@ export interface DraftAttachment {
   image: boolean;
   /** Local object URL for the thumbnail (revoked when the draft goes away). */
   preview: string | null;
-  state: 'uploading' | 'ready' | 'failed';
+  state: 'uploading' | 'checking' | 'ready' | 'failed';
   info?: AttachmentInfo;
   error?: string;
 }
@@ -23,9 +23,15 @@ export interface AttachmentDrafts {
   add: (files: File[]) => void;
   remove: (key: string) => void;
   /** After a successful send: the server now owns the files, only local previews are released. */
-  clear: () => void;
+  clearSent: (files: DraftAttachment[]) => void;
   /** Files already on the server (a withdrawn message's) become drafts again, as they were sent. */
   adopt: (infos: AttachmentInfo[]) => void;
+  checkWorkflow: (files: DraftAttachment[], clientMessageId: string) => Promise<boolean>;
+  /**
+   * These uploaded files are not deleted when this composer goes away or drops them (a send still to go out takes
+   * them); returns the function that ends this.
+   */
+  retain: (ids: string[]) => () => void;
   ready: boolean;
 }
 
@@ -66,32 +72,73 @@ export function isImageFile(f: File): boolean {
   return IMAGE_TYPES.has(f.type);
 }
 
-/** Files the user is about to send in one room. Uploads start right away; unsent ones are deleted on room change. */
-export function useAttachmentDrafts(roomId: string, t: TFunc, onError: (err: unknown) => void): AttachmentDrafts {
-  const [drafts, setDrafts] = useState<DraftAttachment[]>([]);
+/** The room's composer owns its uploads. Saved files can also be referenced by another window. */
+export function useAttachmentDrafts(roomId: string, t: TFunc, onError: (err: unknown) => void, keep: boolean, saved?: (AttachmentInfo | null)[], savedMessageId?: string): AttachmentDrafts {
+  const [drafts, setDrafts] = useState<DraftAttachment[]>(() => (saved ?? []).map((info) => info ? {
+    key: `a${++seq}`, name: info.name, size: info.size, image: info.kind === 'image',
+    preview: info.kind === 'image' ? attachmentUrl(info.id) : null, state: 'checking', info,
+  } : {
+    key: `a${++seq}`, name: t('attach.interruptedName'), size: 0, image: false,
+    preview: null, state: 'failed', error: t('attach.reattach'),
+  }));
   const live = useRef<DraftAttachment[]>([]);
   live.current = drafts;
-  const room = useRef(roomId);
+  const room = useRef<string | null>(roomId);
+  const retained = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    if (keep) for (const d of drafts) if (d.info) retained.current.add(d.info.id);
+  }, [drafts, keep]);
 
   const patch = useCallback((key: string, p: Partial<DraftAttachment>) => {
     setDrafts((list) => list.map((d) => (d.key === key ? { ...d, ...p } : d)));
   }, []);
 
+  const checkFile = useCallback(async (file: DraftAttachment, clientMessageId?: string, signal?: AbortSignal) => {
+    if (!file.info) return false;
+    const query = clientMessageId ? `?${new URLSearchParams({ clientMessageId })}` : '';
+    const response = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/attachments/${encodeURIComponent(file.info.id)}/draft${query}`, {
+      method: 'HEAD', headers: authHeaders(), signal, cache: 'no-store',
+    });
+    if (signal?.aborted) return false;
+    if (response.ok) {
+      if (file.state !== 'ready') patch(file.key, { state: 'ready', error: undefined });
+      return true;
+    }
+    if (response.status !== 404 && response.status !== 409) throw new Error(t('attach.checkFailed'));
+    patch(file.key, { state: 'failed', preview: null, error: t(response.status === 409 ? 'attach.claimed' : 'attach.reattach') });
+    return false;
+  }, [patch, roomId, t]);
+
+  const checkWorkflow = async (files: DraftAttachment[], clientMessageId: string) =>
+    (await Promise.all(files.map((file) => checkFile(file, clientMessageId)))).every(Boolean);
+
   useEffect(() => {
     room.current = roomId;
     return () => {
-      // Leaving the room (or unmounting) drops unsent drafts: free previews, delete uploads (else swept after a day).
+      room.current = null;
       for (const d of live.current) {
-        if (d.preview) URL.revokeObjectURL(d.preview);
-        if (d.info) void api.deleteAttachment(d.info.id).catch(() => {});
+        if (d.preview?.startsWith('blob:')) URL.revokeObjectURL(d.preview);
+        if (d.info && !retained.current.has(d.info.id)) void api.deleteAttachment(d.info.id).catch(() => {});
       }
-      setDrafts([]);
     };
   }, [roomId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    for (const file of live.current) {
+      if (file.state !== 'checking') continue;
+      void checkFile(file, savedMessageId, controller.signal).catch(() => {
+        // A temporary connection failure is retried when sending; keep the saved file in the draft.
+        if (!controller.signal.aborted) patch(file.key, { state: 'ready' });
+      });
+    }
+    return () => controller.abort();
+  }, [checkFile, patch, savedMessageId]);
 
   const add = useCallback(
     (files: File[]) => {
       const room0 = room.current;
+      if (room0 === null) return;
       const free = ATTACHMENT_LIMITS.perMessage - live.current.length;
       if (files.length > free) onError(new Error(t('attach.tooMany', { n: ATTACHMENT_LIMITS.perMessage })));
       const next: DraftAttachment[] = files.slice(0, Math.max(free, 0)).map((f) => {
@@ -122,8 +169,8 @@ export function useAttachmentDrafts(roomId: string, t: TFunc, onError: (err: unk
   const remove = useCallback((key: string) => {
     const d = live.current.find((x) => x.key === key);
     if (!d) return;
-    if (d.preview) URL.revokeObjectURL(d.preview);
-    if (d.info) void api.deleteAttachment(d.info.id).catch(() => {});
+    if (d.preview?.startsWith('blob:')) URL.revokeObjectURL(d.preview);
+    if (d.info && !retained.current.has(d.info.id)) void api.deleteAttachment(d.info.id).catch(() => {});
     setDrafts((list) => list.filter((x) => x.key !== key));
   }, []);
 
@@ -142,13 +189,23 @@ export function useAttachmentDrafts(roomId: string, t: TFunc, onError: (err: unk
     if (next.length) setDrafts((list) => [...list, ...next]);
   }, []);
 
-  const clear = useCallback(() => {
-    for (const d of live.current) if (d.preview) URL.revokeObjectURL(d.preview);
-    live.current = [];
-    setDrafts([]);
+  const clearSent = useCallback((files: DraftAttachment[]) => {
+    if (!files.length) return;
+    const keys = new Set(files.map((file) => file.key));
+    for (const d of live.current) if (keys.has(d.key) && d.preview?.startsWith('blob:')) URL.revokeObjectURL(d.preview);
+    setDrafts((list) => list.filter((file) => !keys.has(file.key)));
   }, []);
 
-  return { drafts, add, remove, clear, adopt, ready: drafts.every((d) => d.state === 'ready') };
+  const retain = useCallback((ids: string[]) => {
+    // Only those not kept already (a workflow draft keeps its files anyway).
+    const added = ids.filter((id) => !retained.current.has(id));
+    for (const id of added) retained.current.add(id);
+    return () => {
+      for (const id of added) retained.current.delete(id);
+    };
+  }, []);
+
+  return { drafts, add, remove, clearSent, adopt, checkWorkflow, retain, ready: drafts.every((d) => d.state === 'ready') };
 }
 
 /** Same-origin URL of a stored attachment (the session cookie authenticates it). */

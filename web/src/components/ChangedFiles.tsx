@@ -9,6 +9,8 @@ import { Icon } from './Icon.tsx';
 export interface TurnChanges {
   runtime: RuntimeKind;
   files: FileChange[];
+  /** From `/diff`: the git changes of the member's folder, not what a turn's edit tools changed. */
+  git?: boolean;
 }
 
 /**
@@ -45,7 +47,7 @@ export function collectTurnChanges(messages: Message[]): Map<string, TurnChanges
   const out = new Map<string, TurnChanges>();
   for (const [key, c] of changes) {
     const last = lastOfTurn.get(key);
-    if (last) out.set(last, { runtime: c.runtime, files: c.files });
+    if (last) out.set(last, { runtime: c.runtime, files: c.files, ...(key.includes('\u0000ht-diff:') ? { git: true } : {}) });
   }
   return out;
 }
@@ -81,7 +83,8 @@ function DiffLines(props: { diff: string }) {
 export function ChangedFiles(props: { changes: TurnChanges; handle?: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const { files, runtime } = props.changes;
+  const { files, runtime, git } = props.changes;
+  const title = git && props.handle ? t('diff.titleGit', { handle: props.handle }) : props.handle ? t('diff.titleBy', { handle: props.handle }) : t('diff.title');
   const totals = files.reduce(
     (acc, f) => {
       const n = countLines(f.diff);
@@ -101,11 +104,16 @@ export function ChangedFiles(props: { changes: TurnChanges; handle?: string }) {
         <Dialog
           title={
             <>
-              {props.handle ? t('diff.titleBy', { handle: props.handle }) : t('diff.title')}{' '}
-              <HelpTip text={runtime === 'claude' ? t('diff.noteClaude') : t('diff.note')} />
+              {title}
+              {!git && (
+                <>
+                  {' '}
+                  <HelpTip text={runtime === 'claude' ? t('diff.noteClaude') : t('diff.note')} />
+                </>
+              )}
             </>
           }
-          label={props.handle ? t('diff.titleBy', { handle: props.handle }) : t('diff.title')}
+          label={title}
           className="diff-dialog"
           onClose={() => setOpen(false)}
         >

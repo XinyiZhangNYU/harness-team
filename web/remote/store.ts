@@ -1,6 +1,9 @@
 import { isRelayUrl, type PairedComputer } from '../../shared/remote-client.ts';
 
 const KEY = 'ht.remote.computers';
+type ComputerChange = { computer: PairedComputer } | { desktopId: string; deviceId?: string };
+let savedComputers: PairedComputer[] = [];
+const pendingChanges: ComputerChange[] = [];
 /** The computer this window shows (`#import=` / `#open=`); kept in sessionStorage, for this window only. */
 const IMPORTED = 'ht.remote.imported';
 
@@ -78,39 +81,67 @@ export function importedComputer(desktopId: string): { computer: PairedComputer;
   }
 }
 
-export function loadComputers(): PairedComputer[] {
+/** Refresh the saved list even while this page has unsaved changes, so changes in another page are preserved. */
+function readSavedComputers(): boolean {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) ?? '[]') as unknown;
-    if (!Array.isArray(raw)) return [];
-    return raw.filter(
+    savedComputers = Array.isArray(raw) ? raw.filter(
       (c): c is PairedComputer =>
         !!c && typeof c === 'object' && typeof c.desktopId === 'string' && typeof c.deviceId === 'string' && typeof c.deviceSecret === 'string' && typeof c.relayUrl === 'string',
-    );
+    ) : [];
+    return true;
   } catch {
-    return [];
+    // Storage can become unavailable after the list has already been opened.
+    return false;
   }
 }
 
-function save(list: PairedComputer[]): void {
+function applyComputerChanges(): PairedComputer[] {
+  const computers = new Map(savedComputers.map((computer) => [computer.desktopId, computer]));
+  for (const change of pendingChanges) {
+    if ('computer' in change) {
+      computers.delete(change.computer.desktopId);
+      computers.set(change.computer.desktopId, change.computer);
+    } else if (change.deviceId === undefined || computers.get(change.desktopId)?.deviceId === change.deviceId) {
+      computers.delete(change.desktopId);
+    }
+  }
+  return [...computers.values()];
+}
+
+export function loadComputers(): PairedComputer[] {
+  readSavedComputers();
+  return applyComputerChanges();
+}
+
+export function computerStorageUnavailable(): boolean {
+  return pendingChanges.length > 0;
+}
+
+function save(change: ComputerChange): PairedComputer[] {
+  pendingChanges.push(change);
+  const canRead = readSavedComputers();
+  const list = applyComputerChanges();
+  // Never overwrite storage using an out-of-date snapshot if reads are still blocked.
+  if (!canRead) return list;
   try {
     localStorage.setItem(KEY, JSON.stringify(list));
+    savedComputers = list;
+    pendingChanges.length = 0;
   } catch {
-    // storage blocked: the pairing lasts as long as this page
+    // Keep only this page's changes pending so the next write can merge with other pages.
   }
+  return list;
 }
 
 /** Adds or replaces (pairing the same computer again gives a new device id). */
 export function addComputer(c: PairedComputer): PairedComputer[] {
-  const list = [...loadComputers().filter((x) => x.desktopId !== c.desktopId), c];
-  save(list);
-  return list;
+  return save({ computer: c });
 }
 
 /** Forgets a computer; with `deviceId`, only that pairing of it (not one made again since). */
 export function forgetComputer(desktopId: string, deviceId?: string): PairedComputer[] {
-  const list = loadComputers().filter((x) => x.desktopId !== desktopId || (deviceId !== undefined && x.deviceId !== deviceId));
-  save(list);
-  return list;
+  return save({ desktopId, deviceId });
 }
 
 export type Platform = 'ios' | 'android' | 'windows' | 'mac' | 'linux' | 'other';

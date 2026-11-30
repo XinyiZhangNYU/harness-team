@@ -10,18 +10,27 @@
 | @noble/curves | 2.4.0 | MIT | 运行时 |
 | @noble/hashes | 2.4.0 | MIT | 运行时 |
 | @playwright/mcp | 0.0.84 | Apache-2.0 | 运行时 |
+| @types/js-yaml | 4.0.9 | MIT | 开发 |
 | @types/node | 24.19.2 | MIT | 开发 |
 | @types/react | 19.3.0 | MIT | 开发 |
 | @types/react-dom | 19.3.0 | MIT | 开发 |
 | @types/ws | 8.18.2 | MIT | 开发 |
 | @vitejs/plugin-react | 6.2.1 | MIT | 开发 |
+| @xterm/addon-fit | 0.11.0 | MIT | 运行时 |
+| @xterm/addon-serialize | 0.14.0 | MIT | 运行时 |
+| @xterm/headless | 6.0.0 | MIT | 运行时 |
+| @xterm/xterm | 6.0.0 | MIT | 运行时 |
 | electron | 44.9.3 | MIT | 开发 |
 | electron-builder | 26.18.0 | MIT | 开发 |
+| js-yaml | 4.3.2 | MIT | 开发 |
 | jsqr | 1.4.0 | Apache-2.0 | 开发 |
+| node-pty | 1.1.0 | MIT | 运行时 |
 | react | 19.3.1 | MIT | 开发 |
 | react-dom | 19.3.1 | MIT | 开发 |
 | react-markdown | 10.1.0 | MIT | 开发 |
 | remark-gfm | 4.0.1 | MIT | 开发 |
+| sherpa-onnx-node | 2.0.3 | Apache-2.0 | 运行时 |
+| smol-toml | 1.9.1 | BSD-3-Clause | 运行时 |
 | typescript | 7.0.2 | Apache-2.0 | 开发 |
 | uqr | 0.1.3 | MIT | 开发 |
 | vite | 8.3.6 | MIT | 开发 |
@@ -31,9 +40,9 @@
 
 ## 已安装包汇总（含传递依赖）
 
-- 运行时：7 个 —— MIT ×4，Apache-2.0 ×3
-- 开发：422 个 —— MIT ×343，ISC ×37，Apache-2.0 ×11，BSD-3-Clause ×10，BlueOak-1.0.0 ×8，BSD-2-Clause ×5，MPL-2.0 ×2，Python-2.0 ×1，WTFPL OR ISC ×1，WTFPL ×1，0BSD ×1，(MIT OR CC0-1.0) ×1，(WTFPL OR MIT) ×1
-- 锁文件中另有 44 个未安装的可选平台包（其他操作系统/CPU 的原生二进制），未计入。
+- 运行时：16 个 —— MIT ×10，Apache-2.0 ×5，BSD-3-Clause ×1
+- 开发：423 个 —— MIT ×344，ISC ×37，Apache-2.0 ×11，BSD-3-Clause ×10，BlueOak-1.0.0 ×8，BSD-2-Clause ×5，MPL-2.0 ×2，Python-2.0 ×1，WTFPL OR ISC ×1，WTFPL ×1，0BSD ×1，(MIT OR CC0-1.0) ×1，(WTFPL OR MIT) ×1
+- 锁文件中另有 50 个未安装的可选平台包（其他操作系统/CPU 的原生二进制），未计入。
 
 ## 需要关注的许可证
 
@@ -53,7 +62,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 ## 未纳入的组件
 
 - Node.js 内置 `node:sqlite`（SQLite 为公有领域）随 Node 运行时提供，不是 npm 依赖。
-- **Windows 桌面安装包（可选）**：`electron`、`electron-builder` 在上表中记为开发依赖，但安装包会**分发 Electron 运行时**（MIT，安装目录 `LICENSE.electron.txt`），其中包含 Chromium、Node.js、V8 等组件，各自许可证汇总于安装目录 `LICENSES.chromium.html`（Electron 随附生成）；其中 `ffmpeg.dll` 为 FFmpeg（LGPL-2.1-or-later，动态链接，可替换）。安装包内的 npm 运行时依赖只有 `ws`、`zod`；前端以构建后的 `web/dist` 形式分发（React 等，MIT）。见根目录 `NOTICE`。
+- **Windows 桌面安装包（可选）**：`electron`、`electron-builder` 在上表中记为开发依赖，但安装包会**分发 Electron 运行时**（MIT，安装目录 `LICENSE.electron.txt`），其中包含 Chromium、Node.js、V8 等组件，各自许可证汇总于安装目录 `LICENSES.chromium.html`（Electron 随附生成）；其中 `ffmpeg.dll` 为 FFmpeg（LGPL-2.1-or-later，动态链接，可替换）。安装包包含 npm 运行时依赖；前端以构建后的 `web/dist` 形式分发（React、xterm.js 等）。见根目录 `NOTICE`。
 - Codex CLI（`codex app-server`）与 Claude Code CLI（`claude`）均为用户本机自行安装的外部程序，本项目只以子进程调用，不作为 npm 依赖、不随本项目分发或打包、不修改。Claude Code 为 Anthropic 专有软件（受 Anthropic 条款约束）；Claude Agent SDK（专有许可）未引入。
 
 ## 全部已安装包
@@ -99,6 +108,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | @types/fs-extra | 9.0.13 | MIT | 开发 |
 | @types/hast | 3.0.5 | MIT | 开发 |
 | @types/http-cache-semantics | 4.2.0 | MIT | 开发 |
+| @types/js-yaml | 4.0.9 | MIT | 开发 |
 | @types/keyv | 3.1.4 | MIT | 开发 |
 | @types/mdast | 4.0.4 | MIT | 开发 |
 | @types/ms | 2.1.0 | MIT | 开发 |
@@ -115,6 +125,10 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | @vitest/mocker | 5.1.0 | MIT | 开发 |
 | @vitest/spy | 5.1.0 | MIT | 开发 |
 | @xmldom/xmldom | 0.8.15 | MIT | 开发 |
+| @xterm/addon-fit | 0.11.0 | MIT | 运行时 |
+| @xterm/addon-serialize | 0.14.0 | MIT | 运行时 |
+| @xterm/headless | 6.0.0 | MIT | 运行时 |
+| @xterm/xterm | 6.0.0 | MIT | 运行时 |
 | abbrev | 4.0.0 | ISC | 开发 |
 | agent-base | 7.1.4 | MIT | 开发 |
 | ajv | 8.20.0 | MIT | 开发 |
@@ -359,9 +373,11 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | ms | 2.1.3 | MIT | 开发 |
 | nanoid | 3.3.20 | MIT | 开发 |
 | node-abi | 4.40.0 | MIT | 开发 |
+| node-addon-api | 7.1.1 | MIT | 运行时 |
 | node-api-version | 0.2.1 | MIT | 开发 |
 | node-gyp | 12.4.0 | MIT | 开发 |
 | node-int64 | 0.4.0 | MIT | 开发 |
+| node-pty | 1.1.0 | MIT | 运行时 |
 | nopt | 9.0.0 | ISC | 开发 |
 | normalize-url | 6.1.0 | MIT | 开发 |
 | object-keys | 1.1.1 | MIT | 开发 |
@@ -421,8 +437,11 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | serialize-error | 7.0.1 | MIT | 开发 |
 | shebang-command | 2.0.0 | MIT | 开发 |
 | shebang-regex | 3.0.0 | MIT | 开发 |
+| sherpa-onnx-node | 2.0.3 | Apache-2.0 | 运行时 |
+| sherpa-onnx-win-x64 | 2.0.3 | Apache-2.0 | 运行时 |
 | signal-exit | 3.0.7 | ISC | 开发 |
 | simple-update-notifier | 2.0.0 | MIT | 开发 |
+| smol-toml | 1.9.1 | BSD-3-Clause | 运行时 |
 | source-map | 0.6.1 | BSD-3-Clause | 开发 |
 | source-map-js | 1.2.2 | BSD-3-Clause | 开发 |
 | source-map-support | 0.5.21 | MIT | 开发 |

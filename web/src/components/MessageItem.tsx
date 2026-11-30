@@ -8,9 +8,12 @@ import { formatTime, fullTime, splitNotice } from '../format.ts';
 import { usePrefs, type TFunc, useNoticeText } from '../i18n.tsx';
 import { CITATION_HREF, citationsAsText, extractCitations, localLinkPath } from '../file-citations.ts';
 import { AttachmentGrid, FileCitationChip } from './Attachments.tsx';
-import { DeliveryChips } from './DeliveryChips.tsx';
+import { MessageDeliveryChips } from './DeliveryChips.tsx';
+import { HandoffMenu, HandoffMessage, type HandoffSelection } from './Handoff.tsx';
+import { CopyButton, copyText } from './CopyButton.tsx';
 import { Icon } from './Icon.tsx';
 import { AgentAvatar, RuntimeBadge } from './RuntimeBadge.tsx';
+import { WorkflowProposalCard, WorkflowRunCard, WorkflowStepMessage, type WorkflowActivity } from './Workflow.tsx';
 import { ActivityItem, ApprovalCard, QuotaCard, ResumeCard, SessionChoiceCard } from './RuntimeEvents.tsx';
 
 function statusLabel(t: TFunc, s: Message['status']): string | null {
@@ -22,52 +25,7 @@ const intentLabel = (t: TFunc, i: MessageIntent) => t(`intent.${i}`);
 /** Markdown images show their alt text instead of being fetched. */
 export const NO_IMAGES: Components = { img: ({ alt }) => (alt ? <span>{alt}</span> : null) };
 
-/** Copies text from a click; falls back to a selection copy where the Clipboard API is refused (embedded views). */
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const back = document.activeElement as HTMLElement | null;
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      return document.execCommand('copy');
-    } catch {
-      return false;
-    } finally {
-      ta.remove();
-      back?.focus();
-    }
-  }
-}
-
-/** An icon button that copies `text()`; shows a tick for a moment after it worked. */
-function CopyButton({ text, className, label }: { text: () => string; className: string; label: 'msg.copyCode' | 'msg.copyReply' }) {
-  const { t } = usePrefs();
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const id = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(id);
-  }, [copied]);
-  const title = t(copied ? 'msg.copied' : label);
-  return (
-    <button
-      type="button"
-      className={`${className}${copied ? ' copied' : ''}`}
-      onClick={() => void copyText(text()).then((ok) => ok && setCopied(true))}
-      title={title}
-      aria-label={title}
-    >
-      <Icon name={copied ? 'check' : 'copy'} size={14} />
-    </button>
-  );
-}
+export { CopyButton, copyText };
 
 /** A code block with a copy button in its top-right corner. */
 function CodeBlock({ node: _node, children, ...rest }: ComponentProps<'pre'> & { node?: unknown }) {
@@ -138,6 +96,13 @@ export const MessageItem = memo(function MessageItem(props: {
   senderWorkspace?: string;
   /** The reply of a running `/compact`. */
   compacting?: boolean;
+  onHandoff?: HandoffSelection;
+  onActionError?: (err: unknown) => void;
+  offline?: boolean;
+  /** Goes up when workflow templates change (a proposal card lists them again). */
+  templatesRevision?: number;
+  compactResume?: boolean;
+  workflowActivity?: WorkflowActivity;
 }) {
   const { t, locale, userAvatar, userLabel } = usePrefs();
   const noticeText = useNoticeText();
@@ -147,16 +112,9 @@ export const MessageItem = memo(function MessageItem(props: {
       {formatTime(m.createdAt, locale)}
     </time>
   );
-  const onWithdraw = props.onWithdraw;
-  const onSteer = props.onSteer;
-  const chips = props.deliveries?.length ? (
-    <DeliveryChips
-      deliveries={props.deliveries}
-      agents={props.agents ?? {}}
-      onWithdraw={m.senderKind === 'user' && onWithdraw ? (edit) => onWithdraw(m, edit) : undefined}
-      onSteer={(m.senderKind === 'user' || m.senderKind === 'agent') && m.meta?.type !== 'command' && onSteer ? () => onSteer(m) : undefined}
-    />
-  ) : null;
+  const handoffMeta = m.meta?.type === 'handoff' ? m.meta : null;
+  const chips = <MessageDeliveryChips message={m} deliveries={props.deliveries} agents={props.agents ?? {}}
+    onWithdraw={props.onWithdraw} onSteer={props.onSteer} />;
   if (m.meta?.type === 'withdrawn') {
     return (
       <div className="msg-system" data-seq={m.seq}>
@@ -168,11 +126,26 @@ export const MessageItem = memo(function MessageItem(props: {
 
   const noticeMeta = m.meta?.type === 'notice' ? m.meta.notice : null;
   const body = noticeText(noticeMeta, m.body);
+  if (m.meta?.type === 'workflowStep') {
+    return (
+      <article className="msg workflow-step" data-seq={m.seq}>
+        <div className="msg-main">
+          <header className="msg-head">
+            <span className="msg-sender">{t('flow.title')}</span>
+            <span className="muted">{t('flow.startedBy', { name: userLabel })}</span>
+            <span className="msg-time">{time}</span>
+          </header>
+          <WorkflowStepMessage meta={m.meta} body={body} to={props.agents?.[m.meta.toAgentId]} />
+          {chips}
+        </div>
+      </article>
+    );
+  }
   if (m.kind === 'system' && m.meta?.type === 'notice' && m.meta.quota) {
     return <QuotaCard message={m} sender={props.agents?.[m.meta.quota.agentId]} members={props.members ?? []} />;
   }
   if (m.kind === 'system' && m.meta?.type === 'notice' && m.meta.resume) {
-    return <ResumeCard message={m} agents={props.agents ?? {}} />;
+    return <ResumeCard message={m} agents={props.agents ?? {}} compact={props.compactResume} />;
   }
   if (m.kind === 'system' && m.meta?.type === 'notice' && m.meta.sessionChoice) {
     return <SessionChoiceCard message={m} sender={props.agents?.[m.meta.sessionChoice.agentId]} />;
@@ -207,6 +180,9 @@ export const MessageItem = memo(function MessageItem(props: {
   if (m.kind === 'approval') return <ApprovalCard message={m} sender={sender} showAvatar={props.showAvatar} />;
 
   const isUser = m.senderKind === 'user';
+  const handoff = m.senderKind === 'agent' && m.kind === 'chat' && m.status !== 'streaming' && m.replyTo !== null && meta?.via !== 'team_mcp' && props.onHandoff && props.members
+    ? <HandoffMenu source={m} members={props.members} onSelect={props.onHandoff} fromHandle={sender?.handle ?? '?'} />
+    : null;
   const name = isUser ? userLabel : sender ? `${sender.displayName}${sender.deletedAt ? ` ${t('msg.deleted')}` : ''}` : t('msg.unknown');
   const status = props.compacting && m.status === 'streaming' ? t('msg.compacting') : statusLabel(t, m.status);
   return (
@@ -235,7 +211,7 @@ export const MessageItem = memo(function MessageItem(props: {
         )}
         {status &&<span className={`msg-status st-${m.status}`}>{status}</span>}
       </header>
-      {(body || !m.attachments?.length) && (
+      {(body || (!m.attachments?.length && !handoffMeta && m.meta?.type !== 'workflow')) && m.meta?.type !== 'workflowProposal' && (
         <div className={`msg-body markdown${noticeMeta ? ' msg-body-notice' : ''}`}>
           {body ? (
             // react-markdown does not render raw HTML by default. Images are not loaded at all: a same-origin URL would be
@@ -248,9 +224,27 @@ export const MessageItem = memo(function MessageItem(props: {
         </div>
       )}
       {m.attachments?.length ? <AttachmentGrid roomId={m.roomId} attachments={m.attachments} /> : null}
-      {!isUser && body && m.status !== 'streaming' && (
+      {m.meta?.type === 'workflowProposal' && (
+        <WorkflowProposalCard roomId={m.roomId} messageId={m.id} originalBody={m.body} proposal={m.meta.proposal} agents={props.agents ?? {}} members={props.members}
+          offline={props.offline} onError={props.onActionError} templatesRevision={props.templatesRevision} />
+      )}
+      {m.meta?.type === 'workflow' && (
+        <WorkflowRunCard run={m.meta.run} agents={props.agents ?? {}} members={props.members} offline={props.offline} onError={props.onActionError}
+          activity={props.workflowActivity} />
+      )}
+      {handoffMeta && (
+        <HandoffMessage
+          handoff={handoffMeta}
+          from={props.agents?.[handoffMeta.fromAgentId]}
+          to={props.agents?.[handoffMeta.toAgentId]}
+          messageId={m.id}
+          onError={props.onActionError}
+        />
+      )}
+      {(handoff || (!isUser && body && m.status !== 'streaming')) && (
         <div className="msg-actions">
-          <CopyButton className="msg-copy" label="msg.copyReply" text={() => citationsAsText(body)} />
+          {!isUser && body && m.status !== 'streaming' && <CopyButton className="msg-copy msg-action" label="msg.copyReply" text={() => citationsAsText(body)} />}
+          {handoff}
         </div>
       )}
       {chips}

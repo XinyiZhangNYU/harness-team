@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import type { ChatApiFormat, ChatModel, ChatProvider } from '../../../../shared/protocol.ts';
 import { redactText } from '../../redact.ts';
-import { extraBodyFor, extraHeadersFor, mappingFor, mergeInto, reasoningOn, SAMPLING_KEYS, type Json } from './body.ts';
+import { extraBodyFor, extraHeadersFor, mappingFor, mergeInto, parseObject, reasoningOn, SAMPLING_KEYS, type Json } from './body.ts';
 import { DOC_LABEL, docKind, extractDocument, ExtractError, legacyOffice } from './extract.ts';
 
 /**
@@ -70,6 +70,8 @@ export interface CallSpec {
   level: string | null;
   /** The member's speed, one of the model's speeds (null = standard: nothing is sent). */
   speed: string | null;
+  /** The member's Pro reasoning: the model's Pro mapping is sent (nothing when the model has none). */
+  pro?: boolean;
   /** Stable hash of member and chat ("{session}" in extra body / headers). */
   session: string;
   system: string;
@@ -100,9 +102,35 @@ export interface Usage {
   /** All output, reasoning included. */
   output: number;
   reasoning: number;
+  /** Actual USD cost when the provider explicitly reports it for this request. */
+  costUsd?: number;
+}
+
+/** Some APIs include both cache hits and cache creation in their input total. */
+export function splitInputUsage(total: number, read: number, write: number): Pick<Usage, 'input' | 'cacheRead' | 'cacheWrite'> {
+  const input = Math.max(0, total);
+  const cacheRead = Math.max(0, Math.min(input, read));
+  const cacheWrite = Math.max(0, Math.min(input - cacheRead, write));
+  return { input: input - cacheRead - cacheWrite, cacheRead, cacheWrite };
 }
 
 export type StopKind = 'end' | 'tool_calls' | 'max_tokens' | 'pause' | 'refusal' | 'other';
+
+export interface WebSource {
+  url: string;
+  title?: string;
+  ref?: string;
+}
+
+export function addWebSource(sources: Map<string, WebSource>, url: unknown, title: unknown, ref?: unknown): void {
+  if (typeof url !== 'string' || url.length > 2000 || sources.size >= 100 || !/^https?:\/\/[^\s<>]+$/i.test(url)) return;
+  const old = sources.get(url);
+  sources.set(url, {
+    ...old, url,
+    ...(typeof title === 'string' && { title: title.slice(0, 240) }),
+    ...(typeof ref === 'string' && /^[\w-]{1,40}$/.test(ref) && { ref }),
+  });
+}
 
 export interface AssistantAnswer {
   text: string;
@@ -114,8 +142,20 @@ export interface AssistantAnswer {
   stopDetail: string | null;
   usage: Usage | null;
   webSearches: number;
+  /** Verified source links carried by the provider response, including tool rounds. */
+  webSources?: WebSource[];
   /** The service tier / speed the API says it used (OpenAI and xAI service_tier, Anthropic usage.speed, Gemini header). */
   tier?: string | null;
+}
+
+export function appendWebSources(text: string, sources: Iterable<WebSource>): string {
+  const lines = [];
+  for (const { url, ref, title } of sources) {
+    if (text.includes(url)) continue;
+    const caption = [ref, title?.replace(/[\\[\]<>*_\x60\r\n]/g, ' ')].filter(Boolean).join(' · ');
+    lines.push(`- ${caption ? caption + ' · ' : ''}<${url}>`);
+  }
+  return lines.length ? [text, lines.join('\n')].filter(Boolean).join('\n\n') : text;
 }
 
 export interface StreamHooks {
@@ -139,7 +179,7 @@ export interface CheckRequest {
 
 export interface WireFormat {
   build(spec: CallSpec): Promise<HttpRequest>;
-  parse(events: AsyncIterable<SseEvent>, hooks: StreamHooks): Promise<AssistantAnswer>;
+  parse(events: AsyncIterable<SseEvent>, hooks: StreamHooks, endpoint?: string): Promise<AssistantAnswer>;
   /** What this format adds to the tools sent besides the function tools (part of `CallSpec.binding`). */
   builtInTools?(provider: ChatProvider, model: ChatModel, webSearch: boolean): string;
   /** A free request that proves the key works: the model list (or Vertex countTokens). */
@@ -155,18 +195,33 @@ export class ChatHttpError extends Error {
   readonly status: number;
   readonly retryAfterMs: number | null;
   readonly contextTooLong: boolean;
+  readonly quotaExhausted: boolean;
   /** No output had been streamed when it failed (so the request may be sent again). */
   readonly beforeOutput: boolean;
-  constructor(status: number, message: string, opts: { retryAfterMs?: number | null; beforeOutput?: boolean } = {}) {
+  constructor(status: number, message: string, opts: { retryAfterMs?: number | null; beforeOutput?: boolean; providerError?: unknown } = {}) {
     super(message);
     this.name = 'ChatHttpError';
     this.status = status;
     this.retryAfterMs = opts.retryAfterMs ?? null;
     this.beforeOutput = opts.beforeOutput ?? true;
+    this.quotaExhausted = exhaustedQuota(status, message, opts.providerError);
     this.contextTooLong =
       (status === 400 || status === 413 || status === 0) &&
       /context.{0,20}(length|window|limit)|too (long|many tokens)|maximum.{0,30}tokens|token.{0,10}(limit|exceed)|prompt is too long|input.{0,20}exceed/i.test(message);
   }
+}
+
+const QUOTA_CODES = new Set(['insufficient_quota', 'billing_hard_limit_reached', 'openrouter_credits', 'openrouter_key_limit']);
+
+/** Only definite credit or spend limits. A transient RPM/TPM or concurrent-spend limit is still retryable when allowed. */
+function exhaustedQuota(status: number, message: string, payload: unknown): boolean {
+  const body = payload as { error?: unknown } | null;
+  const error = (body?.error ?? body) as { code?: unknown; type?: unknown; metadata?: { reason?: unknown; limit_source?: unknown } } | null;
+  const source = error?.metadata?.limit_source;
+  if (source === 'openrouter_in_flight_budget' || error?.metadata?.reason === 'in_flight_budget_exhausted') return false;
+  if ([error?.type, error?.code, source].some((code) => typeof code === 'string' && QUOTA_CODES.has(code.toLowerCase()))) return true;
+  return (status === 0 || status === 200 || status === 400 || status === 402 || status === 403 || status === 429) &&
+    /\b(?:credit balance (?:is )?too low|insufficient (?:api )?credits|this request requires more credits|exceeded your current quota, please check your plan and billing details)\b/i.test(message);
 }
 
 /** Short, redacted text of an error body (JSON `error.message` when there is one). */
@@ -257,6 +312,10 @@ export function finishBody(body: Record<string, Json>, spec: CallSpec): Record<s
   }
   if (spec.speed !== null && m.speeds.includes(spec.speed)) {
     const frag = mappingFor(m.speedMapping, m.speeds, spec.speed, '{speed}');
+    if (frag) mergeInto(body, frag);
+  }
+  if (spec.pro && m.proMapping) {
+    const frag = parseObject(m.proMapping, 'proMapping');
     if (frag) mergeInto(body, frag);
   }
   const extra = extraBodyFor(m.extraBody, spec.session);

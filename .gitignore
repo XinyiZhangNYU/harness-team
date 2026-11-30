@@ -24,16 +24,15 @@ dist/
 web/remote-dist/
 build/
 coverage/
-.next/
 *.tsbuildinfo
 
 # Desktop
-src-tauri/target/
 release/
 out/
 
-# Local editors
+# Local editors and agent settings
 .vscode/
+.claude/
 .idea/
 .DS_Store
 Thumbs.db

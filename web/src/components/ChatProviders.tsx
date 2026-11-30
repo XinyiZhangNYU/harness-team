@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  BAILIAN_TOKEN_PLAN_TERMS_URL,
   CHAT_API_FORMATS,
   CHAT_MODEL_FIELD_NAMES,
   DEFAULT_CHAT_MEMBER,
@@ -16,7 +17,7 @@ import {
   type SaveChatProviderRequest,
 } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
-import { useLocalized, useT, type TFunc } from '../i18n.tsx';
+import { useLocalized, usePrefs, useT, type TFunc } from '../i18n.tsx';
 import { compactNumber } from '../format.ts';
 import { remoteHost } from '../remote-host.ts';
 import { Dialog, errorText } from './Dialog.tsx';
@@ -85,10 +86,19 @@ export type ProviderView = { kind: 'new'; preset: ChatPreset | null } | { kind: 
 
 /** The providers part of the Settings page: the saved providers and the presets to add one. */
 export function ProviderSettings(props: { onOpen: (view: ProviderView) => void }) {
-  const t = useT();
+  const { t, expandApiReasoning, setExpandApiReasoning } = usePrefs();
   const { data, error } = useChatProviders();
-  if (!data) return error ? <div className="error-text">{error}</div> : <div className="hint">{t('common.loading')}</div>;
-  return <ProviderList data={data} onOpen={(id) => props.onOpen({ kind: 'provider', id })} onNew={(preset) => props.onOpen({ kind: 'new', preset })} />;
+  return <>
+    <label className="settings-row">
+      <span className="settings-label">{t('cp.apiReasoning')}</span>
+      <select value={expandApiReasoning ? 'expanded' : 'collapsed'} onChange={(event) => setExpandApiReasoning(event.target.value === 'expanded')}>
+        <option value="expanded">{t('cp.reasoningExpanded')}</option>
+        <option value="collapsed">{t('cp.reasoningCollapsed')}</option>
+      </select>
+    </label>
+    {data ? <ProviderList data={data} onOpen={(id) => props.onOpen({ kind: 'provider', id })} onNew={(preset) => props.onOpen({ kind: 'new', preset })} /> :
+      error ? <div className="error-text">{error}</div> : <div className="hint">{t('common.loading')}</div>}
+  </>;
 }
 
 /**
@@ -157,6 +167,8 @@ function keyStatus(p: ChatProvider, t: TFunc): { text: string; warn: boolean } {
 
 function ProviderList(props: { data: ChatProvidersResponse; onOpen: (id: string) => void; onNew: (preset: ChatPreset | null) => void }) {
   const t = useT();
+  // Bailian: its subscription plans are not taken (their terms allow only the coding tools Alibaba lists).
+  const [bailian, setBailian] = useState<ChatPreset | null>(null);
   return (
     <div className="form">
       {props.data.providers.length > 0 && (
@@ -187,7 +199,7 @@ function ProviderList(props: { data: ChatProvidersResponse; onOpen: (id: string)
         <span className="field-label">{t('cp.addProvider')}</span>
         <div className="preset-grid">
           {props.data.presets.map((p) => (
-            <button key={p.id} type="button" onClick={() => props.onNew(p)}>
+            <button key={p.id} type="button" onClick={() => (p.id === 'qwen' ? setBailian(p) : props.onNew(p))}>
               {p.label}
             </button>
           ))}
@@ -197,7 +209,39 @@ function ProviderList(props: { data: ChatProvidersResponse; onOpen: (id: string)
         </div>
       </div>
       )}
+      {bailian && <BailianPlanDialog onCancel={() => setBailian(null)} onGo={() => props.onNew(bailian)} />}
     </div>
+  );
+}
+
+/** Before adding Bailian: Token Plan and Coding Plan keys are not supported, with the terms that say why. */
+function BailianPlanDialog(props: { onCancel: () => void; onGo: () => void }) {
+  const t = useT();
+  return (
+    <Dialog
+      title={t('cp.bailianTitle')}
+      alert
+      onClose={props.onCancel}
+      actions={
+        <>
+          <button type="button" onClick={props.onCancel}>
+            {t('common.cancel')}
+          </button>
+          <button type="button" className="primary" autoFocus onClick={props.onGo}>
+            {t('cp.bailianGo')}
+          </button>
+        </>
+      }
+    >
+      <div className="form">
+        <div className="banner banner-warn">{t('cp.bailianBody')}</div>
+        <p>
+          <a href={BAILIAN_TOKEN_PLAN_TERMS_URL} target="_blank" rel="noreferrer noopener">
+            {t('cp.bailianTerms')}
+          </a>
+        </p>
+      </div>
+    </Dialog>
   );
 }
 
@@ -219,6 +263,11 @@ function ProviderForm(props: {
   const [format, setFormat] = useState<ChatApiFormat>(p?.format ?? props.preset?.format ?? 'openai_chat');
   const [baseUrl, setBaseUrl] = useState(p?.baseUrl ?? props.preset?.baseUrl ?? '');
   const [enabled, setEnabled] = useState(p?.enabled ?? true);
+  /** The provider as this form opened it, with what it saved since (what an edit is compared with). */
+  const [opened, setOpened] = useState(() => ({
+    label: p?.label.trim() ?? '', format: p?.format, baseUrl: p?.baseUrl.trim() ?? '', enabled: p?.enabled ?? true,
+    vertexProject: p?.vertexProject?.trim() || null, vertexLocation: p?.vertexLocation?.trim() || null,
+  }));
   const [vertexProject, setVertexProject] = useState(p?.vertexProject ?? '');
   const [vertexLocation, setVertexLocation] = useState(p?.vertexLocation ?? (props.preset?.vertex ? 'global' : ''));
   const startKind: KeyKind = p ? (p.key.kind === 'none' && !p.legacy ? 'none' : p.key.kind === 'none' ? (props.data.appKeys ? 'app' : 'env') : p.key.kind) : props.data.appKeys ? 'app' : 'env';
@@ -229,6 +278,8 @@ function ProviderForm(props: {
   const [check, setCheck] = useState<ChatConnectionCheck | null>(null);
   const [checking, setChecking] = useState(false);
   const [newModel, setNewModel] = useState('');
+  const [modelSearch, setModelSearch] = useState('');
+  const [removingModel, setRemovingModel] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   // Every preset's API needs a key: "no key" is for a custom endpoint (a local model, your own proxy).
   const keyKinds: KeyKind[] = !props.preset || (p?.key.kind === 'none' && !p.legacy) ? ['app', 'env', 'none'] : ['app', 'env'];
@@ -258,7 +309,14 @@ function ProviderForm(props: {
         ...(vertex ? { vertexProject: vertexProject.trim() || null, vertexLocation: vertexLocation.trim() || null } : {}),
         ...(key ? { key } : {}),
       };
-      const saved = p ? await api.updateChatProvider(p.id, req) : await api.createChatProvider({ ...req, presetId: props.preset?.id ?? null });
+      // An edit sends only what was changed in this form: a field another window changed since stays (#17309).
+      const changed = p ? Object.fromEntries(Object.entries(req).filter(([k, v]) => k === 'key' || JSON.stringify(v) !== JSON.stringify((opened as Record<string, unknown>)[k]))) as SaveChatProviderRequest : req;
+      const saved = p ? await api.updateChatProvider(p.id, changed) : await api.createChatProvider({ ...req, presetId: props.preset?.id ?? null });
+      // What this form saved is what a later edit here is compared with (the fields it did not send stay as they were).
+      if (p) {
+        const { key: _key, ...sent } = changed;
+        setOpened((o) => ({ ...o, ...sent }));
+      }
       putProvider(saved);
       setKeyValue('');
       setResult({ ok: true, text: t('agent.saved') });
@@ -275,7 +333,9 @@ function ProviderForm(props: {
     setChecking(true);
     setCheck(null);
     try {
-      setCheck(await api.checkChatProvider(p.id));
+      const checked = await api.checkChatProvider(p.id);
+      setCheck(checked);
+      if (checked.ok && checked.listed && /^https:\/\/openrouter\.ai(?:\/|$)/i.test(p.baseUrl)) void reloadChatProviders().catch(() => undefined);
     } catch (err) {
       setCheck({ ok: false, models: [], listed: false, error: { zh: errorText(err), en: errorText(err) } });
     } finally {
@@ -306,6 +366,8 @@ function ProviderForm(props: {
   const listed = new Set(p?.models.map((m) => m.id) ?? []);
   const available = check?.listed ? check.models : (props.preset?.models ?? []);
   const unlisted = available.filter((id) => !listed.has(id));
+  const query = check?.listed ? modelSearch.trim().toLowerCase() : '';
+  const matchingModels = query ? unlisted.filter((id) => id.toLowerCase().includes(query)) : unlisted;
 
   return (
     <>
@@ -414,24 +476,42 @@ function ProviderForm(props: {
             )}
             <ul className="model-list">
               {p.models.map((m) => (
-                <li key={m.id}>
+                <li key={m.id} className="model-list-entry">
                   <input type="checkbox" aria-label={t('cp.enabled')} checked={m.enabled} disabled={readOnly()} onChange={(e) => void toggleModel(m, e.target.checked)} />
-                  <button type="button" className="link model-name" onClick={() => props.onModel(m.id)}>
-                    {modelName(m)}
-                  </button>
-                  <span className="model-tags">
-                    <span className="badge" title={t('cp.contextTokens')}>
-                      {compactNumber(m.contextTokens)}
-                    </span>
-                    {m.image && <span className="badge">{t('cp.f_image')}</span>}
-                    {m.pdf && <span className="badge">PDF</span>}
-                    {m.webSearch && <span className="badge">{t('cp.f_webSearch')}</span>}
-                    {!m.tools && <span className="badge badge-off">{t('cp.f_tools')}</span>}
-                  </span>
-                  {m.reasoningLevels.length > 0 && <span className="muted">{m.reasoningLevels.map((l) => reasoningName(t, l)).join(' / ')}</span>}
-                  <button type="button" className="icon-btn" aria-label={t('cp.editModel')} title={t('cp.editModel')} onClick={() => props.onModel(m.id)}>
-                    <Icon name="edit" size={14} />
-                  </button>
+                  <div className="model-summary">
+                    <button type="button" className="link model-name" onClick={() => props.onModel(m.id)}>
+                      {m.displayName || m.id}
+                    </button>
+                    <div className="model-meta">
+                      {m.displayName && m.displayName !== m.id && <span className="mono muted model-id">{m.id}</span>}
+                      <span className="model-tags">
+                        <span className="badge" title={t('cp.contextTokens')}>
+                          {compactNumber(m.contextTokens)}
+                        </span>
+                        {m.image && <span className="badge">{t('cp.f_image')}</span>}
+                        {m.pdf && <span className="badge">PDF</span>}
+                        {m.webSearch && <span className="badge">{t('cp.f_webSearch')}</span>}
+                        {!m.tools && <span className="badge badge-off">{t('cp.f_tools')}</span>}
+                      </span>
+                      {m.reasoningLevels.length > 0 && <span className="muted model-efforts">{m.reasoningLevels.map((l) => reasoningName(t, l)).join(' / ')}</span>}
+                    </div>
+                  </div>
+                  <div className="model-actions">
+                    {!readOnly() && (
+                      <button
+                        type="button"
+                        className="icon-btn model-remove"
+                        aria-label={t('cp.removeModelLabel', { model: m.id })}
+                        title={t('cp.removeModel')}
+                        onClick={() => setRemovingModel(m.id)}
+                      >
+                        <Icon name="trash" size={14} />
+                      </button>
+                    )}
+                    <button type="button" className="icon-btn" aria-label={t('cp.editModel')} title={t('cp.editModel')} onClick={() => props.onModel(m.id)}>
+                      <Icon name="edit" size={14} />
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -459,8 +539,19 @@ function ProviderForm(props: {
             {unlisted.length > 0 && !readOnly() && (
               <details className="sessions">
                 <summary>{t(check?.listed ? 'cp.fromList' : 'cp.fromPreset', { n: unlisted.length })}</summary>
+                {check?.listed && (
+                  <input
+                    type="search"
+                    className="provider-model-search"
+                    aria-label={t('cp.searchModels')}
+                    placeholder={t('cp.searchModels')}
+                    value={modelSearch}
+                    spellCheck={false}
+                    onChange={(e) => setModelSearch(e.target.value)}
+                  />
+                )}
                 <ul className="model-list">
-                  {unlisted.map((id) => (
+                  {matchingModels.map((id) => (
                     <li key={id}>
                       <span className="mono model-name">{id}</span>
                       <button type="button" onClick={() => void addModel(id)}>
@@ -469,6 +560,7 @@ function ProviderForm(props: {
                     </li>
                   ))}
                 </ul>
+                {matchingModels.length === 0 && <div className="hint" role="status">{t('cp.searchModelsEmpty')}</div>}
               </details>
             )}
           </div>
@@ -492,6 +584,9 @@ function ProviderForm(props: {
               }}
               onClose={() => setDeleting(false)}
             />
+          )}
+          {removingModel && (
+            <RemoveModelConfirmation providerId={p.id} modelId={removingModel} onClose={() => setRemovingModel(null)} />
           )}
         </>
       )}
@@ -550,6 +645,23 @@ function ConfirmAction(props: {
   );
 }
 
+function RemoveModelConfirmation(props: { providerId: string; modelId: string; onClose: () => void; onRemoved?: () => void }) {
+  const t = useT();
+  return (
+    <ConfirmAction
+      title={t('cp.removeModelTitle', { model: props.modelId })}
+      confirmLabel={t('common.delete')}
+      busyLabel={t('common.deleting')}
+      danger
+      onConfirm={async () => {
+        putProvider(await api.removeChatModel(props.providerId, props.modelId));
+        props.onRemoved?.();
+      }}
+      onClose={props.onClose}
+    />
+  );
+}
+
 // ---- one model ----
 
 type Draft = {
@@ -568,6 +680,7 @@ type Draft = {
   reasoningMapping: string;
   speeds: string;
   speedMapping: string;
+  proMapping: string;
   extraBody: string;
   extraHeaders: string;
   priceInput: string;
@@ -593,6 +706,7 @@ function draftOf(m: ChatModelFields): Draft {
     reasoningMapping: m.reasoningMapping,
     speeds: m.speeds.join(', '),
     speedMapping: m.speedMapping,
+    proMapping: m.proMapping,
     extraBody: m.extraBody,
     extraHeaders: m.extraHeaders,
     priceInput: m.price ? String(m.price.input) : '',
@@ -643,6 +757,7 @@ function fieldsOf(d: Draft, t: TFunc): ChatModelFields {
       .map((x) => x.trim())
       .filter(Boolean),
     speedMapping: d.speedMapping.trim(),
+    proMapping: d.proMapping.trim(),
     extraBody: d.extraBody.trim(),
     extraHeaders: d.extraHeaders.trim(),
     price,
@@ -724,7 +839,7 @@ function ModelForm(props: { provider: ChatProvider; model: ChatModel; onBusy: (b
       <input id={`cm-${k}`} className={mono ? 'mono' : undefined} value={d[k]} spellCheck={false} onChange={(e) => set(k, e.target.value)} />
     </div>
   );
-  const area = (k: 'reasoningMapping' | 'speedMapping' | 'extraBody' | 'extraHeaders', label: string) => (
+  const area = (k: 'reasoningMapping' | 'speedMapping' | 'proMapping' | 'extraBody' | 'extraHeaders', label: string) => (
     <div className={`field${mark(k)}`}>
       <label className="field-label" htmlFor={`cm-${k}`}>
         {label}
@@ -773,6 +888,7 @@ function ModelForm(props: { provider: ChatProvider; model: ChatModel; onBusy: (b
         {area('reasoningMapping', t('cp.reasoningMapping'))}
         {text('speeds', t('cp.speeds'), true)}
         {area('speedMapping', t('cp.speedMapping'))}
+        {area('proMapping', t('cp.proMapping'))}
         {area('extraBody', t('cp.extraBody'))}
         {area('extraHeaders', t('cp.extraHeaders'))}
         <div className={`field${mark('price')}`}>
@@ -849,17 +965,7 @@ function ModelForm(props: { provider: ChatProvider; model: ChatModel; onBusy: (b
         />
       )}
       {asking === 'remove' && (
-        <ConfirmAction
-          title={t('cp.removeModelTitle', { model: m.id })}
-          confirmLabel={t('common.delete')}
-          busyLabel={t('common.deleting')}
-          danger
-          onConfirm={async () => {
-            putProvider(await api.removeChatModel(props.provider.id, m.id));
-            props.onRemoved();
-          }}
-          onClose={() => setAsking(null)}
-        />
+        <RemoveModelConfirmation providerId={props.provider.id} modelId={m.id} onClose={() => setAsking(null)} onRemoved={props.onRemoved} />
       )}
     </>
   );
@@ -889,6 +995,10 @@ export function ChatModelPicker(props: {
   const selected = provider?.models.find((m) => m.id === props.model) ?? null;
   const levels = selected?.reasoningLevels ?? [];
   const speeds = selected?.speeds ?? [];
+  const isFree = (model: ChatModel) => {
+    const price = model.price ?? model.listPrice;
+    return !!price && price.input === 0 && price.output === 0 && price.cacheRead === 0 && price.cacheWrite === 0;
+  };
   // Another model may not have the chosen speed: back to the default.
   useEffect(() => {
     if (props.speed && selected && !selected.speeds.includes(props.speed)) props.onSpeed('');
@@ -909,6 +1019,11 @@ export function ChatModelPicker(props: {
     const m = p?.models.find((x) => x.enabled);
     props.onChange({ providerId: id, model: m?.id ?? '', effort: '' });
   };
+  const modelOptions = (entries: ChatModel[]) => entries.map((m) => (
+    <option key={m.id} value={m.id}>
+      {modelName(m)}{m.enabled ? '' : ` · ${t('cp.off')}`}
+    </option>
+  ));
 
   return (
     <>
@@ -943,12 +1058,8 @@ export function ChatModelPicker(props: {
                   props.onChange({ providerId: props.providerId, model: e.target.value, effort: next?.reasoningLevels.includes(props.effort) ? props.effort : '' });
                 }}
               >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {modelName(m)}
-                    {m.enabled ? '' : ` · ${t('cp.off')}`}
-                  </option>
-                ))}
+                {models.some(isFree) && <optgroup label={t('billing.free')}>{modelOptions(models.filter(isFree))}</optgroup>}
+                {models.some((m) => !isFree(m)) && <optgroup label={t('billing.byUse')}>{modelOptions(models.filter((m) => !isFree(m)))}</optgroup>}
                 {props.model && !selected && <option value={props.model}>{t('model.notListed', { model: props.model })}</option>}
               </select>
             </div>
@@ -1030,6 +1141,12 @@ export function ChatSettingsFields(props: { value: ChatMemberSettings; model: Ch
           <input type="checkbox" checked={!!v.browser && !browserOff} disabled={browserOff} onChange={(e) => props.onChange({ ...v, browser: e.target.checked })} />
           <span>{t('cp.browser')}</span>
         </label>
+        {!!props.model?.proMapping && (
+          <label className="check">
+            <input type="checkbox" checked={v.pro} onChange={(e) => props.onChange({ ...v, pro: e.target.checked })} />
+            <span>{t('cp.pro')}</span>
+          </label>
+        )}
       </div>
       <div className="field-row">
         <div className="field">

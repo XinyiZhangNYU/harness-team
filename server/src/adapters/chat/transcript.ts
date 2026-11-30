@@ -13,6 +13,8 @@ export interface TranscriptState {
   lastSeq?: number;
   /** Tool results of items before this seq are sent as a one-line placeholder. */
   slimBefore?: number;
+  /** Tool items whose attachments are no longer sent (the API refused them as too long). */
+  withheld?: number[];
 }
 
 export interface StoredItem {

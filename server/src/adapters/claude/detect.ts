@@ -1,3 +1,4 @@
+import { claudeShellEnv } from '../../terminal/shell-pref.ts';
 import { execFile } from 'node:child_process';
 import { L, type Localized, type NoticeText } from '../../../../shared/notices.ts';
 import type { RuntimeBilling } from '../../../../shared/protocol.ts';
@@ -62,10 +63,12 @@ export function meteredClaudeEnvNames(base: NodeJS.ProcessEnv = process.env): st
  * Anthropic/Claude variables belong to that session (its proxy, its mode), not to the user, and are left out.
  */
 export function nativeClaudeEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  if (base.CLAUDECODE) return sanitizeClaudeEnv(base).env;
+  // The shell the user chose for members (docs/TERMINAL_DESIGN.md §2), when they chose one.
+  const shell = claudeShellEnv();
+  if (base.CLAUDECODE) return { ...sanitizeClaudeEnv(base).env, ...shell };
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(base)) if (v !== undefined) env[k] = v;
-  return env;
+  return { ...env, ...shell };
 }
 
 /** Non-secret fields of `claude auth status --json`. email / org ids are deliberately dropped. */
@@ -162,19 +165,23 @@ export async function detectClaude(env: NodeJS.ProcessEnv = process.env): Promis
       problem: L('Claude Code {v} 版本过旧，需要 {min} 或更高版本', 'Claude Code {v} is too old; {min} or later is needed', { v: versionLabel(version), min: MIN_CLAUDE_VERSION }),
     };
   }
-  let auth: ClaudeAuthSummary;
+  const auth = await readClaudeAuth(found.command, found.argsPrefix, childEnv);
+  return { ...base, version, auth, meteredEnvNames: metered, error: null, problem: null };
+}
+
+/** `claude auth status --json`, summarised (no secrets); a run or parse failure counts as logged out. */
+export async function readClaudeAuth(command: string, argsPrefix: string[], env: NodeJS.ProcessEnv): Promise<ClaudeAuthSummary> {
   try {
-    auth = parseAuthStatus((await claude(['auth', 'status', '--json'])).stdout);
+    return parseAuthStatus((await run(command, [...argsPrefix, 'auth', 'status', '--json'], env)).stdout);
   } catch (e) {
     // `auth status` exits non-zero when logged out; its JSON (if any) is still on stdout.
     const out = (e as { stdout?: string }).stdout ?? '';
     try {
-      auth = parseAuthStatus(out);
+      return parseAuthStatus(out);
     } catch {
-      auth = { loggedIn: false, authMethod: null, apiProvider: null, subscriptionType: null };
+      return { loggedIn: false, authMethod: null, apiProvider: null, subscriptionType: null };
     }
   }
-  return { ...base, version, auth, meteredEnvNames: metered, error: null, problem: null };
 }
 
 export function parseAuthStatus(stdout: string): ClaudeAuthSummary {

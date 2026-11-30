@@ -4,13 +4,16 @@ import { type AntigravityAdapterOptions, type AntigravityDetection, detectAntigr
 import type { ClaudeAdapterOptions } from './adapters/claude/adapter.ts';
 import { type ClaudeDetection, detectClaude } from './adapters/claude/detect.ts';
 import { extraBinDirs, loginShellPath, mergePath } from './adapters/cli-path.ts';
-import { type CodexAdapterOptions, type CodexDetection, detectCodex } from './adapters/codex/adapter.ts';
+import { type CodexAdapterOptions, type CodexDetection, codexModelsCache, detectCodex } from './adapters/codex/adapter.ts';
+import { codexHome } from './adapters/codex/desktop-update.ts';
 import { type DshAdapterOptions, type DshDetection, detectDsh } from './adapters/dsh/adapter.ts';
 import { type OpenCodeAdapterOptions, type OpenCodeDetection, detectOpenCode } from './adapters/opencode/adapter.ts';
 import { type CursorAdapterOptions, type CursorDetection, detectCursor } from './adapters/cursor/adapter.ts';
 import { type GrokAdapterOptions, type GrokDetection, detectGrok } from './adapters/grok/adapter.ts';
 import { type KimiAdapterOptions, type KimiDetection, detectKimi } from './adapters/kimi/adapter.ts';
 import { type CopilotAdapterOptions, type CopilotDetection, detectCopilot } from './adapters/copilot/adapter.ts';
+import { detectCodeBuddy, type CodeBuddyDetection } from './adapters/codebuddy/adapter.ts';
+import type { AcpAdapterOptions } from './adapters/acp/adapter.ts';
 import { redactText } from './redact.ts';
 
 /**
@@ -31,6 +34,7 @@ export interface DetectedRuntimes {
   grok: Detected<GrokAdapterOptions> & { detection: GrokDetection | null };
   kimi: Detected<KimiAdapterOptions> & { detection: KimiDetection | null };
   copilot: Detected<CopilotAdapterOptions> & { detection: CopilotDetection | null };
+  codebuddy: Detected<AcpAdapterOptions> & { detection: CodeBuddyDetection | null };
 }
 
 export interface DetectOptions {
@@ -50,6 +54,7 @@ export interface DetectOptions {
   kimi?: boolean;
   /** Absent = true. */
   copilot?: boolean;
+  codebuddy?: boolean;
   codexProtocolLog?: string;
   claudeProtocolLog?: string;
   antigravityProtocolLog?: string;
@@ -59,9 +64,16 @@ export interface DetectOptions {
   grokProtocolLog?: string;
   kimiProtocolLog?: string;
   copilotProtocolLog?: string;
+  codebuddyProtocolLog?: string;
 }
 
 const notice = (x: Localized): NoticeText => (typeof x === 'string' ? L(x, x) : x);
+
+/**
+ * Windows: how long the shared Codex app-server may sit without an open member thread before it is ended. Members'
+ * threads are unloaded after 30 minutes without a turn (Core), so this is counted from then.
+ */
+const CODEX_IDLE_RELEASE_MS = 5 * 60_000;
 
 /**
  * One harness's detection that fails unexpectedly makes only that harness unavailable, with the reason (secrets
@@ -78,7 +90,7 @@ async function isolated<T>(name: string, detect: () => Promise<T>): Promise<T> {
 
 export async function detectRuntimes(o: DetectOptions): Promise<DetectedRuntimes> {
   await widenPath().catch(() => {});
-  const [codex, claude, antigravity, dsh, opencode, cursor, grok, kimi, copilot] = await Promise.all([
+  const [codex, claude, antigravity, dsh, opencode, cursor, grok, kimi, copilot, codebuddy] = await Promise.all([
     o.codex ? isolated('codex', () => detectCodex()) : null,
     o.claude ? isolated('claude', () => detectClaude()) : null,
     o.antigravity !== false ? isolated('agy', () => detectAntigravity()) : null,
@@ -88,6 +100,7 @@ export async function detectRuntimes(o: DetectOptions): Promise<DetectedRuntimes
     o.grok !== false ? isolated('grok', () => detectGrok()) : null,
     o.kimi !== false ? isolated('kimi', () => detectKimi()) : null,
     o.copilot !== false ? isolated('copilot', () => detectCopilot()) : null,
+    o.codebuddy !== false ? isolated('codebuddy', () => detectCodeBuddy()) : null,
   ]);
   return {
     codex: !codex
@@ -103,7 +116,11 @@ export async function detectRuntimes(o: DetectOptions): Promise<DetectedRuntimes
               problem: codex.problem ?? null,
               billing: codex.billing ?? null,
               protocolLog: o.codexProtocolLog,
+              modelsCache: codexModelsCache(),
               redetect: () => detectCodex(),
+              // Windows cannot replace a program that runs: the shared app-server is ended after members left it idle
+              // (so Codex and its app can update), and an app update it keeps from installing is shown with a release.
+              ...(process.platform === 'win32' ? { idleReleaseMs: CODEX_IDLE_RELEASE_MS, desktopUpdates: { codexHome: codexHome() } } : {}),
             },
             detection: codex,
           },
@@ -177,6 +194,14 @@ export async function detectRuntimes(o: DetectOptions): Promise<DetectedRuntimes
         : {
             options: { command: kimi.command, argsPrefix: kimi.argsPrefix, version: kimi.version, problem: null, protocolLog: o.kimiProtocolLog },
             detection: kimi,
+          },
+    codebuddy: !codebuddy
+      ? { missing: L('已用 --no-codebuddy 停用', 'Disabled with --no-codebuddy'), detection: null }
+      : !codebuddy.command || codebuddy.error
+        ? { missing: notice(codebuddy.error ?? L('未找到 CodeBuddy Code', 'CodeBuddy Code was not found')), detection: codebuddy }
+        : {
+            options: { command: codebuddy.command, argsPrefix: codebuddy.argsPrefix, version: codebuddy.version, protocolLog: o.codebuddyProtocolLog },
+            detection: codebuddy,
           },
     copilot: !copilot
       ? { missing: L('已用 --no-copilot 停用', 'Disabled with --no-copilot'), detection: null }

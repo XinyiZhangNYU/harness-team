@@ -1,27 +1,33 @@
-import { useMemo, useState } from 'react';
-import type { AgentLanguage, Room, RoomPatch } from '../../../shared/protocol.ts';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { DEFAULT_ROOM_PARALLEL_IN_FOLDER, ROOM_EXTRA_DIRS_MAX, type AgentLanguage, type Room, type RoomPatch, type ShareLink, type SidebarOrder } from '../../../shared/protocol.ts';
 import { api, ApiError, type ConnectionState } from '../api.ts';
 import { usePrefs, useT, type TFunc } from '../i18n.tsx';
 import { ContextMenu, type MenuItem } from './ContextMenu.tsx';
 import { Dialog, errorText } from './Dialog.tsx';
 import { Icon } from './Icon.tsx';
+import { CopyButton } from './MessageItem.tsx';
+import { formatTime } from '../format.ts';
 import { remoteHost } from '../remote-host.ts';
 import { WorkspacePicker } from './WorkspacePicker.tsx';
+import type { SidebarOrderChange } from '../../../shared/sidebar-order.ts';
 
 export function Sidebar(props: {
   rooms: Room[];
   currentRoomId: string | null;
   connection: ConnectionState;
-  /** Pending native approvals per room (rooms opened in this window). */
+  /** Pending native approvals and workflow decisions per room (rooms opened in this window). */
   pendingByRoom: Record<string, number>;
   onOpenSettings: () => void;
   onOpenUsage: () => void;
   onOpenRemote: () => void;
+  /** Opens a chat in a window of its own (absent in such a window). */
+  onOpenWindow?: (roomId: string) => void;
+  remoteAvailable?: boolean;
   /** Paired devices connected now. */
   remoteOnline: number;
   onSelect: (id: string) => void;
   /** Rejects with the server's reason. */
-  onCreate: (name: string, projectDir: string | null, agentLanguage: AgentLanguage, parallelInFolder: boolean) => Promise<void>;
+  onCreate: (name: string, projectDir: string | null, agentLanguage: AgentLanguage, parallelInFolder: boolean, extraDirs: string[]) => Promise<void>;
   /** Rejects with the server's reason. */
   onUpdate: (roomId: string, patch: RoomPatch) => Promise<void>;
   /** Rejects with the server's reason (e.g. a member is still running in the room). */
@@ -35,12 +41,16 @@ export function Sidebar(props: {
   onClose?: () => void;
   /** Hides the docked list (wide layouts); the chat header then shows a button to bring it back. */
   onCollapse?: () => void;
+  /** The order the list was dragged into, and one drag (absent: not draggable). */
+  order?: SidebarOrder;
+  onReorder?: (change: SidebarOrderChange) => void;
 }) {
   const t = useT();
   const [creating, setCreating] = useState<{ projectDir: string | null } | null>(null);
   const [deleting, setDeleting] = useState<Room | null>(null);
   const [projectFor, setProjectFor] = useState<Room | null>(null);
   const [renaming, setRenaming] = useState<Room | null>(null);
+  const [sharing, setSharing] = useState<Room | null>(null);
   const [menu, setMenu] = useState<{ room: Room; x: number; y: number } | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(loadJson<string[]>(COLLAPSED_KEY, [])));
   const [archivedOpen, setArchivedOpen] = useState<boolean>(() => loadJson<boolean>(ARCHIVED_OPEN_KEY, false));
@@ -51,7 +61,7 @@ export function Sidebar(props: {
   }
 
   const current = props.rooms.find((r) => r.id === props.currentRoomId) ?? null;
-  const groups = useMemo(() => groupRooms(props.rooms, t), [props.rooms, t]);
+  const groups = useMemo(() => groupRooms(props.rooms, t, props.order), [props.rooms, t, props.order]);
   const archived = props.rooms.filter((r) => r.archived);
   // A folded project group still shows the open room.
   const visible = (rooms: Room[], open: boolean) => (open ? rooms : rooms.filter((r) => r.id === current?.id));
@@ -66,11 +76,39 @@ export function Sidebar(props: {
     });
   }
 
+  // A project group dragged by its head, or a chat within its group (pinned and other chats each among themselves).
+  const [drag, setDrag] = useState<{ group: string; room?: string; pinned?: boolean } | null>(null);
+  const [dropAt, setDropAt] = useState<{ key: string; after: boolean } | null>(null);
+  const endDrag = () => {
+    setDrag(null);
+    setDropAt(null);
+  };
+  const below = (e: React.DragEvent) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return e.clientY > rect.top + rect.height / 2;
+  };
+  const aim = (key: string, after: boolean) => setDropAt((d) => (d?.key === key && d.after === after ? d : { key, after }));
+  // A drag sends only what it changed: the groups' order, or the chats of that one group.
+  function moveGroup(key: string, target: string, after: boolean) {
+    const keys = groups.map((g) => g.key).filter((k) => k !== key);
+    keys.splice(keys.indexOf(target) + (after ? 1 : 0), 0, key);
+    props.onReorder?.({ groups: keys });
+  }
+  function moveRoom(group: string, id: string, target: string, after: boolean) {
+    const g = groups.find((x) => x.key === group);
+    if (!g) return;
+    const ids = g.rooms.map((r) => r.id).filter((x) => x !== id);
+    ids.splice(ids.indexOf(target) + (after ? 1 : 0), 0, id);
+    props.onReorder?.({ rooms: ids });
+  }
+
   function update(r: Room, patch: RoomPatch) {
     props.onUpdate(r.id, patch).catch(props.onError);
   }
 
   const roomActions = (r: Room): MenuItem[] => [
+    ...(props.onOpenWindow ? [{ label: t('chat.openWindow'), onSelect: () => props.onOpenWindow!(r.id) }] : []),
+    { label: t('share.title'), onSelect: () => setSharing(r) },
     { label: t('room.rename'), onSelect: () => setRenaming(r) },
     ...(r.archived ? [] : [{ label: r.pinned ? t('room.unpin') : t('room.pin'), onSelect: () => update(r, { pinned: !r.pinned }) }]),
     { label: t('room.setProject'), onSelect: () => setProjectFor(r) },
@@ -96,11 +134,39 @@ export function Sidebar(props: {
     }
   }
 
-  const roomRow = (r: Room) => {
+  /** `group`: the key of its project group (absent: an archived chat, not dragged). */
+  const roomRow = (r: Room, group?: string) => {
     const active = r.id === props.currentRoomId;
     const pending = props.pendingByRoom[r.id];
+    const drop = dropAt?.key === r.id ? (dropAt.after ? ' drop-after' : ' drop-before') : '';
+    const draggable = group !== undefined && !!props.onReorder;
     return (
-      <div key={r.id} className={`room-row${active ? ' active' : ''}${menu?.room.id === r.id ? ' menu-open' : ''}`} onContextMenu={(e) => openMenu(r, e)}>
+      <div
+        key={r.id}
+        className={`room-row${active ? ' active' : ''}${menu?.room.id === r.id ? ' menu-open' : ''}${drag?.room === r.id ? ' dragging' : ''}${drop}`}
+        onContextMenu={(e) => openMenu(r, e)}
+        draggable={draggable || undefined}
+        onDragStart={draggable ? (e) => {
+          e.stopPropagation();
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', r.name);
+          setDrag({ group: group!, room: r.id, pinned: r.pinned });
+        } : undefined}
+        onDragOver={draggable ? (e) => {
+          if (!drag?.room || drag.group !== group || drag.pinned !== r.pinned || drag.room === r.id) return;
+          e.preventDefault();
+          e.stopPropagation();
+          aim(r.id, below(e));
+        } : undefined}
+        onDrop={draggable ? (e) => {
+          if (!drag?.room || dropAt?.key !== r.id) return;
+          e.preventDefault();
+          e.stopPropagation();
+          moveRoom(group!, drag.room, r.id, dropAt.after);
+          endDrag();
+        } : undefined}
+        onDragEnd={draggable ? endDrag : undefined}
+      >
         <button className="room" title={r.name} aria-current={active ? 'page' : undefined} onClick={() => props.onSelect(r.id)}>
           <Icon name="hash" size={14} className="room-hash" />
           <span className="room-name">{r.name}</span>
@@ -166,12 +232,38 @@ export function Sidebar(props: {
       )}
       <nav className="room-list" aria-label={t('sidebar.chats')}>
         {flat
-          ? groups[0]!.rooms.map(roomRow)
+          ? groups[0]!.rooms.map((r) => roomRow(r, groups[0]!.key))
           : groups.map((g) => {
               const open = !collapsed.has(g.key);
+              const target = `group:${g.key}`;
+              const drop = dropAt?.key === target ? (dropAt.after ? ' drop-after' : ' drop-before') : '';
               return (
-                <section key={g.key} className="room-group">
-                  <div className="group-head" title={g.dir ?? undefined}>
+                <section
+                  key={g.key}
+                  className={`room-group${drag && !drag.room && drag.group === g.key ? ' dragging' : ''}${drop}`}
+                  onDragOver={props.onReorder ? (e) => {
+                    if (!drag || drag.room || drag.group === g.key) return;
+                    e.preventDefault();
+                    aim(target, below(e));
+                  } : undefined}
+                  onDrop={props.onReorder ? (e) => {
+                    if (!drag || drag.room || dropAt?.key !== target) return;
+                    e.preventDefault();
+                    moveGroup(drag.group, g.key, dropAt.after);
+                    endDrag();
+                  } : undefined}
+                >
+                  <div
+                    className="group-head"
+                    title={g.dir ?? undefined}
+                    draggable={!!props.onReorder || undefined}
+                    onDragStart={props.onReorder ? (e) => {
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', g.label);
+                      setDrag({ group: g.key });
+                    } : undefined}
+                    onDragEnd={props.onReorder ? endDrag : undefined}
+                  >
                     <button type="button" className="group-toggle" aria-expanded={open} onClick={() => toggleGroup(g.key)}>
                       <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
                       <span className="group-name">{g.label}</span>
@@ -189,7 +281,7 @@ export function Sidebar(props: {
                       </button>
                     )}
                   </div>
-                  {visible(g.rooms, open).map(roomRow)}
+                  {visible(g.rooms, open).map((r) => roomRow(r, g.key))}
                 </section>
               );
             })}
@@ -211,7 +303,7 @@ export function Sidebar(props: {
                 <span className="group-count">{archived.length}</span>
               </button>
             </div>
-            {archivedOpen && archived.map(roomRow)}
+            {archivedOpen && archived.map((r) => roomRow(r))}
           </section>
         )}
       </nav>
@@ -221,13 +313,13 @@ export function Sidebar(props: {
             <Icon name={remoteHost()?.ownWindow ? 'x' : 'chevronLeft'} />
             {remoteHost()?.ownWindow ? t('common.close') : t('sidebar.computers')}
           </button>
-        ) : (
+        ) : props.remoteAvailable !== false ? (
           <button type="button" className="sidebar-settings" onClick={props.onOpenRemote}>
             <Icon name="phone" />
             {t('sidebar.remote')}
             {props.remoteOnline > 0 && <span className="remote-online-count">{props.remoteOnline}</span>}
           </button>
-        )}
+        ) : null}
         <button type="button" className="sidebar-settings" onClick={props.onOpenUsage}>
           <Icon name="chart" />
           {t('sidebar.usage')}
@@ -242,14 +334,22 @@ export function Sidebar(props: {
       )}
       {creating && <NewChatDialog projectDir={creating.projectDir} onCreate={props.onCreate} onClose={() => setCreating(null)} />}
       {deleting && <DeleteRoomDialog room={deleting} onDelete={props.onDelete} onClose={() => setDeleting(null)} />}
+      {sharing && <ShareRoomDialog room={sharing} onClose={() => setSharing(null)} />}
       {renaming && (
         <RenameRoomDialog room={renaming} onClose={() => setRenaming(null)} onSave={(name) => props.onUpdate(renaming.id, { name })} />
       )}
       {projectFor && (
         <ProjectDialog
           initial={projectFor.projectDir}
+          initialExtras={projectFor.extraDirs ?? []}
           onClose={() => setProjectFor(null)}
-          onSave={(dir) => props.onUpdate(projectFor.id, { projectDir: dir })}
+          onSave={(dir, extraDirs) =>
+            props.onUpdate(projectFor.id, {
+              ...(dir !== undefined ? { projectDir: dir } : {}),
+              // Against the list this dialog showed: another window's change to the others stays (#18858).
+              ...(extraDirs ? { extraDirs, ...(dir !== null ? { extraDirsBase: projectFor.extraDirs ?? [] } : {}) } : {}),
+            })
+          }
         />
       )}
     </aside>
@@ -296,7 +396,8 @@ interface RoomGroup {
  * Non-archived rooms by project folder (case-insensitive, as Windows paths are), groups by name with the ungrouped
  * ones last; inside a group pinned rooms first, otherwise creation order. Folders with the same name get their parent.
  */
-export function groupRooms(rooms: Room[], t: TFunc): RoomGroup[] {
+/** `order`: as dragged (#17141); groups and chats not in it come after those in it, in the default order. */
+export function groupRooms(rooms: Room[], t: TFunc, order?: SidebarOrder): RoomGroup[] {
   const byKey = new Map<string, RoomGroup>();
   for (const r of rooms) {
     if (r.archived) continue;
@@ -316,17 +417,23 @@ export function groupRooms(rooms: Room[], t: TFunc): RoomGroup[] {
       const parent = trimSlashes(g.dir).split(/[\\/]/).slice(-2, -1)[0];
       if (parent) g.label = `${parent}/${g.label}`;
     }
-    g.rooms.sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }
-  groups.sort((a, b) =>
-    a.dir === null ? 1 : b.dir === null ? -1 : a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }),
-  );
+  const last = Number.MAX_SAFE_INTEGER;
+  const roomAt = new Map((order?.rooms ?? []).map((id, i) => [id, i]));
+  for (const g of groups) g.rooms.sort((a, b) => Number(b.pinned) - Number(a.pinned) || (roomAt.get(a.id) ?? last) - (roomAt.get(b.id) ?? last));
+  const groupAt = new Map((order?.groups ?? []).map((key, i) => [key, i]));
+  groups.sort((a, b) => {
+    const ia = groupAt.get(a.key);
+    const ib = groupAt.get(b.key);
+    if (ia !== undefined || ib !== undefined) return (ia ?? last) - (ib ?? last);
+    return a.dir === null ? 1 : b.dir === null ? -1 : a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' });
+  });
   return groups;
 }
 
 function NewChatDialog(props: {
   projectDir: string | null;
-  onCreate: (name: string, projectDir: string | null, agentLanguage: AgentLanguage, parallelInFolder: boolean) => Promise<void>;
+  onCreate: (name: string, projectDir: string | null, agentLanguage: AgentLanguage, parallelInFolder: boolean, extraDirs: string[]) => Promise<void>;
   onClose: () => void;
 }) {
   const { t, lang } = usePrefs();
@@ -334,7 +441,8 @@ function NewChatDialog(props: {
   // Members reply in the UI language unless the user picks the other one.
   const [agentLang, setAgentLang] = useState<AgentLanguage>(lang === 'en' ? 'en' : 'zh');
   const [dir, setDir] = useState(props.projectDir ?? '');
-  const [parallel, setParallel] = useState(false);
+  const [extras, setExtras] = useState<string[]>([]);
+  const [parallel, setParallel] = useState(DEFAULT_ROOM_PARALLEL_IN_FOLDER);
   // Picking a folder names the chat after it, until you type a name of your own.
   const [autoName, setAutoName] = useState(true);
   const pickDir = (value: string) => {
@@ -349,7 +457,7 @@ function NewChatDialog(props: {
     setBusy(true);
     setError(null);
     try {
-      await props.onCreate(name.trim(), dir.trim() || null, agentLang, parallel);
+      await props.onCreate(name.trim(), dir.trim() || null, agentLang, parallel, dir.trim() ? extras.map((d) => d.trim()).filter(Boolean) : []);
       props.onClose();
     } catch (err) {
       setError(errorText(err));
@@ -388,7 +496,7 @@ function NewChatDialog(props: {
             }}
           />
         </div>
-        <WorkspacePicker label={`${t('newChat.project')} (${t('common.optional')})`} value={dir} onChange={pickDir} />
+        <ProjectFolders mainLabel={`${t('newChat.project')} (${t('common.optional')})`} main={dir} extras={extras} onMain={pickDir} onExtras={setExtras} />
         <div className="field">
           <label className="field-label" htmlFor="new-chat-agent-lang">
             {t('newChat.agentLang')}
@@ -464,16 +572,53 @@ function RenameRoomDialog(props: { room: Room; onSave: (name: string) => Promise
   );
 }
 
-function ProjectDialog(props: { initial: string | null; onSave: (dir: string | null) => Promise<void>; onClose: () => void }) {
+/**
+ * A chat's project folders: the main one, then one more field each time a folder is added (#18451). The main one is
+ * the sidebar group and the members' default folder; the others are given to the members too.
+ */
+function ProjectFolders(props: { mainLabel: string; main: string; extras: string[]; onMain: (dir: string) => void; onExtras: (dirs: string[]) => void }) {
+  const t = useT();
+  // Each folder added, and one empty field for the next (after the main one only).
+  const filled = props.extras.filter((d, i) => d.trim() || i < props.extras.length - 1);
+  const full = filled.filter((d) => d.trim()).length >= ROOM_EXTRA_DIRS_MAX;
+  const shown = !props.main.trim() ? [] : (filled.length && !filled[filled.length - 1]!.trim()) || full ? filled : [...filled, ''];
+  const set = (i: number, value: string) => props.onExtras(shown.map((d, j) => (j === i ? value : d)));
+  return (
+    <>
+      <WorkspacePicker label={props.mainLabel} value={props.main} onChange={props.onMain} onRemove={shown.length ? null : undefined} />
+      {shown.map((dir, i) => (
+        <WorkspacePicker
+          key={i}
+          label={t('project.more', { n: i + 2 })}
+          value={dir}
+          onChange={(value) => set(i, value)}
+          onRemove={dir.trim() ? () => props.onExtras(shown.filter((_, j) => j !== i)) : null}
+        />
+      ))}
+    </>
+  );
+}
+
+/**
+ * `dir` undefined: the main folder was not changed here; `extraDirs` undefined: nor the others (changes made meanwhile in
+ * another window stay).
+ */
+function ProjectDialog(props: { initial: string | null; initialExtras: string[]; onSave: (dir: string | null | undefined, extraDirs?: string[]) => Promise<void>; onClose: () => void }) {
   const t = useT();
   const [dir, setDir] = useState(props.initial ?? '');
+  const [extras, setExtras] = useState<string[]>(props.initialExtras);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   async function save(value: string | null) {
     setBusy(true);
     setError(null);
     try {
-      await props.onSave(value);
+      const others = extras.map((d) => d.trim()).filter(Boolean);
+      // Each sent only when changed here: another window's change stays (#18626, #18858). No main folder: none.
+      const main = value === null ? null : value === (props.initial ?? '') ? undefined : value;
+      const changed = JSON.stringify(others) === JSON.stringify(props.initialExtras) ? undefined : others;
+      if (main === undefined && changed === undefined) return props.onClose();
+      await props.onSave(main, value === null ? [] : changed);
       props.onClose();
     } catch (e) {
       setError(errorText(e));
@@ -509,7 +654,7 @@ function ProjectDialog(props: { initial: string | null; onSave: (dir: string | n
           if (!busy && dir.trim()) void save(dir.trim());
         }}
       >
-        <WorkspacePicker label={t('project.title')} value={dir} onChange={setDir} />
+        <ProjectFolders mainLabel={t('project.title')} main={dir} extras={extras} onMain={setDir} onExtras={setExtras} />
         {error && <div className="error-text">{error}</div>}
       </form>
     </Dialog>
@@ -568,6 +713,177 @@ function DeleteRoomDialog(props: { room: Room; onDelete: (roomId: string) => Pro
     >
       <p>{t('deleteRoom.body')}</p>
       {error && <div className="error-text">{error}</div>}
+    </Dialog>
+  );
+}
+
+const SHARE_DAYS = [1, 3, 7, 14, 30];
+
+/** Share-server refusals in the UI language (the server's own text otherwise). */
+function shareError(t: TFunc, err: unknown): string {
+  const status = err instanceof ApiError ? err.status : 0;
+  if (status === 429) return t('share.errRate');
+  if (status === 503 || status === 507) return t('share.errFull');
+  if (status === 413) return t('share.errLarge');
+  if (status === 502) return t('share.errOffline');
+  return errorText(err);
+}
+
+/**
+ * Share chat: its history as one web page that shows only these messages (share-export.tsx), saved as a file or put on
+ * the relay as a link that expires (at most 30 days; the key stays in the link).
+ */
+function ShareRoomDialog({ room, onClose }: { room: Room; onClose: () => void }) {
+  const { t, lang } = usePrefs();
+  const locale = lang === 'zh' ? 'zh-CN' : 'en-US';
+  const [details, setDetails] = useState(false);
+  const [images, setImages] = useState(true);
+  const [days, setDays] = useState(7);
+  const [busy, setBusy] = useState<'save' | 'link' | 'revoke' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [linksAvailable, setLinksAvailable] = useState(false);
+  const [links, setLinks] = useState<ShareLink[]>([]);
+  const [made, setMade] = useState<ShareLink | null>(null);
+  const [revoking, setRevoking] = useState<ShareLink | null>(null);
+  const abort = useRef<AbortController | null>(null);
+  useEffect(() => () => abort.current?.abort(), []);
+  useEffect(() => {
+    const ac = new AbortController();
+    api.shareLinks(room.id, ac.signal).then((r) => {
+      setLinksAvailable(r.available);
+      setLinks(r.links);
+    }, () => {});
+    return () => ac.abort();
+  }, [room.id]);
+  async function makeLink() {
+    setBusy('link');
+    setError(null);
+    abort.current = new AbortController();
+    const signal = abort.current.signal;
+    try {
+      const { readShareSource, sealSharePage } = await import('../share-export.tsx');
+      const sealed = await sealSharePage(await readShareSource(room, signal), { details, images }, lang === 'en' ? 'en' : 'zh', signal);
+      const link = await api.createShare({ roomId: room.id, days, key: sealed.key, messages: sealed.count, skipped: sealed.skipped, bytes: sealed.bytes }, signal);
+      setMade(link);
+      setLinks((l) => [link, ...l.filter((x) => x.id !== link.id)]);
+    } catch (err) {
+      if (!signal.aborted) setError(shareError(t, err));
+    }
+    if (!signal.aborted) setBusy(null);
+  }
+  async function revoke(link: ShareLink) {
+    setBusy('revoke');
+    setError(null);
+    try {
+      await api.deleteShare(link.id);
+      setLinks((l) => l.filter((x) => x.id !== link.id));
+      if (made?.id === link.id) setMade(null);
+    } catch (err) {
+      setError(shareError(t, err));
+    }
+    setRevoking(null);
+    setBusy(null);
+  }
+  async function save() {
+    setBusy('save');
+    setError(null);
+    abort.current = new AbortController();
+    try {
+      const { shareRoomHtml, shareFileName } = await import('../share-export.tsx');
+      const { html } = await shareRoomHtml(room, { details, images }, lang === 'en' ? 'en' : 'zh', abort.current.signal);
+      const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = shareFileName(room);
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      onClose();
+    } catch (err) {
+      if (!abort.current?.signal.aborted) setError(errorText(err));
+      setBusy(null);
+    }
+  }
+  return (
+    <Dialog
+      title={t('share.title')}
+      busy={!!busy}
+      onClose={onClose}
+      actions={
+        <>
+          <button type="button" onClick={onClose}>{t('common.cancel')}</button>
+          <button type="button" className={linksAvailable ? undefined : 'primary'} disabled={!!busy} onClick={() => void save()}>{t('share.save')}</button>
+          {linksAvailable && (
+            <button type="button" className="primary" disabled={!!busy} onClick={() => void makeLink()}>
+              {busy === 'link' ? t('share.creating') : t('share.create')}
+            </button>
+          )}
+        </>
+      }
+    >
+      <div className="form">
+        <label className="check">
+          <input type="checkbox" checked={details} disabled={!!busy} onChange={(e) => setDetails(e.target.checked)} />
+          {t('share.details')}
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={images} disabled={!!busy} onChange={(e) => setImages(e.target.checked)} />
+          {t('share.images')}
+        </label>
+        {linksAvailable && (
+          <label className="field">
+            <span className="field-label">{t('share.expiry')}</span>
+            <select value={days} disabled={!!busy} onChange={(e) => setDays(Number(e.target.value))}>
+              {SHARE_DAYS.map((d) => (
+                <option key={d} value={d}>{d === 1 ? t('share.day') : t('share.days', { n: d })}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        {made && (
+          <div className="input-group share-made">
+            <input readOnly value={made.link} onFocus={(e) => e.currentTarget.select()} aria-label={t('share.copy')} />
+            <CopyButton text={() => made.link} className="icon-btn" label="share.copy" />
+          </div>
+        )}
+        {error && <div className="error-text" role="alert">{error}</div>}
+        {linksAvailable && links.length > 0 && (
+          <div className="field remote-devices">
+            <span className="field-label">{t('share.links')}</span>
+            <ul>
+              {links.map((l) => (
+                <li key={l.id}>
+                  <div className="remote-device-text">
+                    <div className="remote-device-name">{t('share.expires', { time: formatTime(l.expiresAt, locale) })}</div>
+                    <div className="remote-device-state">
+                      {formatTime(l.createdAt, locale)} · {l.skipped ? t('share.countSkipped', { n: l.messages, skipped: l.skipped }) : t('share.count', { n: l.messages })}
+                    </div>
+                  </div>
+                  <CopyButton text={() => l.link} className="icon-btn" label="share.copy" />
+                  <button type="button" className="remote-row-action" disabled={!!busy} onClick={() => setRevoking(l)}>
+                    {t('share.revoke')}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+      {revoking && (
+        <Dialog
+          title={t('share.revokeTitle')}
+          alert
+          busy={busy === 'revoke'}
+          onClose={() => setRevoking(null)}
+          actions={
+            <>
+              <button type="button" disabled={busy === 'revoke'} onClick={() => setRevoking(null)}>{t('common.cancel')}</button>
+              <button type="button" className="danger" disabled={busy === 'revoke'} onClick={() => void revoke(revoking)}>{t('share.revoke')}</button>
+            </>
+          }
+        />
+      )}
     </Dialog>
   );
 }

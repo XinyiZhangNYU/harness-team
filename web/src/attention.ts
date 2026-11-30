@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Message, Room } from '../../shared/protocol.ts';
+import type { Message, Room, WorkflowHoldReason } from '../../shared/protocol.ts';
 import type { TFunc } from './i18n.tsx';
 
 /**
@@ -16,6 +16,19 @@ export function pendingApprovals(messages: Record<string, Message[]>): Message[]
     for (const m of list) if (m.kind === 'approval' && m.meta?.type === 'approval' && m.meta.state === 'pending') out.push(m);
   }
   return out;
+}
+
+export type WorkflowAttention = { roomId: string; seq: number; name: string; reason: WorkflowHoldReason };
+
+export function pendingWorkflows(messages: Record<string, Message[]>): WorkflowAttention[] {
+  return Object.values(messages).flatMap((items) => items.flatMap((message) => {
+    if (message.meta?.type !== 'workflow') return [];
+    const run = message.meta.run;
+    if (run.state === 'finished' || run.state === 'cancelled') return [];
+    const reasons = (run.cursors?.length ? run.cursors.map(({ hold }) => hold?.reason) : [run.hold?.reason]).filter((reason) => reason && reason !== 'user');
+    const reason = reasons.find((item) => item !== 'wait') ?? reasons[0];
+    return reason ? [{ roomId: message.roomId, seq: message.seq, name: run.def.name, reason }] : [];
+  }));
 }
 
 function readPref(): boolean {
@@ -51,11 +64,12 @@ export function useDesktopNotifications(): { state: NotifyState; toggle: () => v
   return { state, toggle };
 }
 
-export function useAttention(pending: Message[], rooms: Room[], notify: NotifyState, t: TFunc) {
+export function useAttention(pending: Message[], workflowCount: number, rooms: Room[], notify: NotifyState, t: TFunc, title = 'Harness Team') {
   const seen = useRef<Set<string> | null>(null);
   useEffect(() => {
-    document.title = pending.length ? t('notify.docTitle', { n: pending.length }) : 'Harness Team';
-  }, [pending.length, t]);
+    document.title = workflowCount ? t('flow.pendingTitle', { n: pending.length + workflowCount }) :
+      pending.length ? t('notify.docTitle', { n: pending.length }) : title;
+  }, [pending.length, workflowCount, t, title]);
   useEffect(() => {
     // The first load only records what is already there; only approvals that arrive later notify.
     if (seen.current === null) {

@@ -20,6 +20,30 @@ This product includes or depends on third-party software:
   including FFmpeg (ffmpeg.dll, LGPL-2.1-or-later, dynamically linked). The installer
   is built with electron-builder (MIT License).
 
+- Voice input (optional) runs speech recognition with sherpa-onnx (sherpa-onnx-node and
+  sherpa-onnx-win-x64, Apache License 2.0, the k2-fsa / Next-gen Kaldi team), which
+  includes ONNX Runtime (onnxruntime.dll, MIT License, Copyright Microsoft Corporation).
+  The speech model is not part of the installer: when the user turns voice input on, it
+  is downloaded to the data folder from the pinned revision of
+  https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17
+  and checked against its SHA-256. Model: SenseVoice Small by FunASR / FunAudioLLM
+  (Alibaba Group), https://huggingface.co/FunAudioLLM/SenseVoiceSmall, licensed under the
+  FunASR Model Open Source License Agreement v1.1
+  (https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE); the attribution is
+  also written next to the downloaded files (NOTICE.txt). Long recordings are cut at the
+  speaker's pauses with Silero VAD v5 (Copyright (c) 2020-present Silero Team, MIT
+  License, https://github.com/snakers4/silero-vad), downloaded the same way from the
+  pinned revision of https://huggingface.co/csukuangfj/vad; its license text is written
+  into that NOTICE.txt too.
+
+- Chat terminals use node-pty (MIT License, Copyright Microsoft Corporation) with the
+  Windows pseudo-console it ships (conpty.dll and OpenConsole.exe from Windows Terminal,
+  MIT License, Copyright Microsoft Corporation) and winpty (MIT License, Copyright Ryan
+  Prichard), and xterm.js (@xterm/xterm, @xterm/headless, @xterm/addon-serialize,
+  @xterm/addon-fit; MIT License, Copyright The xterm.js authors). The shells they start
+  (PowerShell, Git Bash, Command Prompt, WSL) are the user's own and are not bundled.
+  The xterm.js and fit addon license texts are included in docs/licenses.
+
 Not included and not redistributed:
 
 - Claude Code (Anthropic), Codex CLI (OpenAI) and Antigravity (Google, `agy`) are

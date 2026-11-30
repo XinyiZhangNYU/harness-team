@@ -83,7 +83,7 @@ out();
 out('## 未纳入的组件');
 out();
 out('- Node.js 内置 `node:sqlite`（SQLite 为公有领域）随 Node 运行时提供，不是 npm 依赖。');
-out('- **Windows 桌面安装包（可选）**：`electron`、`electron-builder` 在上表中记为开发依赖，但安装包会**分发 Electron 运行时**（MIT，安装目录 `LICENSE.electron.txt`），其中包含 Chromium、Node.js、V8 等组件，各自许可证汇总于安装目录 `LICENSES.chromium.html`（Electron 随附生成）；其中 `ffmpeg.dll` 为 FFmpeg（LGPL-2.1-or-later，动态链接，可替换）。安装包内的 npm 运行时依赖只有 `ws`、`zod`；前端以构建后的 `web/dist` 形式分发（React 等，MIT）。见根目录 `NOTICE`。');
+out('- **Windows 桌面安装包（可选）**：`electron`、`electron-builder` 在上表中记为开发依赖，但安装包会**分发 Electron 运行时**（MIT，安装目录 `LICENSE.electron.txt`），其中包含 Chromium、Node.js、V8 等组件，各自许可证汇总于安装目录 `LICENSES.chromium.html`（Electron 随附生成）；其中 `ffmpeg.dll` 为 FFmpeg（LGPL-2.1-or-later，动态链接，可替换）。安装包包含 npm 运行时依赖；前端以构建后的 `web/dist` 形式分发（React、xterm.js 等）。见根目录 `NOTICE`。');
 out('- Codex CLI（`codex app-server`）与 Claude Code CLI（`claude`）均为用户本机自行安装的外部程序，本项目只以子进程调用，不作为 npm 依赖、不随本项目分发或打包、不修改。Claude Code 为 Anthropic 专有软件（受 Anthropic 条款约束）；Claude Agent SDK（专有许可）未引入。');
 out();
 out('## 全部已安装包');

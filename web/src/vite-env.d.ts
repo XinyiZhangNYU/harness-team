@@ -22,6 +22,13 @@ interface Window {
     ): Promise<{ ok: true; revealed?: boolean; attach?: { name: string; data: Uint8Array } } | { ok: false; error: 'denied' | 'missing' | 'failed' }>;
     /** The application menu (absent in shells built before it). Height of the title bar the page draws; 0 = none. */
     titleBarHeight?: number;
+    browserLayout?(layout: { roomId: string; bounds: { x: number; y: number; width: number; height: number } | null } | null): void;
+    /** Opens a chat in a window of its own. */
+    openChatWindow?(roomId: string): Promise<boolean>;
+    browserAction?(roomId: string, action: 'open' | 'new' | 'select' | 'close' | 'navigate' | 'reload' | 'back' | 'annotate' | 'annotate-stop' | 'annotate-reset' | 'annotate-unpin', value?: string): Promise<import('../../shared/protocol.ts').EmbeddedBrowserState>;
+    onBrowserState?(listener: (state: import('../../shared/protocol.ts').EmbeddedBrowserState) => void): () => void;
+    onBrowserReveal?(listener: (roomId: string) => void): () => void;
+    onBrowserAnnotation?(listener: (event: import('../../shared/protocol.ts').BrowserAnnotationEvent) => void): () => void;
     /** Menu commands for the page (see desktop/electron/menu.cjs); returns the unsubscribe function. */
     onCommand?(listener: (id: string, arg: string | null) => void): () => void;
     /** What the menu lists: chats in sidebar order, the open one, its project folder, the UI language. */

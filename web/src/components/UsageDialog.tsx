@@ -1,5 +1,5 @@
 import { useContext, useEffect, useState } from 'react';
-import { cacheHitRate, usageTotal, type RuntimeDescriptor, type UsageGroup, type UsageSummary, type UsageTotals } from '../../../shared/protocol.ts';
+import { cacheHitRate, usageTotal, type RuntimeDescriptor, type UsageFilter, type UsageGroup, type UsageGroupBy, type UsageSummary, type UsageTotals } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
 import { compactNumber, formatPercent, formatUsd, localDay } from '../format.ts';
 import { usePrefs, type TFunc } from '../i18n.tsx';
@@ -7,10 +7,11 @@ import { Dialog, errorText } from './Dialog.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
 import { PlanUsageContext, PlanUsagePanel } from './PlanUsage.tsx';
+import { RUNTIME_NAME } from './RuntimeBadge.tsx';
 import { Segmented } from './SettingsDialog.tsx';
 
 type Range = 'today' | '7d' | '30d' | 'all';
-type GroupBy = 'project' | 'model' | 'member';
+type Breakdown = Exclude<UsageGroupBy, 'room'>;
 const RANGE_DAYS: Record<Range, number | null> = { today: 1, '7d': 7, '30d': 30, all: null };
 
 /** Local midnight `days - 1` days ago, so "7 days" means today and the six days before it. */
@@ -33,7 +34,9 @@ export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: ()
   const [data, setData] = useState<UsageSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
-  const [groupBy, setGroupBy] = useState<GroupBy>('project');
+  const [groupBy, setGroupBy] = useState<Breakdown>('project');
+  const [selection, setSelection] = useState<UsageFilter | null>(null);
+  const [series, setSeries] = useState<{ filter: UsageFilter; from: string | null; to: string | null; days?: UsageGroup[]; error?: string } | null>(null);
   const [tab, setTab] = useState<'tokens' | 'plan'>('tokens');
   const planUsage = useContext(PlanUsageContext);
   const [planLoading, setPlanLoading] = useState(false);
@@ -70,15 +73,32 @@ export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: ()
     { value: '30d', label: t('usage.days', { n: 30 }) },
     { value: 'all', label: t('usage.all') },
   ];
-  const totals = data?.totals;
-  const hit = totals && totals.tokenTurns === totals.turns ? cacheHitRate(totals) : null;
-  const groups: Record<GroupBy, { label: string; rows: UsageGroup[]; name: (g: UsageGroup) => GroupName }> | null = data
+  const groups: Record<Breakdown, { label: string; rows: UsageGroup[]; name: (g: UsageGroup) => GroupName }> | null = data
     ? {
         project: { label: t('usage.byProject'), rows: data.byProject, name: (g) => projectName(g, t) },
         model: { label: t('usage.byModel'), rows: data.byModel, name: (g) => modelName(g, t) },
         member: { label: t('usage.byMember'), rows: data.byAgent, name: (g) => memberName(g, t) },
       }
     : null;
+  const group = groups?.[groupBy];
+  const selected = selection?.group === groupBy
+    ? group?.rows.find((g) => g.key === selection.key && (groupBy !== 'model' || g.runtimeKind === selection.runtimeKind))
+    : undefined;
+  const filter = selected ? selection : null;
+  const from = data?.from;
+  const to = data?.to;
+  useEffect(() => {
+    if (!filter || from === undefined || to === undefined || range === 'today') return;
+    let live = true;
+    api.usageDays(from, to, filter).then(
+      ({ days }) => live && setSeries({ filter, from, to, days }),
+      (err) => live && setSeries({ filter, from, to, error: errorText(err) }),
+    );
+    return () => { live = false; };
+  }, [filter, from, to, range, reload]);
+  const currentSeries = series?.filter === filter && series?.from === from && series.to === to ? series : null;
+  const totals = selected ?? data?.totals;
+  const pickedName = selected && group?.name(selected);
 
   return (
     <Dialog
@@ -99,7 +119,12 @@ export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: ()
           onChange={setTab}
           label={t('sidebar.usage')}
         />
-        {tab === 'tokens' && <Segmented value={range} options={ranges} onChange={setRange} label={t('usage.range')} />}
+        {tab === 'tokens' && <Segmented value={range} options={ranges} onChange={(next) => {
+          if (next === range) return;
+          setRange(next);
+          setData(null);
+          setSeries(null);
+        }} label={t('usage.range')} />}
         <button
           type="button"
           className="icon-btn"
@@ -131,6 +156,12 @@ export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: ()
       {!data && !error && <div className="hint">{t('usage.loading')}</div>}
       {data && totals && (
         <>
+          {pickedName && <div className="usage-scope">
+            <span className="usage-scope-name" aria-live="polite" title={pickedName.title}>
+              {pickedName.text}{pickedName.tag && <span className="usage-tag">{pickedName.tag}</span>}
+            </span>
+            <button type="button" className="chip-btn" onClick={() => setSelection(null)}>{t('usage.showAll')}</button>
+          </div>}
           <div className="usage-tiles">
             <Tile
               label={t('usage.total')}
@@ -144,7 +175,7 @@ export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: ()
               value={tokens(totals, totals.cacheRead + totals.cacheWrite)}
               title={tokensTitle(totals, t('usage.cacheDetail', { read: totals.cacheRead.toLocaleString(locale), write: totals.cacheWrite.toLocaleString(locale) }), t)}
             />
-            <Tile label={t('usage.hitRate')} value={hit === null ? '—' : formatPercent(hit, locale)} title={t('usage.hitRateHint')} />
+            <Tile label={t('usage.hitRate')} value={rateText(totals, locale)} title={rateTitle(totals, t)} />
             <Tile
               label={t('usage.output')}
               value={tokens(totals, totals.output)}
@@ -163,20 +194,35 @@ export function UsageDialog(props: { runtimes?: RuntimeDescriptor[]; onClose: ()
             <div className="usage-empty">{t('usage.empty')}</div>
           ) : (
             <>
-              <DayBars days={data.byDay} range={range} t={t} locale={locale} />
-              {groups && (
+              {!filter || currentSeries?.days ? (
+                <DayBars days={currentSeries?.days ?? data.byDay} range={range} t={t} locale={locale} />
+              ) : range !== 'today' && (
+                <section className="usage-section">
+                  <h3>{t('usage.byDay')}</h3>
+                  <div className="usage-series-status">
+                    {currentSeries?.error
+                      ? <div className="error-text" role="alert">{currentSeries.error}</div>
+                      : <div className="hint" role="status">{t('usage.loading')}</div>}
+                  </div>
+                </section>
+              )}
+              {groups && group && (
                 <section className="usage-section">
                   <div className="usage-section-head">
                     <h3 id="usage-breakdown">{t('usage.breakdown')}</h3>
-                    <select aria-labelledby="usage-breakdown" value={groupBy} onChange={(e) => setGroupBy(e.target.value as GroupBy)}>
-                      {(Object.keys(groups) as GroupBy[]).map((k) => (
+                    <select aria-labelledby="usage-breakdown" value={groupBy} onChange={(e) => {
+                      setGroupBy(e.target.value as Breakdown);
+                      setSelection(null);
+                    }}>
+                      {(Object.keys(groups) as Breakdown[]).map((k) => (
                         <option key={k} value={k}>
                           {groups[k].label}
                         </option>
                       ))}
                     </select>
                   </div>
-                  <GroupTable rows={groups[groupBy].rows} name={groups[groupBy].name} t={t} locale={locale} />
+                  <GroupTable rows={group.rows} name={group.name} selected={selected} onSelect={(g) => setSelection(g === selected
+                    ? null : { group: groupBy, key: g.key, runtimeKind: groupBy === 'model' ? g.runtimeKind : undefined })} t={t} locale={locale} />
                 </section>
               )}
             </>
@@ -239,7 +285,7 @@ function DayBars(props: { days: UsageGroup[]; range: Range; t: TFunc; locale: st
 
 type GroupName = { text: string; title?: string; tag?: string };
 
-function GroupTable(props: { rows: UsageGroup[]; name: (g: UsageGroup) => GroupName; t: TFunc; locale: string }) {
+function GroupTable(props: { rows: UsageGroup[]; name: (g: UsageGroup) => GroupName; selected?: UsageGroup; onSelect: (g: UsageGroup) => void; t: TFunc; locale: string }) {
   const { t, locale } = props;
   if (!props.rows.length) return <div className="usage-empty">{t('usage.empty')}</div>;
   const num = (n: number) => compactNumber(n, locale);
@@ -259,20 +305,23 @@ function GroupTable(props: { rows: UsageGroup[]; name: (g: UsageGroup) => GroupN
           </tr>
         </thead>
         <tbody>
-          {props.rows.map((g, i) => {
+          {props.rows.map((g) => {
             const n = props.name(g);
             return (
-              <tr key={`${g.key ?? ''}-${g.runtimeKind ?? ''}-${i}`}>
+              <tr key={JSON.stringify([g.key, g.runtimeKind])} className={g === props.selected ? 'usage-row-selected' : undefined} onClick={() => props.onSelect(g)}>
                 <td className="usage-name" title={n.title ?? n.text}>
-                  <span>{n.text}</span>
-                  {n.tag && <span className="usage-tag">{n.tag}</span>}
+                  <button type="button" className="usage-row-choice" aria-pressed={g === props.selected}>
+                    <span>{n.text}</span>
+                    {n.tag && <span className="usage-tag">{n.tag}</span>}
+                  </button>
+                  {g.runtimeKind && g.turns > 0 && g.tokenTurns === 0 && usageTotal(g) === 0 && <span className="usage-tag">{t('usage.runtimeUnreported')}</span>}
                 </td>
                 <td>{g.turns.toLocaleString(locale)}</td>
                 <td title={tokensTitle(g, undefined, t)}>{tokenText(g, g.input, num)}</td>
                 <td title={tokensTitle(g, t('usage.cacheDetail', { read: g.cacheRead.toLocaleString(locale), write: g.cacheWrite.toLocaleString(locale) }), t)}>
                   {tokenText(g, g.cacheRead + g.cacheWrite, num)}
                 </td>
-                <td>{g.tokenTurns === g.turns ? rateText(g, locale) : '—'}</td>
+                <td title={rateTitle(g, t)}>{rateText(g, locale)}</td>
                 <td title={tokensTitle(g, undefined, t)}>{tokenText(g, g.output, num)}</td>
                 <td className="usage-strong" title={tokensTitle(g, undefined, t)}>{tokenText(g, usageTotal(g), num)}</td>
                 <td title={g.costPartial || g.costUsd === null ? t('usage.costUnpriced') : undefined}>{costText(g, locale)}</td>
@@ -288,25 +337,31 @@ function GroupTable(props: { rows: UsageGroup[]; name: (g: UsageGroup) => GroupN
 /** A reply can have partial model counts even when no reply has complete counts. */
 function tokenText(g: UsageTotals, n: number, fmt: (n: number) => string): string {
   if (g.turns > 0 && g.tokenTurns === 0 && usageTotal(g) === 0 && g.reasoning === 0) return '—';
-  return `${g.tokenTurns < g.turns ? '≥ ' : ''}${fmt(n)}`;
+  return fmt(n);
 }
 
 function tokensTitle(g: UsageTotals, title: string | undefined, t: TFunc): string | undefined {
   return g.tokenTurns < g.turns ? t('usage.tokensUnknown', { n: g.turns - g.tokenTurns }) : title;
 }
 
-/** "—" when nothing could be priced; "≥ $x" when some models had no price. */
 function costText(g: UsageTotals, locale: string): string {
   if (g.costUsd === null) return '—';
-  return `${g.costPartial ? '≥ ' : ''}${formatUsd(g.costUsd, locale)}`;
+  return formatUsd(g.costUsd, locale);
 }
 
-function rateText(g: UsageGroup, locale: string): string {
+function rateText(g: UsageTotals, locale: string): string {
   const r = cacheHitRate(g);
   return r === null ? '—' : formatPercent(r, locale);
 }
 
-const RUNTIME_LABEL: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', mock: 'Mock' };
+function rateTitle(g: UsageTotals, t: TFunc): string {
+  const hint = t('usage.hitRateHint');
+  return g.tokenTurns < g.turns ? `${hint}\n${t('usage.hitRatePartial')}` : hint;
+}
+
+function runtimeTag(kind: UsageGroup['runtimeKind']): string | undefined {
+  return kind && Object.hasOwn(RUNTIME_NAME, kind) ? RUNTIME_NAME[kind as keyof typeof RUNTIME_NAME] : kind;
+}
 
 function projectName(g: UsageGroup, t: TFunc) {
   if (!g.key) return { text: t('usage.noProject') };
@@ -315,10 +370,10 @@ function projectName(g: UsageGroup, t: TFunc) {
 }
 
 function modelName(g: UsageGroup, t: TFunc) {
-  return { text: g.key ?? t('usage.unknownModel'), tag: g.runtimeKind ? (RUNTIME_LABEL[g.runtimeKind] ?? g.runtimeKind) : undefined };
+  return { text: g.key ?? t('usage.unknownModel'), tag: runtimeTag(g.runtimeKind) };
 }
 
 function memberName(g: UsageGroup, t: TFunc) {
-  return { text: g.label ?? t('usage.deletedMember'), tag: g.runtimeKind ? (RUNTIME_LABEL[g.runtimeKind] ?? g.runtimeKind) : undefined };
+  return { text: g.label ?? t('usage.deletedMember'), tag: runtimeTag(g.runtimeKind) };
 }
 

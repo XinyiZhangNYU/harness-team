@@ -1,5 +1,5 @@
 import type { MessageMeta } from '../../shared/protocol.ts';
-import { isNotice, renderNotice, type Localized, type NoticeText, type NoticeValue } from '../../shared/notices.ts';
+import { renderNotice, type Localized, type NoticeText, type NoticeValue } from '../../shared/notices.ts';
 import { redactSecretField, redactText } from './redact.ts';
 
 /** Inspect the rendered text as well as its parts: a template can supply the secret's key or quoting. */
@@ -14,12 +14,12 @@ export function redactNotice(source: NoticeText, redact: (text: string) => strin
     if (typeof v === 'string') return text(v);
     if (v == null || typeof v === 'number') return v;
     if (Array.isArray(v)) return v.map(x => value(x)) as string[] | NoticeText[];
-    if (isNotice(v)) {
-      const safe = redactNotice(v, redact);
-      changed ||= safe.changed;
-      return safe.value;
-    }
-    return { lines: v.lines.map(n => value(n) as NoticeText) };
+    if ('lines' in v && Array.isArray(v.lines)) return { lines: v.lines.map(n => value(n) as NoticeText) };
+    // Otherwise a notice, also one of a type this version no longer has (in an older message): told apart by its shape,
+    // not by its code, and its parameters redacted all the same.
+    const safe = redactNotice(v as NoticeText, redact);
+    changed ||= safe.changed;
+    return safe.value;
   };
   const params = source.params
     ? Object.fromEntries(Object.entries(source.params).map(([k, v]) => {

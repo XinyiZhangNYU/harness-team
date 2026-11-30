@@ -151,6 +151,14 @@ export function relayChallengeMessage(nonce: string): Uint8Array {
   return lv('HT-relay-auth-v1', nonce);
 }
 
+/**
+ * What a computer signs for a shared chat page on the relay (docs/DETAILED_DESIGN.md, share links): `put` with the
+ * SHA-256 (hex) of the encrypted page, when it expires and the time; `delete` with the share id and the time.
+ */
+export function shareMessage(action: 'put' | 'delete', ...fields: string[]): Uint8Array {
+  return lv('HT-share-v1', action, ...fields);
+}
+
 // ---- CPace ----
 
 const CPACE_DST = 'HT-CPace-v1-ristretto255';

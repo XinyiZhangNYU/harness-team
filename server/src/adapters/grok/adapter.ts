@@ -20,7 +20,8 @@ import { type CliLaunch, cliFromPath, cliVersion, findCli } from '../cli-path.ts
  * It is started without `--always-approve` and without `_meta.yoloMode`, so tools that need approval ask through
  * session/request_permission. `grok agent stdio` reports no session modes and ignores plan mode, so a member follows
  * Grok's own permission setting (Ask unless the user changed it in Grok).
- * A process Harness Team starts does not update the user's Grok install on its own (GROK_DISABLE_AUTOUPDATER).
+ * A member's process updates Grok as the user's own settings say; the short ones Harness Team starts and ends (the
+ * version check, a model-list probe) do not start an update (GROK_DISABLE_AUTOUPDATER).
  * Its question tool (`_x.ai/ask_user_question`) is a form in the chat, answered only with what the user fills in.
  */
 
@@ -116,9 +117,8 @@ export class GrokAdapter extends AcpAdapter<GrokAdapterOptions> {
     return ['agent', '--no-leader', 'stdio'];
   }
 
-  /** A process Harness Team starts must not upgrade the user's Grok install on its own. */
-  override childEnv(): NodeJS.ProcessEnv {
-    return { ...super.childEnv(), GROK_DISABLE_AUTOUPDATER: '1' };
+  override shortLivedEnv(): Record<string, string> {
+    return { GROK_DISABLE_AUTOUPDATER: '1' };
   }
 
   /** `grok agent stdio` reports no session mode: Grok's own permission setting applies. */

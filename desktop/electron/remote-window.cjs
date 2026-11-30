@@ -1,21 +1,49 @@
 'use strict';
 // Limits for the pages the desktop shell shows: the local UI, and another computer's UI (Remote → Computers) in a
 // window of its own. Neither gets browser permissions it does not use; a computer's window stays on that computer's
-// page and opens nothing by itself.
+// page and opens nothing by itself. The microphone (voice input) is a separate gate: see `allowOnly`'s `mic`.
 
 /** What the local UI uses: copying to the clipboard, notifications (permission requests), full screen. */
 const LOCAL_PERMISSIONS = new Set(['clipboard-sanitized-write', 'notifications', 'fullscreen']);
-/** Another computer's UI: copying and full screen only (no notifications, camera, microphone, reading the clipboard…). */
+/** Another computer's UI: copying and full screen only (no notifications, camera, reading the clipboard…). */
 const COMPUTER_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscreen']);
 
 /**
- * Grants a session only the permissions listed, when asked and when checked.
+ * The microphone for voice input (docs/VOICE_INPUT_DESIGN.md §7). `ask` runs when a page asks for it and decides (the
+ * user's one-time consent, kept by the shell); `granted` answers the browser's checks once given.
+ * @typedef {{ ask: () => Promise<boolean>, granted: () => boolean }} MicGate
+ */
+
+/** A request for the microphone alone (never the camera or the screen). */
+function audioOnly(details) {
+  const types = details && Array.isArray(details.mediaTypes) ? details.mediaTypes : [];
+  return types.length > 0 && types.every((t) => t === 'audio');
+}
+
+/**
+ * Grants a session only the permissions listed, when asked and when checked. With `mic`, a request for the microphone
+ * alone goes to `mic.ask`; anything else under "media" (camera, screen) is refused as before.
  * @param {Electron.Session} ses
  * @param {Set<string>} allowed
+ * @param {MicGate | null} [mic]
  */
-function allowOnly(ses, allowed) {
-  ses.setPermissionRequestHandler((_wc, permission, callback) => callback(allowed.has(permission)));
-  ses.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
+function allowOnly(ses, allowed, mic = null) {
+  ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
+    if (permission === 'media' && mic && audioOnly(details)) {
+      Promise.resolve()
+        .then(() => mic.ask())
+        .then(
+          (ok) => callback(ok === true),
+          () => callback(false),
+        );
+      return;
+    }
+    callback(allowed.has(permission));
+  });
+  ses.setPermissionCheckHandler((_wc, permission, _origin, details) => {
+    if (permission === 'media' && mic) return !!details && details.mediaType === 'audio' && mic.granted() === true;
+    return allowed.has(permission);
+  });
 }
 
 /** @param {unknown} url @param {string} origin */
@@ -69,4 +97,4 @@ function pairedComputer(state, id) {
   return { name: typeof name === 'string' ? name.trim().slice(0, 200) : '' };
 }
 
-module.exports = { LOCAL_PERMISSIONS, COMPUTER_PERMISSIONS, allowOnly, guardComputerPage, pairedComputer };
+module.exports = { LOCAL_PERMISSIONS, COMPUTER_PERMISSIONS, allowOnly, audioOnly, guardComputerPage, pairedComputer };

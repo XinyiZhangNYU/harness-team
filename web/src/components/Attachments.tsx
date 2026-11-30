@@ -4,6 +4,7 @@ import { ATTACH_FILES_EVENT, attachmentUrl, formatBytes, localFile, type DraftAt
 import { citationLabel, citationPath, type FileCitation, looksLikeFolder } from '../file-citations.ts';
 import { useT } from '../i18n.tsx';
 import { ApiError, api } from '../api.ts';
+import { CopyButton } from './CopyButton.tsx';
 import { Dialog, errorText } from './Dialog.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
@@ -182,7 +183,7 @@ function FetchedFileChip({ path, title, icon, label }: { path: string; title: st
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const [shown, setShown] = useState<{ name: string; url: string; kind: 'image' | 'text' | 'other'; text?: string; truncated?: boolean } | null>(null);
+  const [shown, setShown] = useState<{ name: string; url: string; kind: 'image' | 'text' | 'other'; text?: string; truncated?: boolean; full?: string } | null>(null);
   const name = path.split(/[\\/]/).pop() || path;
   const act = async () => {
     setBusy(true);
@@ -193,7 +194,7 @@ function FetchedFileChip({ path, title, icon, label }: { path: string; title: st
       if (blob.type.startsWith('image/')) setShown({ name, url, kind: 'image' });
       else if (blob.type.startsWith('text/')) {
         const text = await blob.text();
-        setShown({ name, url, kind: 'text', text: text.slice(0, PREVIEW_TEXT_MAX), truncated: text.length > PREVIEW_TEXT_MAX });
+        setShown({ name, url, kind: 'text', text: text.slice(0, PREVIEW_TEXT_MAX), truncated: text.length > PREVIEW_TEXT_MAX, full: text });
       } else setShown({ name, url, kind: 'other' });
     } catch (e) {
       setNote(e instanceof ApiError && e.status === 404 ? t('attach.missing') : errorText(e));
@@ -222,10 +223,14 @@ function FetchedFileChip({ path, title, icon, label }: { path: string; title: st
               {shown.truncated ? '\n…' : ''}
             </pre>
           ) : null}
-          <a className="file-preview-download" href={shown.url} download={shown.name}>
-            <Icon name="download" size={16} />
-            {t('attach.download')}
-          </a>
+          <div className="file-preview-actions">
+            {/* The whole file, also the part a long one leaves out of the preview (#18766). */}
+            {shown.kind === 'text' && <CopyButton text={() => shown.full ?? shown.text ?? ''} className="file-preview-download" label="msg.copyCode" showLabel />}
+            <a className="file-preview-download" href={shown.url} download={shown.name}>
+              <Icon name="download" size={16} />
+              {t('attach.download')}
+            </a>
+          </div>
         </Dialog>
       )}
     </>
@@ -239,30 +244,35 @@ export function DraftStrip({ drafts, onRemove }: { drafts: DraftAttachment[]; on
   const hasFiles = drafts.some((d) => !d.image);
   return (
     <ul className="draft-strip" aria-label={t('attach.list')}>
-      {drafts.map((d) => (
-        <li
-          key={d.key}
-          className={`draft draft-${d.state}${d.image ? '' : ' draft-file'}`}
-          title={d.error ? `${d.name}: ${d.error}` : `${d.name} · ${formatBytes(d.size)}`}
-        >
-          {d.image ? (
-            d.preview ? <img src={d.preview} alt="" /> : <Icon name="image" size={20} />
-          ) : (
-            <>
-              <Icon name="file" size={18} />
-              <span className="draft-file-text">
-                <span className="draft-file-name">{d.name}</span>
-                <span className="muted">{d.state === 'failed' ? (d.error ?? t('attach.failed')) : formatBytes(d.size)}</span>
-              </span>
-            </>
-          )}
-          {d.state === 'uploading' && <span className="draft-veil">{t('attach.uploading')}</span>}
-          {d.state === 'failed' && d.image && <span className="draft-veil draft-error">{d.error ?? t('attach.failed')}</span>}
-          <button type="button" className="draft-remove" aria-label={t('attach.remove', { name: d.name })} onClick={() => onRemove(d.key)}>
-            <Icon name="x" size={12} />
-          </button>
-        </li>
-      ))}
+      {drafts.map((d) => {
+        const thumbnail = d.image && d.state !== 'failed';
+        return (
+          <li
+            key={d.key}
+            className={`draft draft-${d.state}${thumbnail ? '' : ' draft-file'}`}
+            title={d.error ? `${d.name}: ${d.error}` : `${d.name} · ${formatBytes(d.size)}`}
+          >
+            {thumbnail ? (
+              d.preview ? <img src={d.preview} alt="" /> : <Icon name="image" size={20} />
+            ) : (
+              <>
+                <Icon name="file" size={18} />
+                <span className="draft-file-text">
+                  <span className="draft-file-name">{d.name}</span>
+                  <span className="muted" role={d.state === 'failed' ? 'status' : undefined}>
+                    {d.state === 'failed' ? (d.error ?? t('attach.failed')) : formatBytes(d.size)}
+                  </span>
+                </span>
+              </>
+            )}
+            {d.state === 'uploading' && <span className="draft-veil">{t('attach.uploading')}</span>}
+            {d.state === 'checking' && <span className="draft-veil">{t('attach.checking')}</span>}
+            <button type="button" className="draft-remove" aria-label={t('attach.remove', { name: d.name })} onClick={() => onRemove(d.key)}>
+              <Icon name="x" size={12} />
+            </button>
+          </li>
+        );
+      })}
       {hasFiles && (
         <li className="draft-help">
           <HelpTip text={t('attach.filesHelp')} />

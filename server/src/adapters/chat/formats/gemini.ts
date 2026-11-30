@@ -3,7 +3,6 @@ import type { Json } from '../body.ts';
 import { isVertexUrl } from '../catalog.ts';
 import {
   argsObject,
-  type AssistantAnswer,
   ChatHttpError,
   type CallSpec,
   finishBody,
@@ -168,7 +167,7 @@ export const gemini: WireFormat = {
       any = true;
       if (j.error) {
         const e = j.error as { code?: number; message?: string; status?: string };
-        throw new ChatHttpError(Number(e.code) || 0, `${e.status ?? ''} ${e.message ?? ''}`.trim(), { beforeOutput: !parts.length });
+        throw new ChatHttpError(Number(e.code) || 0, `${e.status ?? ''} ${e.message ?? ''}`.trim(), { beforeOutput: !parts.length, providerError: e });
       }
       const fb = j.promptFeedback as { blockReason?: string } | undefined;
       if (fb?.blockReason) blocked = fb.blockReason;

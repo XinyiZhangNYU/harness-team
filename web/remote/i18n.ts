@@ -1,6 +1,7 @@
 const zh = {
   computers: '电脑',
   addComputer: '添加电脑',
+  computerStorageUnavailable: '浏览器无法保存配对列表。改动仅保留在当前页面。',
   online: '在线',
   offline: '离线',
   connecting: '连接中',
@@ -33,6 +34,7 @@ const zh = {
 const en: typeof zh = {
   computers: 'Computers',
   addComputer: 'Add computer',
+  computerStorageUnavailable: 'The browser could not save the pairing list. Changes are kept only on this page.',
   online: 'Online',
   offline: 'Offline',
   connecting: 'Connecting',

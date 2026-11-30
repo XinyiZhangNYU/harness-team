@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { unquotePath, type DirListing, type RecentWorkspacesResponse, type WorkspaceSource } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
 import { useLocalized, useT } from '../i18n.tsx';
@@ -9,7 +9,8 @@ import { Icon } from './Icon.tsx';
  * Folder field: type a path, pick a folder (native dialog in the desktop app, an in-app browser otherwise), or take
  * one of the project folders already used with Codex / Claude Code.
  */
-export function WorkspacePicker(props: { value: string; onChange: (path: string) => void; label?: string }) {
+/** `onRemove`: a button that takes this folder out; null: its space only (the fields of a list line up). */
+export function WorkspacePicker(props: { value: string; onChange: (path: string) => void; label?: string; onRemove?: (() => void) | null }) {
   const t = useT();
   const [recentOpen, setRecentOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -41,6 +42,13 @@ export function WorkspacePicker(props: { value: string; onChange: (path: string)
         <button type="button" aria-expanded={recentOpen} onClick={() => setRecentOpen((o) => !o)}>
           {recentOpen ? t('ws.hide') : t('ws.recent')}
         </button>
+        {props.onRemove !== undefined && (
+          <button type="button" className={`icon-btn${props.onRemove ? '' : ' slot-only'}`} title={props.onRemove ? t('project.removeFolder') : undefined}
+            aria-label={props.onRemove ? t('project.removeFolder') : undefined} aria-hidden={props.onRemove ? undefined : true} tabIndex={props.onRemove ? undefined : -1}
+            onClick={props.onRemove ?? undefined}>
+            <Icon name="x" />
+          </button>
+        )}
       </div>
       {browseError && <div className="error-text">{browseError}</div>}
       {recentOpen && (
@@ -94,13 +102,16 @@ function RecentWorkspaces(props: { current: string; onPick: (path: string) => vo
     harness: t('ws.fromMember'),
   };
 
+  // The last load asked for wins: an earlier one answering late (the history switched meanwhile) is dropped (#17396).
+  const loads = useRef(0);
   function load(withHistory = history) {
+    const n = ++loads.current;
     setLoading(true);
     setError(null);
     api
       .recentWorkspaces(withHistory)
-      .then(setData, (e) => setError(errorText(e)))
-      .finally(() => setLoading(false));
+      .then((d) => { if (n === loads.current) setData(d); }, (e) => { if (n === loads.current) setError(errorText(e)); })
+      .finally(() => { if (n === loads.current) setLoading(false); });
   }
   useEffect(() => load(), []);
 
@@ -183,24 +194,31 @@ function FolderBrowser(props: { start: string | null; onPick: (path: string) => 
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
+  // The folder opened last is the one shown (and selected): an earlier one answering later is dropped.
+  const opens = useRef(0);
 
   function open(path: string | null, fallback?: boolean) {
+    const n = ++opens.current;
     setLoading(true);
     setError(null);
     api
       .listDirs(path)
       .then(
         (l) => {
+          if (n !== opens.current) return;
           setListing(l);
           setFilter('');
           setSelected(null);
         },
         (e) => {
+          if (n !== opens.current) return;
           if (fallback) return open(null);
           setError(errorText(e));
         },
       )
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (n === opens.current) setLoading(false);
+      });
   }
   useEffect(() => open(props.start, true), []);
 

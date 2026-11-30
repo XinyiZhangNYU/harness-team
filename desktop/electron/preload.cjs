@@ -9,6 +9,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('harnessDesktop', {
   /** @param {string | undefined} defaultPath */
   pickFolder: (defaultPath) => ipcRenderer.invoke('ht:pick-folder', typeof defaultPath === 'string' ? defaultPath : ''),
+  /** Opens a chat in a window of its own (one per chat; an open one comes to the front). */
+  openChatWindow: (roomId) => ipcRenderer.invoke('ht:open-chat-window', String(roomId)),
   /**
    * @param {'open' | 'reveal'} action
    * @param {{ roomId: string, id: string, name: string }} ref
@@ -33,6 +35,25 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   localFileMenu: (filePath, line) => ipcRenderer.invoke('ht:local-file-menu', String(filePath), Number.isInteger(line) ? line : null),
   /** Height of the title bar the page draws (Windows; same value as main.cjs), 0 where the system draws it. */
   titleBarHeight: process.platform === 'win32' ? 36 : 0,
+  ...(process.platform === 'win32' && {
+    browserLayout: (layout) => ipcRenderer.send('ht:browser-layout', layout),
+    browserAction: (roomId, action, value) => ipcRenderer.invoke('ht:browser-ui', String(roomId), String(action), value),
+    onBrowserState: (listener) => {
+      const handler = (_event, state) => listener(state);
+      ipcRenderer.on('ht:browser-state', handler);
+      return () => ipcRenderer.removeListener('ht:browser-state', handler);
+    },
+    onBrowserReveal: (listener) => {
+      const handler = (_event, roomId) => listener(roomId);
+      ipcRenderer.on('ht:browser-reveal', handler);
+      return () => ipcRenderer.removeListener('ht:browser-reveal', handler);
+    },
+    onBrowserAnnotation: (listener) => {
+      const handler = (_event, annotation) => listener(annotation);
+      ipcRenderer.on('ht:browser-annotation', handler);
+      return () => ipcRenderer.removeListener('ht:browser-annotation', handler);
+    },
+  }),
   /** @param {(id: string, arg: string | null) => void} listener @returns {() => void} */
   onCommand: (listener) => {
     const h = (_e, id, arg) => listener(String(id), arg == null ? null : String(arg));

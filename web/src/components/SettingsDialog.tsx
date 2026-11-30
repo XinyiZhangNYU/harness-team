@@ -1,15 +1,20 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type Ref } from 'react';
-import { AVATAR_DEFAULT_KINDS, chatAvatarKey, type AvatarDefaultKey, type BrowserSettings, type BrowserSettingsResponse } from '../../../shared/protocol.ts';
-import { api } from '../api.ts';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type Ref } from 'react';
+import { AVATAR_DEFAULT_KINDS, chatAvatarKey, type AvatarDefaultKey, type BrowserSettings, type BrowserSettingsChange, type BrowserSettingsResponse, type BrowserSettingsUpdate, type RelayDelivery } from '../../../shared/protocol.ts';
+import { api, ApiError } from '../api.ts';
+import { remoteHost } from '../remote-host.ts';
+import { VoiceContext } from '../voice-input.ts';
+import { HelpTip } from './HelpTip.tsx';
 import type { NotifyState } from '../attention.ts';
 import { AvatarError, avatarFromFile, initial } from '../avatar.ts';
-import { USER_NAME_MAX, usePrefs, useT, type Lang, type Theme } from '../i18n.tsx';
+import { USER_NAME_MAX, useNoticeText, usePrefs, useT, type Lang, type Theme } from '../i18n.tsx';
 import { PALETTE_IDS, paletteName, paletteSwatch } from '../themes.ts';
 import { ProviderSettings, useChatProviders, useProviderPage, type ProviderView } from './ChatProviders.tsx';
 import { Dialog } from './Dialog.tsx';
 import { AgentAvatar, RUNTIME_NAME, useAvatarDefault } from './RuntimeBadge.tsx';
+import { WorkflowSettings } from './WorkflowSettings.tsx';
+import { TerminalShellSetting } from './TerminalShellSetting.tsx';
 
-type Section = 'avatars' | 'providers' | 'browser';
+type Section = 'avatars' | 'providers' | 'browser' | 'workflows';
 
 const LANGS: { value: Lang; label: string }[] = [
   { value: 'en', label: 'English' },
@@ -20,6 +25,7 @@ export function SettingsDialog(props: {
   notify: NotifyState;
   onToggleNotify: () => void;
   onClose: () => void;
+  workflowTemplatesRevision: number;
 }) {
   const { t, lang, theme, palette, dark, setLang, setTheme, setPalette } = usePrefs();
   const themes: { value: Theme; label: string }[] = [
@@ -65,7 +71,7 @@ export function SettingsDialog(props: {
     );
     return (
       <Dialog
-        title={section === 'avatars' ? t('settings.memberAvatars') : section === 'browser' ? t('settings.browser') : t('cp.providers')}
+        title={section === 'avatars' ? t('settings.memberAvatars') : section === 'browser' ? t('settings.browser') : section === 'workflows' ? t('flow.manage') : t('cp.providers')}
         className="settings-dialog settings-page"
         onClose={props.onClose}
         actions={back}
@@ -75,6 +81,8 @@ export function SettingsDialog(props: {
           <AvatarDefaults />
         ) : section === 'browser' ? (
           <BrowserSettingsPage />
+        ) : section === 'workflows' ? (
+          <WorkflowSettings revision={props.workflowTemplatesRevision} />
         ) : (
           <ProviderSettings onOpen={setProviderView} />
         )}
@@ -99,6 +107,13 @@ export function SettingsDialog(props: {
         <div className="settings-label">{t('settings.browser')}</div>
         <BrowserEntry buttonRef={(b) => void (openers.current.browser = b)} onOpen={() => setSection('browser')} />
       </section>
+      {!remoteHost() && <TerminalShellSetting />}
+      <section className="settings-row">
+        <div className="settings-label">{t('flow.manage')}</div>
+        <button type="button" ref={(b) => void (openers.current.workflows = b)} onClick={() => setSection('workflows')}>{t('flow.templates')}</button>
+      </section>
+      <RelaySetting />
+      <VoiceSetting />
       <section className="settings-row">
         <div className="settings-label">{t('settings.language')}</div>
         <Segmented value={lang} options={LANGS} onChange={setLang} label={t('settings.language')} />
@@ -155,6 +170,105 @@ export function SettingsDialog(props: {
       <DesktopCheck label={t('settings.startup')} text={t('settings.openAtLogin')} get={(d) => d.getOpenAtLogin} set={(d) => d.setOpenAtLogin} />
       <DesktopCheck label={t('settings.window')} text={t('settings.closeToTray')} get={(d) => d.getCloseToTray} set={(d) => d.setCloseToTray} />
     </Dialog>
+  );
+}
+
+/** How a mention from one member reaches another that is working here (TeamSettings.relayDelivery). */
+function RelaySetting() {
+  const t = useT();
+  const [value, setValue] = useState<RelayDelivery | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.teamSettings().then((s) => live && setValue(s.relayDelivery), () => undefined);
+    return () => {
+      live = false;
+    };
+  }, []);
+  if (!value) return null;
+  const options: { value: RelayDelivery; label: string }[] = [
+    { value: 'queue', label: t('settings.relayQueue') },
+    { value: 'steer', label: t('settings.relaySteer') },
+  ];
+  return (
+    <section className="settings-row">
+      <div className="settings-label">{t('settings.relay')}</div>
+      <Segmented
+        value={value}
+        options={options}
+        label={t('settings.relay')}
+        onChange={(v) => {
+          const was = value;
+          setValue(v);
+          api.setTeamSettings({ relayDelivery: v }).then((s) => setValue(s.relayDelivery), () => setValue(was));
+        }}
+      />
+    </section>
+  );
+}
+
+const megabytes = (bytes: number) => `${Math.round(bytes / 1_000_000)} MB`;
+
+/**
+ * Voice input (docs/VOICE_INPUT_DESIGN.md): install, follow the download, retry or remove the computer's speech model.
+ * Only in a window on the computer itself: a paired device uses the computer's component but does not manage it.
+ */
+function VoiceSetting() {
+  const t = useT();
+  const noticeText = useNoticeText();
+  const voice = useContext(VoiceContext);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!voice || remoteHost()) return null;
+  const size = megabytes(voice.model.bytes);
+  const run = (f: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    f()
+      .catch((e) => setError(e instanceof ApiError ? noticeText(e.notice, e.message) : e instanceof Error ? e.message : String(e)))
+      .finally(() => setBusy(false));
+  };
+  const pct = voice.progress && voice.progress.total ? Math.floor((voice.progress.received / voice.progress.total) * 100) : 0;
+  return (
+    <section className="settings-row">
+      <div className="settings-label">
+        {t('settings.voice')} <HelpTip text={t('settings.voiceHelp', { model: voice.model.name, license: voice.model.license, size })} />
+      </div>
+      <div className="voice-setting">
+        {!voice.supported ? (
+          <div className="hint">{t('settings.voiceUnsupported')}</div>
+        ) : voice.status === 'ready' ? (
+          <div className="voice-setting-row">
+            <span>{t('settings.voiceReady', { model: voice.model.name })}</span>
+            <button type="button" disabled={busy} onClick={() => run(api.removeVoice)}>
+              {t('settings.voiceRemove')}
+            </button>
+          </div>
+        ) : voice.status === 'downloading' ? (
+          <div className="voice-setting-row">
+            <progress max={100} value={pct} aria-label={t('settings.voice')} />
+            <span className="hint">{t('settings.voiceDownloading', { pct })}</span>
+            <button type="button" disabled={busy} onClick={() => run(api.removeVoice)}>
+              {t('common.cancel')}
+            </button>
+          </div>
+        ) : (
+          <div className="voice-setting-row">
+            {voice.status === 'absent' && <span className="hint">{t('settings.voiceAbsent')}</span>}
+            <button type="button" disabled={busy} onClick={() => run(api.downloadVoice)}>
+              {voice.status === 'error' && voice.wanted ? t('common.retry') : t('settings.voiceDownload', { size })}
+            </button>
+            {/* After a failure: remove what is there (a partial download, or files a removal could not delete). */}
+            {voice.status === 'error' && (
+              <button type="button" disabled={busy} onClick={() => run(api.removeVoice)}>
+                {t('settings.voiceRemove')}
+              </button>
+            )}
+          </div>
+        )}
+        {voice.status === 'error' && voice.error && <div className="hint error-text">{noticeText(voice.error, '')}</div>}
+        {error && <div className="hint error-text">{error}</div>}
+      </div>
+    </section>
   );
 }
 
@@ -326,12 +440,10 @@ function useBrowserSettings() {
 
 function BrowserEntry(props: { buttonRef: Ref<HTMLButtonElement>; onOpen: () => void }) {
   const t = useT();
-  const { data } = useBrowserSettings();
-  const using = data?.using ? BROWSER_NAME[data.using] : data ? t('settings.browserNone') : '';
   return (
     <button type="button" ref={props.buttonRef} className="choice provider-row providers-entry" onClick={props.onOpen}>
       <span className="choice-main">
-        <span className="choice-title">{using || '\u00a0'}</span>
+        <span className="choice-title">{t('settings.browserWhich')}</span>
       </span>
     </button>
   );
@@ -405,7 +517,7 @@ function BrowserSettingsPage() {
   const { data, setData, error, setError } = useBrowserSettings();
   const [busy, setBusy] = useState(false);
   if (!data) return error ? <div className="error-text" role="alert">{error}</div> : null;
-  const save = (next: BrowserSettings) => {
+  const save = (next: BrowserSettingsUpdate) => {
     setBusy(true);
     setError(null);
     api
@@ -414,7 +526,19 @@ function BrowserSettingsPage() {
       .finally(() => setBusy(false));
   };
   const s = data.settings;
+  // Computer Use approvals target desktop apps and share this store with browser approvals.
+  const visibleApprovals = s.alwaysApps.filter(({ key }) => {
+    const [owner] = key.split('\u0000', 1);
+    return owner !== 'computer-use' && owner !== 'server:computer-use';
+  });
   const shown = s.browser === 'auto' ? data.using : s.browser;
+  // The external choice must remain reachable while it falls back to the embedded browser: this is where the
+  // user can install the required extension.
+  const preferredMode = s.mode ?? data.mode ?? 'embedded';
+  // Only the switch changed goes out, so a stale page does not turn back what another window changed (#17309).
+  const saveProfile = (change: BrowserSettingsChange) => save({ change, scope: data.embedded ? preferredMode : 'external' });
+  const showExtensions = !data.embedded || preferredMode === 'external';
+  const waitingForExtension = data.embedded && data.mode === 'embedded' && preferredMode === 'external';
   return (
     <>
       {data.unavailable && (
@@ -425,7 +549,13 @@ function BrowserSettingsPage() {
       <section className="settings-row">
         <div className="settings-label">{t('settings.browserWhich')}</div>
         <div className="segmented" role="radiogroup" aria-label={t('settings.browserWhich')}>
-          {(['chrome', 'msedge'] as const).map((b) => (
+          {data.embedded ? (['embedded', 'external'] as const).map((mode) => (
+            <button key={mode} type="button" role="radio" aria-checked={preferredMode === mode} className={preferredMode === mode ? 'on' : undefined}
+              disabled={busy}
+              onClick={() => save({ mode })}>
+              {t(mode === 'embedded' ? 'settings.browserEmbedded' : 'settings.browserExternal')}
+            </button>
+          )) : (['chrome', 'msedge'] as const).map((b) => (
             <button
               key={b}
               type="button"
@@ -434,7 +564,7 @@ function BrowserSettingsPage() {
               className={shown === b ? 'on' : undefined}
               disabled={busy || !data.installed[b]}
               title={data.installed[b] ? undefined : t('settings.browserNotInstalled', { name: BROWSER_NAME[b] })}
-              onClick={() => save({ ...s, browser: b })}
+              onClick={() => saveProfile({ browser: b })}
             >
               {BROWSER_NAME[b]}
             </button>
@@ -445,11 +575,11 @@ function BrowserSettingsPage() {
         <div className="settings-label">{t('settings.browserTools')}</div>
         <div>
           <label className="check">
-            <input type="checkbox" checked={s.fileUpload} disabled={busy} onChange={(e) => save({ ...s, fileUpload: e.target.checked })} />
+            <input type="checkbox" checked={s.fileUpload} disabled={busy} onChange={(e) => saveProfile({ fileUpload: e.target.checked })} />
             {t('settings.browserUpload')}
           </label>
           <label className="check">
-            <input type="checkbox" checked={s.evaluate} disabled={busy} onChange={(e) => save({ ...s, evaluate: e.target.checked })} />
+            <input type="checkbox" checked={s.evaluate} disabled={busy} onChange={(e) => saveProfile({ evaluate: e.target.checked })} />
             {t('settings.browserEvaluate')}
           </label>
         </div>
@@ -458,54 +588,57 @@ function BrowserSettingsPage() {
         <div className="settings-label">{t('settings.browserApprovals')}</div>
         <div>
           <label className="check" title={t('settings.browserAutoModesTip')}>
-            <input type="checkbox" checked={s.autoModes} disabled={busy} onChange={(e) => save({ ...s, autoModes: e.target.checked })} />
+            <input type="checkbox" checked={s.autoModes} disabled={busy} onChange={(e) => saveProfile({ autoModes: e.target.checked })} />
             {t('settings.browserAutoModes')}
           </label>
           <label className="check">
-            <input type="checkbox" checked={s.blockPrivate} disabled={busy} onChange={(e) => save({ ...s, blockPrivate: e.target.checked })} />
+            <input type="checkbox" checked={s.blockPrivate} disabled={busy} onChange={(e) => saveProfile({ blockPrivate: e.target.checked })} />
             {t('settings.browserBlockPrivate')}
           </label>
         </div>
       </section>
-      {data.profiles.length > 0 && (
+      {showExtensions && (data.profiles.length > 0 || waitingForExtension) && (
         <section className="settings-row">
           <div className="settings-label">{t('settings.browserExtension')}</div>
-          <ul className="settings-list">
-            {data.profiles.map((p) => (
-              <li key={`${p.browser}:${p.dir}`}>
-                <span>
-                  {BROWSER_NAME[p.browser]} · {p.name}
-                </span>
-                {p.extension ? (
-                  data.tokenStore ? (
-                    <ExtensionToken profile={p} onSaved={setData} onError={setError} />
-                  ) : (
-                    <span className="settings-list-state">{t('settings.browserExtensionReady')}</span>
-                  )
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setError(null);
-                      api.installBrowserExtension(p.browser, p.dir).catch((e) => setError(e instanceof Error ? e.message : String(e)));
-                    }}
-                  >
-                    {t('settings.browserExtensionInstall')}
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
+          <div>
+            {waitingForExtension && <div className="hint">{t('settings.browserNeedsExtension')}</div>}
+            {data.profiles.length > 0 && (
+              <ul className="settings-list">
+                {data.profiles.map((p) => (
+                  <li key={`${p.browser}:${p.dir}`}>
+                    <span>{BROWSER_NAME[p.browser]} · {p.name}</span>
+                    {p.extension ? (
+                      data.tokenStore ? (
+                        <ExtensionToken profile={p} onSaved={setData} onError={setError} />
+                      ) : (
+                        <span className="settings-list-state">{t('settings.browserExtensionReady')}</span>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setError(null);
+                          api.installBrowserExtension(p.browser, p.dir).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+                        }}
+                      >
+                        {t('settings.browserExtensionInstall')}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </section>
       )}
-      {s.alwaysApps.length > 0 && (
+      {visibleApprovals.length > 0 && (
         <section className="settings-row">
           <div className="settings-label">{t('settings.alwaysApps')}</div>
           <ul className="settings-list">
-            {s.alwaysApps.map((a) => (
+            {visibleApprovals.map((a) => (
               <li key={a.key}>
                 <span>{a.label}</span>
-                <button type="button" disabled={busy} onClick={() => save({ ...s, alwaysApps: s.alwaysApps.filter((x) => x.key !== a.key) })}>
+                <button type="button" disabled={busy} onClick={() => saveProfile({ removeAlwaysApp: a.key })}>
                   {t('settings.avatarRemove')}
                 </button>
               </li>

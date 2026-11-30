@@ -2,9 +2,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
 import { relativeInside } from '../../path-key.ts';
-import { L, type Localized, localizedError, NoticeError, type NoticeText, type NoticeValue, zhText } from '../../../../shared/notices.ts';
+import { L, type Localized, localizedError, NoticeError, type NoticeText, type NoticeValue, renderNotice, zhText } from '../../../../shared/notices.ts';
 import type {
   ActivityKind,
+  Agent,
   AgentLanguage,
   ApprovalAnswers,
   ApprovalDecision,
@@ -111,6 +112,39 @@ function selectOptions(o: ConfigOption | undefined): SelectOption[] {
     } else if (x && typeof x.value === 'string') out.push({ value: x.value, name: String(x.name ?? x.value), description: x.description ?? null });
   }
   return out;
+}
+
+/**
+ * The lines a file change touched, from its whole old and new text (Grok and Antigravity send the full file): the
+ * lines both share at the start and at the end are left out but for 3 of context, so the +/- counts are the real ones.
+ */
+export function lineDiff(oldText: unknown, newText: unknown): string {
+  const split = (t: unknown): { rows: string[]; endsNl: boolean } => {
+    if (typeof t !== 'string' || t === '') return { rows: [], endsNl: true };
+    const text = t.replace(/\r\n/g, '\n');
+    return { rows: text.replace(/\n$/, '').split('\n'), endsNl: text.endsWith('\n') };
+  };
+  const a = split(oldText);
+  const b = split(newText);
+  // A changed newline at the end belongs to the last line: that line is not shared.
+  const lastSame = a.endsNl === b.endsNl;
+  let head = 0;
+  const max = Math.min(a.rows.length, b.rows.length);
+  while (head < max && a.rows[head] === b.rows[head] && (lastSame || (head < a.rows.length - 1 && head < b.rows.length - 1))) head++;
+  let tail = 0;
+  if (lastSame) {
+    while (tail < a.rows.length - head && tail < b.rows.length - head && a.rows[a.rows.length - 1 - tail] === b.rows[b.rows.length - 1 - tail]) tail++;
+  }
+  if (head + tail === a.rows.length && head + tail === b.rows.length && lastSame) return '';
+  const ctx = 3;
+  const out: string[] = [];
+  for (let i = Math.max(0, head - ctx); i < head; i++) out.push(` ${a.rows[i]}`);
+  for (let i = head; i < a.rows.length - tail; i++) out.push(`-${a.rows[i]}`);
+  if (!a.endsNl && tail === 0 && a.rows.length > head) out.push('\\ No newline at end of file');
+  for (let i = head; i < b.rows.length - tail; i++) out.push(`+${b.rows[i]}`);
+  if (!b.endsNl && tail === 0 && b.rows.length > head) out.push('\\ No newline at end of file');
+  for (let i = b.rows.length - tail; i < Math.min(b.rows.length, b.rows.length - tail + ctx); i++) out.push(` ${b.rows[i]}`);
+  return out.join('\n');
 }
 
 /** The first of each key (Copilot lists `auto` twice). */
@@ -232,7 +266,7 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
   /** The member's permission modes for this runtime (PERMISSION_MODES[kind]). */
   abstract get permissionModes(): readonly PermissionMode[];
   /** Billing as far as the environment tells. */
-  protected abstract billing(): RuntimeBilling;
+  protected abstract billing(): RuntimeBilling | null;
   /** How a model is billed when its id tells (Kimi: the provider prefix); null = `billing()` applies. */
   modelBilling(_model: string | null): RuntimeBilling | null {
     return null;
@@ -287,6 +321,15 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
         nativeApprovals: true,
         interrupt: true,
         resume: true,
+        // /reload: this member's process starts again and resumes the same session, reading skills, plugins and MCP
+        // servers anew (ACP itself has no reload request).
+        commands: [
+          {
+            name: 'reload',
+            action: 'native',
+            description: L('重启这个成员的进程并恢复同一会话，重新读取 Skills、插件和 MCP 服务', 'Restart this member’s process and resume the same session, reading skills, plugins and MCP servers again'),
+          },
+        ],
         steer: false,
         teamMcp: true,
         // The Harness Team rules travel with every turn's text (ACP has no official instructions option in v1).
@@ -323,6 +366,14 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
    */
   isProcessMode(mode: PermissionMode | null | undefined): mode is PermissionMode {
     return mode === 'skip-permissions';
+  }
+
+  /**
+   * What the member's context settings (Agent.contextWindow / autoCompact / contextTier) add to its process: they are
+   * set when the process starts, and a change reopens the session on the same native session (Core.sessionFor).
+   */
+  contextLaunch(_agent: Agent): { args: string[]; env?: Record<string, string> } | null {
+    return null;
   }
 
   /** What starts the process in that mode. */
@@ -445,6 +496,15 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
     return null;
   }
 
+  /**
+   * A runtime that answers a reached plan limit with an ordinary reply (Cursor: "Upgrade your plan to continue"): the
+   * limit, from the turn's whole reply; null when the reply is not that. The turn then fails and the chat shows the
+   * plan-limit card.
+   */
+  planLimit(_reply: string): NoticeText | null {
+    return null;
+  }
+
   /** Why skip-permissions cannot be used with this runtime (null = it can). */
   skipPermissionsProblem(): Localized | null {
     return this.skipPermissionsFlag ? null : this.t('{name} 没有跳过权限确认的启动参数', '{name} has no flag that skips permission requests');
@@ -452,6 +512,15 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
 
   childEnv(): NodeJS.ProcessEnv {
     return { ...(this.opts.baseEnv ?? process.env) };
+  }
+
+  /**
+   * Added for the processes Harness Team starts for a few seconds and then ends (a model-list probe, a request without
+   * a session): they must not start updating the CLI, which would be cut off half way. A member's own process updates
+   * the CLI as the user's settings say.
+   */
+  shortLivedEnv(): Record<string, string> {
+    return {};
   }
 
   /** The plan's usage as the runtime reports it, without a model request (only runtimes that have a source). */
@@ -479,7 +548,7 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
       command,
       args,
       { onNotification() {}, onServerRequest: (id) => rpc.respondError(id, -32601, 'not supported'), onExit() {} },
-      { cwd: tmpdir(), env: { ...this.childEnv(), ...env }, name: this.processName },
+      { cwd: tmpdir(), env: { ...this.childEnv(), ...this.shortLivedEnv(), ...env }, name: this.processName },
     );
     try {
       rpc.start();
@@ -509,6 +578,7 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
     const s = new AcpSession(this, cwd, args.teamMcp);
     s.browserMcp = args.browserMcp;
     s.processMode = this.isProcessMode(args.agent.permissionMode) ? args.agent.permissionMode : null;
+    s.contextLaunch = this.contextLaunch(args.agent);
     if (args.language) s.language = args.language;
     if (args.resumeNativeSessionId) s.restoreState(args.adapterState);
     s.hooks = { saveState: args.onAdapterState, lateUsage: args.onLateUsage, billing: args.billing, onBilling: args.onBilling };
@@ -566,6 +636,7 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
     if (live) return live;
     const timeoutMs = this.opts.catalogTimeoutMs ?? 60_000;
     const probe = new AcpSession(this, cwd && isAbsolute(cwd) && existsSync(cwd) ? cwd : tmpdir(), undefined);
+    probe.probe = true;
     this.probes.add(probe);
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -600,6 +671,8 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
 
 export class AcpSession implements AgentSession {
   nativeSessionId = '';
+  /** Started only to read the model list, then closed (AcpAdapter.shortLivedEnv). */
+  probe = false;
   info: NoticeText[] = [];
   /** The room's agent language, for the reason sent back with a "no". */
   language: () => AgentLanguage = () => 'zh';
@@ -654,6 +727,8 @@ export class AcpSession implements AgentSession {
   private wantMode: string | null = null;
   /** The member's mode that this session's process was started in (see AcpAdapter.isProcessMode), else null. */
   processMode: PermissionMode | null = null;
+  /** The member's context settings for this session's process (AcpAdapter.contextLaunch), kept across restarts. */
+  contextLaunch: { args: string[]; env?: Record<string, string> } | null = null;
   private turn: AcpTurn | null = null;
   private running = false;
   private unsettled: Promise<void> | null = null;
@@ -724,7 +799,10 @@ export class AcpSession implements AgentSession {
   private async open(resumeId: string | undefined, timeoutMs: number): Promise<void> {
     this.forgetReports();
     const withMcp = !!this.teamMcp || !!this.browserMcp;
-    const { command, args, env } = this.adapter.launch(withMcp, this.processMode);
+    const launch = this.adapter.launch(withMcp, this.processMode);
+    const command = launch.command;
+    const args = [...launch.args, ...(this.contextLaunch?.args ?? [])];
+    const env = launch.env || this.contextLaunch?.env ? { ...launch.env, ...this.contextLaunch?.env } : undefined;
     const rpc = new JsonRpcProcess(
       command,
       args,
@@ -744,7 +822,7 @@ export class AcpSession implements AgentSession {
           if (this.rpc === rpc) this.turn?.processGone(reason);
         },
       },
-      { cwd: this.cwd, protocolLog: this.adapter.protocolLog, env: { ...this.adapter.childEnv(), ...env }, name: this.adapter.processName },
+      { cwd: this.cwd, protocolLog: this.adapter.protocolLog, env: { ...this.adapter.childEnv(), ...(this.probe ? this.adapter.shortLivedEnv() : {}), ...env }, name: this.adapter.processName },
     );
     this.rpc = rpc;
     rpc.start();
@@ -1409,6 +1487,38 @@ export class AcpSession implements AgentSession {
     }
   }
 
+  /** /reload: this member's process starts again (in the same mode) and resumes this exact session by id. */
+  private async reload(sink: TurnEventSink, signal: AbortSignal): Promise<TurnResult> {
+    // A runtime that cannot resume a session would lose it: its process is not closed.
+    if (this.rpc?.running && !this.caps?.sessionCapabilities?.resume && !this.caps?.loadSession) {
+      return { status: 'failed', error: this.t('{name} 不支持按 id 恢复会话，重启会丢失当前会话，所以没有重启', '{name} cannot resume a session by id; restarting would lose this one, so it was not restarted') };
+    }
+    if (signal.aborted) return { status: 'interrupted' };
+    this.running = true;
+    try {
+      const id = this.nativeSessionId;
+      await this.rpc?.close().catch(() => {});
+      await this.connect(id);
+      // Stopped meanwhile: the session is back on its process, and the turn ends as stopped.
+      if (signal.aborted) return { status: 'interrupted' };
+      sink({
+        type: 'text.done',
+        itemId: `reload:${id}:${++this.turnSeq}`,
+        text: renderNotice(this.t('已重启 {name} 进程并按 id 恢复会话 {id}；Skills、插件和 MCP 服务已重新读取。', 'Restarted the {name} process and resumed session {id} by id; skills, plugins and MCP servers were read again.', { id }), this.language() === 'en' ? 'en' : 'zh'),
+      });
+      return { status: 'completed' };
+    } catch (e) {
+      // Stopped meanwhile: the turn ends as stopped; that the session did not come back is said on its own.
+      if (signal.aborted) {
+        sink(noticeEvent(this.t('{name} 会话 {id} 没有恢复：{error}', 'The {name} session {id} was not resumed: {error}', { id: this.nativeSessionId, error: (e as Error).message })));
+        return { status: 'interrupted' };
+      }
+      return { status: 'failed', error: (e as Error).message };
+    } finally {
+      this.running = false;
+    }
+  }
+
   async runTurn(input: TurnInput, sink: TurnEventSink, signal: AbortSignal): Promise<TurnResult> {
     if (this.running) return { status: 'failed', error: `this ${this.adapter.label} session is already running a turn` };
     if (this.unsettled) {
@@ -1418,7 +1528,10 @@ export class AcpSession implements AgentSession {
       };
     }
     if (signal.aborted) return { status: 'interrupted' };
-    if (input.command) return { status: 'failed', error: this.t('{name} 成员不支持斜杠命令', '{name} members do not support slash commands') };
+    if (input.command && !(input.command.name === 'reload' && !input.command.skill)) {
+      return { status: 'failed', error: this.t('{name} 成员不支持斜杠命令', '{name} members do not support slash commands') };
+    }
+    if (input.command) return await this.reload(sink, signal);
     this.running = true;
     const chosen = input.config?.permissionMode;
     const wantProcess = this.adapter.isProcessMode(chosen) ? chosen : null;
@@ -1686,6 +1799,8 @@ class AcpTurn {
   private readonly pending = new Map<string, PendingPermission>();
   private readonly tools = new Map<string, ToolState>();
   private text = '';
+  /** Everything the runtime said in this turn (`text` is flushed between tool calls). */
+  private said = '';
   private textSeg = 0;
   /** The runtime has repeated this turn's prompt (user_message_chunk). */
   private echoed = false;
@@ -1747,6 +1862,11 @@ class AcpTurn {
           if (stop === 'end_turn' && silentFailure) {
             const failed = await silentFailure().catch(() => null);
             if (failed) return this.end({ status: 'failed', error: failed, usage });
+          }
+          const limit = stop === 'end_turn' ? this.rt.planLimit(this.said.trim()) : null;
+          if (limit) {
+            this.emit({ type: 'quota.reached', notice: limit, resetsAt: null });
+            return this.end({ status: 'failed', error: limit, usage });
           }
           if (stop === 'max_tokens' || stop === 'max_turn_requests') {
             this.emit(noticeEvent(this.t('{name} 因 {reason} 结束了本回合', '{name} ended this turn because of {reason}', { reason: stop })));
@@ -1962,6 +2082,7 @@ class AcpTurn {
         const t = u.content?.type === 'text' ? String(u.content.text ?? '') : '';
         if (!t) return;
         this.text += t;
+        this.said += t;
         this.emit({ type: 'text.delta', itemId: this.textItem(), text: t, phase: null });
         return;
       }
@@ -2049,15 +2170,9 @@ class AcpTurn {
     const out: FileChange[] = [];
     for (const c of s.content) {
       if (c?.type !== 'diff' || typeof c.path !== 'string') continue;
-      const lines = (t: unknown, mark: string) => {
-        if (typeof t !== 'string' || t === '') return [];
-        const text = t.replace(/\r\n/g, '\n');
-        const out = text.replace(/\n$/, '').split('\n').map((l) => mark + l);
-        return text.endsWith('\n') ? out : [...out, '\\ No newline at end of file'];
-      };
       // Only the runtime's own delete is a deletion: an edit that empties a file is still an edit.
       const change: FileChange['change'] = c.oldText == null ? 'add' : s.kind === 'delete' ? 'delete' : 'edit';
-      out.push({ path: this.rel(c.path), change, diff: [...lines(c.oldText, '-'), ...lines(c.newText, '+')].join('\n') });
+      out.push({ path: this.rel(c.path), change, diff: lineDiff(c.oldText, c.newText) });
     }
     return out;
   }

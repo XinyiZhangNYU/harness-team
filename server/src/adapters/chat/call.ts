@@ -1,13 +1,16 @@
-import { L } from '../../../../shared/notices.ts';
+import { L, NoticeError } from '../../../../shared/notices.ts';
 import type { ChatConnectionCheck, ChatModel, ChatModelTest, ChatProvider } from '../../../../shared/protocol.ts';
 import { WIRE_FORMATS } from './formats/index.ts';
-import { isVertexUrl, presetById } from './catalog.ts';
+import { isVertexUrl, presetById, ZHIPU_RESPONSES_BASE_URL } from './catalog.ts';
+import { acceptsOpenRouterChat, isOpenRouterProvider, openRouterCatalog, type OpenRouterCatalog } from './openrouter.ts';
+import { assertBailianChatAllowed } from './providers.ts';
 import {
   type AssistantAnswer,
   type CallSpec,
   ChatHttpError,
   type CheckRequest,
   errorText,
+  joinUrl,
   parseJson,
   readSse,
   retryAfterMs,
@@ -61,6 +64,10 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export async function callModel(format: WireFormat, spec: CallSpec, hooks: StreamHooks, opts: CallOptions = {}): Promise<AssistantAnswer> {
+  assertBailianChatAllowed(spec.provider.baseUrl, spec.key);
+  if (isOpenRouterProvider(spec.provider) && !acceptsOpenRouterChat(spec.model.id, spec.provider.format)) {
+    throw new NoticeError(L('这个 OpenRouter 模型仅支持批处理', 'This OpenRouter model is only available for batch processing'));
+  }
   const req = await format.build(spec);
   const retries = opts.retries ?? 2;
   for (let attempt = 0; ; attempt++) {
@@ -83,7 +90,7 @@ export async function callModel(format: WireFormat, spec: CallSpec, hooks: Strea
       return await once(format, req, h, state, opts);
     } catch (e) {
       if (opts.signal?.aborted || !(e instanceof ChatHttpError)) throw e;
-      const retryable = (e instanceof ChatNetworkError || RETRY_STATUS.has(e.status)) && e.beforeOutput && !state.emitted;
+      const retryable = !e.quotaExhausted && (e instanceof ChatNetworkError || RETRY_STATUS.has(e.status)) && e.beforeOutput && !state.emitted;
       if (!retryable || attempt >= retries) throw e;
       if (e.retryAfterMs !== null && e.retryAfterMs > MAX_RETRY_WAIT_MS) throw e;
       const wait = e.retryAfterMs ?? Math.min(MAX_RETRY_WAIT_MS, 1000 * 2 ** attempt);
@@ -127,6 +134,7 @@ async function once(
       const text = await res.text().catch(() => '');
       throw new ChatHttpError(res.status, errorText(text) || res.statusText || `HTTP ${res.status}`, {
         retryAfterMs: retryAfterMs(res.headers.get('retry-after')),
+        providerError: parseJson(text),
       });
     }
     const ct = res.headers.get('content-type') ?? '';
@@ -136,13 +144,13 @@ async function once(
       // Some servers answer a stream request with one JSON body (often an error).
       const text = await res.text();
       const j = parseJson(text) as { error?: unknown } | undefined;
-      if (j?.error) throw new ChatHttpError(res.status, errorText(text));
+      if (j?.error) throw new ChatHttpError(res.status, errorText(text), { providerError: j });
       events = (async function* () {
         if (text.trim()) yield { event: null, data: text };
       })();
     }
     try {
-      const answer = await format.parse(events, hooks);
+      const answer = await format.parse(events, hooks, req.url);
       // A tier in a response header (Gemini) when the body did not report one.
       const tier = res.headers.get('x-gemini-service-tier');
       return answer.tier || !tier ? answer : { ...answer, tier };
@@ -195,11 +203,14 @@ const NO_KEY = L('没有可用的 Key（未设置，或环境变量为空）', '
  * The free check: the model list (or, on Vertex AI, counting tokens of one word). Proves Base URL and key; lists the
  * models the provider offers when it has a list. A 404 falls back to counting tokens where the format can.
  */
-export async function checkConnection(provider: ChatProvider, key: string | null): Promise<ChatConnectionCheck> {
+export async function checkConnection(provider: ChatProvider, key: string | null, saveOpenRouterCatalog?: (catalog: OpenRouterCatalog) => void): Promise<ChatConnectionCheck> {
   if (!key) return { ok: false, models: [], listed: false, error: NO_KEY };
   const format = WIRE_FORMATS[provider.format];
   const model = provider.models.find((m) => m.enabled)?.id ?? provider.models[0]?.id ?? null;
   try {
+    const router = isOpenRouterProvider(provider);
+    // OpenRouter's model catalog is public. Authenticate independently before calling the check successful.
+    if (router) await sendCheck({ method: 'GET', url: joinUrl(provider.baseUrl, 'key'), headers: { authorization: `Bearer ${key}` } });
     let json: unknown;
     let listed = true;
     try {
@@ -209,7 +220,16 @@ export async function checkConnection(provider: ChatProvider, key: string | null
       json = await sendCheck(format.checkWithoutList(provider, key, model));
       listed = false;
     }
-    const models = listed ? format.models(json) : null;
+    let models = listed ? format.models(json) : null;
+    if (models && provider.format === 'openai_responses' && provider.baseUrl === ZHIPU_RESPONSES_BASE_URL) {
+      const supported = new Set(presetById('glm')?.models);
+      models = models.filter(id => supported.has(id));
+    }
+    if (router && models) {
+      const catalog = openRouterCatalog(json);
+      saveOpenRouterCatalog?.(catalog);
+      models = models.filter(id => acceptsOpenRouterChat(id, provider.format, catalog[id]));
+    }
     // Without a model list (Vertex AI), the preset's models stand in, so models added to it later can still be added.
     return { ok: true, models: models ?? presetById(provider.presetId)?.models ?? [], listed: models !== null, error: null };
   } catch (e) {
@@ -226,7 +246,14 @@ async function sendCheck(c: CheckRequest): Promise<unknown> {
   });
   const text = await res.text();
   if (!res.ok) throw new ChatHttpError(res.status, errorText(text) || res.statusText);
-  return parseJson(text);
+  const payload = parseJson(text) as { success?: unknown; code?: unknown; msg?: unknown } | undefined;
+  // Some model gateways, including Zhipu, report authentication failure in a successful HTTP response.
+  if (payload?.success === false) {
+    const code = typeof payload.code === 'number' || (typeof payload.code === 'string' && /^[\w-]{1,40}$/.test(payload.code)) ? String(payload.code) : '';
+    const message = typeof payload.msg === 'string' ? errorText(JSON.stringify({ message: payload.msg })) : errorText(text);
+    throw new ChatHttpError(0, [code, message].filter(Boolean).join(' '));
+  }
+  return payload;
 }
 
 /** One short message to the model (billed by the provider; the API asks for confirmation first). */
@@ -258,6 +285,6 @@ export async function testModel(provider: ChatProvider, model: ChatModel, key: s
       error: ok ? null : L('模型没有正常结束：{m}', 'The model did not finish normally: {m}', { m: a.stopDetail ?? a.stop }),
     };
   } catch (e) {
-    return { ok: false, text: text.slice(0, 200), usage: null, tier: null, error: httpNotice(e, provider) };
+    return { ok: false, text: text.slice(0, 200), usage: null, tier: null, error: e instanceof NoticeError ? e.notice : httpNotice(e, provider) };
   }
 }
