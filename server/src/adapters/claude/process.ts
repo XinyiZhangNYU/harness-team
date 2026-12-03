@@ -14,7 +14,7 @@ import { redactForLog } from '../../redact.ts';
 export interface StreamJsonHandlers {
   /** Every parsed stdout line except responses to our own control requests. */
   onMessage(msg: any): void;
-  onExit(reason: Localized): void;
+  onExit(reason: Localized, code: number | null): void;
 }
 
 export interface StreamJsonOptions {
@@ -100,7 +100,7 @@ export class StreamJsonProcess {
       this.log('stderr', d);
     });
     createInterface({ input: child.stdout }).on('line', (line) => this.onLine(line));
-    const onGone = (reason: NoticeText) => {
+    const onGone = (reason: NoticeText, code: number | null = null) => {
       if (this.exited) return;
       this.exited = true;
       const tail = this.stderrTail.trim();
@@ -111,12 +111,12 @@ export class StreamJsonProcess {
         p.reject(new ControlError(this.exitReason));
       }
       this.pending.clear();
-      this.handlers.onExit(this.exitReason);
+      this.handlers.onExit(this.exitReason, code);
     };
     child.on('error', (e) => onGone(L('无法启动 {cmd}：{error}', 'Could not start {cmd}: {error}', { cmd: this.command, error: e.message })));
     // 'close' (not 'exit') so that every stdout line has been delivered before we report the exit.
     child.on('close', (code, signal) =>
-      onGone(L('claude 进程已退出（code {code}{signal}）', 'The claude process exited (code {code}{signal})', { code: String(code ?? 'null'), signal: signal ? `, ${signal}` : null })),
+        onGone(L('claude 进程已退出（code {code}{signal}）', 'The claude process exited (code {code}{signal})', { code: String(code ?? 'null'), signal: signal ? `, ${signal}` : null }), code),
     );
   }
 

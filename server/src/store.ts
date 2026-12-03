@@ -1,10 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { WINDOWS_TERMINATE_PROCESS } from '../../shared/system-end.ts';
 import { randomUUID } from 'node:crypto';
 import type {
   Agent,
   AttachmentInfo,
   DeliveryInfo,
   DeliveryState,
+  ResumeTarget,
   Message,
   MessageKind,
   MessageMeta,
@@ -69,6 +71,7 @@ function toRoom(r: Row, defaultResponders: string[] = [], memberWorkspaces: Reco
     parallelInFolder: Number(r.parallel_in_folder ?? 0) === 1,
     defaultResponders,
     memberWorkspaces,
+    ...(typeof r.managed_workspace === 'string' && { managedWorkspace: r.managed_workspace }),
   };
 }
 
@@ -172,6 +175,7 @@ function toAgent(r: Row): Agent {
     // Members created before the setting have none: off.
     chrome: r.runtime_kind === 'claude' ? c.chrome === true : null,
     browser: r.runtime_kind === 'chat' ? null : c.browser === true,
+    desktop: r.runtime_kind === 'chat' ? null : c.desktop === true,
     speed: (SPEED_RUNTIMES.has(r.runtime_kind as RuntimeKind) || r.runtime_kind === 'chat') && typeof c.speed === 'string' && c.speed ? c.speed : null,
     contextWindow: CONTEXT_WINDOW_RANGES[r.runtime_kind as RuntimeKind] && tokenCount(c.contextWindow) ? (c.contextWindow as number) : null,
     autoCompact: AUTO_COMPACT_RANGE[r.runtime_kind as RuntimeKind] && tokenCount(c.autoCompact) ? (c.autoCompact as number) : null,
@@ -213,6 +217,8 @@ interface AgentConfigJson {
   chrome?: boolean;
   /** Agent.browser (runtime members); absent = off. */
   browser?: boolean;
+  /** Agent.desktop (runtime members); absent = off. */
+  desktop?: boolean;
   /** Agent.speed (Codex, Claude Code and API members); absent = the runtime's own configuration (API: the standard tier). */
   speed?: string;
   /** Agent.contextWindow (CONTEXT_WINDOW_RANGES runtimes); absent = the model's own window. */
@@ -237,6 +243,8 @@ function parseConfig(v: unknown): AgentConfigJson {
 
 function toMessage(r: Row): Message {
   return {
+    ...(r.sender_kind === 'user' && typeof r.client_message_id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(r.client_message_id) && { clientMessageId: r.client_message_id }),
     id: String(r.id),
     roomId: String(r.room_id),
     seq: Number(r.seq),
@@ -373,7 +381,7 @@ function toWorkflowRun(r: Row): WorkflowRunRecord {
   };
 }
 
-type AttemptNotes = Pick<WorkflowAttemptRecord, 'verdict' | 'reported' | 'brief' | 'adopted' | 'adopt' | 'disputes' | 'ruling' | 'note' | 'waitUntil' | 'pastTurnLimit' | 'confirmed' | 'adoptFrom'>;
+type AttemptNotes = Pick<WorkflowAttemptRecord, 'verdict' | 'reported' | 'brief' | 'adopted' | 'adopt' | 'disputes' | 'ruling' | 'rulingInstructions' | 'note' | 'waitUntil' | 'pastTurnLimit' | 'confirmed' | 'adoptFrom'>;
 
 /**
  * `verdict_json` holds the verdict the run went on by (its fields at the top, absent when there is none), the member's
@@ -381,7 +389,7 @@ type AttemptNotes = Pick<WorkflowAttemptRecord, 'verdict' | 'reported' | 'brief'
  */
 function verdictOf(json: unknown, by: unknown): AttemptNotes {
   if (json == null) return { verdict: null, reported: null, brief: null };
-  const { reported, brief, adopted, adopt, disputes, ruling, note, waitUntil, pastTurnLimit, confirmed, adoptFrom, ...rest } = JSON.parse(String(json)) as Partial<WorkflowVerdict> & Omit<AttemptNotes, 'verdict'>;
+  const { reported, brief, adopted, adopt, disputes, ruling, rulingInstructions, note, waitUntil, pastTurnLimit, confirmed, adoptFrom, ...rest } = JSON.parse(String(json)) as Partial<WorkflowVerdict> & Omit<AttemptNotes, 'verdict'>;
   const verdict = typeof rest.verdict === 'string' ? (rest as WorkflowVerdict) : null;
   return {
     verdict,
@@ -392,6 +400,7 @@ function verdictOf(json: unknown, by: unknown): AttemptNotes {
     ...(adopt?.length ? { adopt } : {}),
     ...(disputes?.length ? { disputes } : {}),
     ...(ruling ? { ruling } : {}),
+    ...(rulingInstructions ? { rulingInstructions } : {}),
     ...(note ? { note } : {}),
     ...(waitUntil ? { waitUntil } : {}),
     ...(pastTurnLimit ? { pastTurnLimit } : {}),
@@ -409,6 +418,7 @@ function verdictJson(a: AttemptNotes): string | null {
     ...(a.adopt?.length ? { adopt: a.adopt } : {}),
     ...(a.disputes?.length ? { disputes: a.disputes } : {}),
     ...(a.ruling ? { ruling: a.ruling } : {}),
+    ...(a.rulingInstructions ? { rulingInstructions: a.rulingInstructions } : {}),
     ...(a.note ? { note: a.note } : {}),
     ...(a.waitUntil ? { waitUntil: a.waitUntil } : {}),
     ...(a.pastTurnLimit ? { pastTurnLimit: true } : {}),
@@ -451,6 +461,7 @@ export interface NewDelivery {
 export type DeliveryStamp = 'dispatched' | 'accepted' | 'replied' | 'finished';
 
 export interface SessionBinding {
+  workspace: string | null;
   id: string;
   agentId: string;
   roomId: string;
@@ -485,6 +496,11 @@ export class Store {
     // Only when asked: older databases (migration tests) create rooms before the column exists.
     if (parallelInFolder) this.db.prepare('UPDATE rooms SET parallel_in_folder = 1 WHERE id = ?').run(id);
     if (extraDirs.length) this.db.prepare('UPDATE rooms SET extra_dirs_json = ? WHERE id = ?').run(JSON.stringify(extraDirs), id);
+    return this.getRoom(id)!;
+  }
+
+  recordManagedWorkspace(id: string, folder: string): Room {
+    this.db.prepare('UPDATE rooms SET managed_workspace = ? WHERE id = ? AND managed_workspace IS NULL').run(folder, id);
     return this.getRoom(id)!;
   }
 
@@ -803,11 +819,12 @@ export class Store {
     return Number(this.db.prepare('UPDATE room_members SET default_reply = ? WHERE room_id = ? AND agent_id = ?').run(on ? 1 : 0, roomId, agentId).changes) > 0;
   }
 
-  /** seq of the user's latest message that went to anyone; 0 when none did. */
+  /** Latest delivered user conversation, excluding slash commands; 0 if none. */
   lastDeliveredUserSeq(roomId: string): number {
     const r = this.db
       .prepare(
         `SELECT m.seq FROM messages m WHERE m.room_id = ? AND m.sender_kind = 'user'
+         AND COALESCE(json_extract(m.meta_json, '$.type'), '') <> 'command'
          AND EXISTS (SELECT 1 FROM deliveries x WHERE x.message_id = m.id) ORDER BY m.seq DESC LIMIT 1`,
       )
       .get(roomId) as Row | undefined;
@@ -821,6 +838,7 @@ export class Store {
         .prepare(
           `SELECT d.agent_id FROM deliveries d JOIN room_members rm ON rm.room_id = d.room_id AND rm.agent_id = d.agent_id
            WHERE d.message_id = (SELECT m.id FROM messages m WHERE m.room_id = ? AND m.sender_kind = 'user'
+             AND COALESCE(json_extract(m.meta_json, '$.type'), '') <> 'command'
              AND EXISTS (SELECT 1 FROM deliveries x WHERE x.message_id = m.id) ORDER BY m.seq DESC LIMIT 1)
            ORDER BY rm.joined_at, rm.rowid`,
         )
@@ -838,7 +856,9 @@ export class Store {
       .prepare(
         `SELECT m.sender_id FROM messages m JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = m.sender_id
          WHERE m.room_id = ? AND m.sender_kind = 'agent' AND m.kind = 'chat' AND trim(m.body, ${BLANK}) <> ''
-           AND COALESCE(json_extract(m.meta_json, '$.type'), '') NOT IN ('notice', 'command') AND m.seq > ? ORDER BY m.seq DESC LIMIT 1`,
+           AND COALESCE(json_extract(m.meta_json, '$.type'), '') NOT IN ('notice', 'command') AND m.seq > ?
+           AND NOT EXISTS (SELECT 1 FROM messages parent WHERE parent.id = m.reply_to AND json_extract(parent.meta_json, '$.type') = 'command')
+           ORDER BY m.seq DESC LIMIT 1`,
       )
       .get(roomId, afterSeq) as Row | undefined;
     return r ? String(r.sender_id) : null;
@@ -857,6 +877,7 @@ export class Store {
     language?: AgentLanguage | null;
     chrome?: boolean;
     browser?: boolean;
+    desktop?: boolean;
     speed?: string | null;
     contextWindow?: number | null;
     autoCompact?: number | null;
@@ -885,6 +906,7 @@ export class Store {
       language: input.language ?? null,
       chrome: input.runtimeKind === 'claude' ? input.chrome === true : null,
       browser: input.runtimeKind === 'chat' ? null : input.browser === true,
+      desktop: input.runtimeKind === 'chat' ? null : input.desktop === true,
       speed: SPEED_RUNTIMES.has(input.runtimeKind) || input.runtimeKind === 'chat' ? (input.speed ?? null) : null,
       contextWindow: CONTEXT_WINDOW_RANGES[input.runtimeKind] ? (input.contextWindow ?? null) : null,
       autoCompact: AUTO_COMPACT_RANGE[input.runtimeKind] ? (input.autoCompact ?? null) : null,
@@ -900,6 +922,7 @@ export class Store {
     if (agent.language) config.language = agent.language;
     if (agent.chrome) config.chrome = true;
     if (agent.browser) config.browser = true;
+    if (agent.desktop) config.desktop = true;
     if (agent.speed) config.speed = agent.speed;
     if (agent.contextWindow) config.contextWindow = agent.contextWindow;
     if (agent.autoCompact) config.autoCompact = agent.autoCompact;
@@ -951,6 +974,7 @@ export class Store {
       language?: AgentLanguage | null;
       chrome?: boolean;
       browser?: boolean;
+      desktop?: boolean;
       speed?: string | null;
       contextWindow?: number | null;
       autoCompact?: number | null;
@@ -989,6 +1013,10 @@ export class Store {
     if (patch.browser !== undefined) {
       if (patch.browser) config.browser = true;
       else delete config.browser;
+    }
+    if (patch.desktop !== undefined) {
+      if (patch.desktop) config.desktop = true;
+      else delete config.desktop;
     }
     if (patch.speed !== undefined) {
       if (patch.speed) config.speed = patch.speed;
@@ -1156,8 +1184,7 @@ export class Store {
     const copy = redactMessageCopy(input.body, input.meta ?? null);
     const ts = now();
     const id = input.id ?? randomUUID();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.transaction(() => {
       const next = this.db
         .prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM messages WHERE room_id = ?')
         .get(input.roomId) as { next: number };
@@ -1194,11 +1221,7 @@ export class Store {
         );
       for (const a of atts) this.db.prepare('UPDATE attachments SET message_id = ? WHERE id = ?').run(id, a.id);
       input.within?.(id);
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
     return this.getMessage(id)!;
   }
 
@@ -1364,13 +1387,13 @@ export class Store {
 
   // ---- attachments ----
 
-  insertAttachment(input: { id: string; roomId: string; name: string; nameRedacted?: true; mime: string; kind: 'image' | 'file'; size: number; sha256: string }): StoredAttachment {
+  insertAttachment(input: Omit<StoredAttachment, 'createdAt' | 'messageId'>): StoredAttachment {
     this.db
       .prepare(
         `INSERT INTO attachments (id, room_id, message_id, name, mime, kind, size, sha256, created_at, name_redacted)
          VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(input.id, input.roomId, input.name, input.mime, input.kind, input.size, input.sha256, now(), input.nameRedacted ? 1 : 0);
+      .run(input.id, input.roomId, input.name, input.mime, input.kind, input.size, input.sha256, now(), input.nameRedacted ? 1 : input.nameRedactionUncertain ? null : 0);
     return this.getAttachment(input.id)!;
   }
 
@@ -1381,6 +1404,20 @@ export class Store {
   getAttachment(id: string): StoredAttachment | undefined {
     const r = this.db.prepare('SELECT * FROM attachments WHERE id = ?').get(id) as Row | undefined;
     return r ? toAttachment(r) : undefined;
+  }
+
+  isHandoffAttachment(file: StoredAttachment, sourceId: string | null, targetId: string | null): boolean {
+    if (!file.messageId || !sourceId || !targetId) return false;
+    const owner = this.getMessage(file.messageId);
+    return owner?.roomId === file.roomId && owner.senderKind === 'user' && owner.meta?.type === 'handoff' &&
+      owner.meta.sourceMessageId === sourceId && owner.meta.toAgentId === targetId;
+  }
+
+  isSubmittedChatAttachment(file: StoredAttachment, sources: readonly string[] | undefined): boolean {
+    if (!file.messageId || !sources?.length) return false;
+    const owner = this.getMessage(file.messageId);
+    return owner?.roomId === file.roomId && owner.senderKind === 'user' && owner.kind === 'chat' &&
+      (!owner.meta || owner.meta.type === 'chat') && !!owner.clientMessageId && sources.includes(owner.clientMessageId);
   }
 
   /** A message's attachments in the order they were attached. */
@@ -1394,8 +1431,9 @@ export class Store {
   }
 
   /** Removes an attachment row only while it is not bound to a message. */
-  deleteUnboundAttachment(id: string): boolean {
-    return Number(this.db.prepare('DELETE FROM attachments WHERE id = ? AND message_id IS NULL').run(id).changes) > 0;
+  deleteUnboundAttachment(id: string, unboundSince?: string): boolean {
+    return Number(this.db.prepare('DELETE FROM attachments WHERE id = ? AND message_id IS NULL AND (? IS NULL OR created_at = ?)')
+      .run(id, unboundSince ?? null, unboundSince ?? null).changes) > 0;
   }
 
   /** Uploaded but never sent, created before `beforeIso`. */
@@ -1456,7 +1494,11 @@ export class Store {
   withdrawMessage(id: string): Message {
     this.db.exec('BEGIN');
     try {
-      this.db.prepare('UPDATE attachments SET message_id = NULL, created_at = ? WHERE message_id = ?').run(now(), id);
+      // Each release starts a new draft lifetime, even within a clock tick or after the clock moves back.
+      const ts = now();
+      this.db.prepare(`UPDATE attachments SET message_id = NULL, created_at =
+        CASE WHEN created_at < ? THEN ? ELSE strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+0.001 seconds') END
+        WHERE message_id = ?`).run(ts, ts, id);
       this.db.prepare('DELETE FROM deliveries WHERE message_id = ?').run(id);
       this.db
         .prepare(
@@ -1703,7 +1745,7 @@ export class Store {
     patch: Partial<
       Pick<
         WorkflowAttemptRecord,
-        'state' | 'messageId' | 'verdict' | 'verdictBy' | 'reported' | 'brief' | 'adopted' | 'adopt' | 'disputes' | 'ruling' | 'note' | 'waitUntil' | 'pastTurnLimit' | 'confirmed' | 'adoptFrom' | 'endedAt' | 'agentId' | 'readOnly'
+        keyof AttemptNotes | 'state' | 'messageId' | 'verdictBy' | 'endedAt' | 'agentId' | 'readOnly'
       >
     >,
   ): WorkflowAttemptRecord {
@@ -1924,6 +1966,7 @@ export class Store {
       runtimeKind: r.runtime_kind as RuntimeKind,
       nativeSessionId: String(r.native_session_id),
       status: r.status as SessionBinding['status'],
+      workspace: str(r.workspace),
       instructionsVersion: r.instructions_version == null ? null : String(r.instructions_version),
       adapterState: r.adapter_state == null ? null : String(r.adapter_state),
     };
@@ -1940,6 +1983,7 @@ export class Store {
       runtimeKind: r.runtime_kind as RuntimeKind,
       nativeSessionId: String(r.native_session_id),
       status: r.status as SessionBinding['status'],
+      workspace: str(r.workspace),
       instructionsVersion: r.instructions_version == null ? null : String(r.instructions_version),
       adapterState: r.adapter_state == null ? null : String(r.adapter_state),
       updatedAt: String(r.updated_at),
@@ -1947,20 +1991,20 @@ export class Store {
   }
 
   /** instructionsVersion: what the session was started with (kept as-is when the same session is resumed). */
-  upsertBinding(input: { agentId: string; roomId: string; runtimeKind: RuntimeKind; nativeSessionId: string; instructionsVersion: string | null }) {
+  upsertBinding(input: { agentId: string; roomId: string; runtimeKind: RuntimeKind; nativeSessionId: string; instructionsVersion: string | null; workspace?: string | null }) {
     const ts = now();
     this.db
       .prepare(
         `INSERT INTO native_session_bindings
-           (id, agent_id, room_id, runtime_kind, native_session_id, status, instructions_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
+           (id, agent_id, room_id, runtime_kind, native_session_id, status, instructions_version, created_at, updated_at, workspace)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
          ON CONFLICT (agent_id, room_id) DO UPDATE SET
            adapter_state = CASE WHEN native_session_id = excluded.native_session_id THEN adapter_state ELSE NULL END,
            context_json = CASE WHEN native_session_id = excluded.native_session_id THEN context_json ELSE NULL END,
            native_session_id = excluded.native_session_id, status = 'active',
-           instructions_version = excluded.instructions_version, updated_at = excluded.updated_at`,
+           workspace = excluded.workspace, instructions_version = excluded.instructions_version, updated_at = excluded.updated_at`,
       )
-      .run(randomUUID(), input.agentId, input.roomId, input.runtimeKind, input.nativeSessionId, input.instructionsVersion, ts, ts);
+      .run(randomUUID(), input.agentId, input.roomId, input.runtimeKind, input.nativeSessionId, input.instructionsVersion, ts, ts, input.workspace ?? null);
   }
 
   /** Only for the session it was taken from: a binding that moved to another session meanwhile keeps its own. */
@@ -2002,10 +2046,49 @@ export class Store {
       .run(status, now(), agentId, roomId);
   }
 
-  /**
-   * Startup recovery: anything that was mid-flight when the Core stopped is NOT re-run automatically,
-   * because a real coding turn may already have modified files. It is marked unknown/interrupted instead.
-   */
+  /** Terminal rows for work dispatched by the time Windows confirmed session end. Exclude completed turns,
+   * ordinary runtime failures and user interrupts that preceded the confirmation. */
+  cutBySystemEnd(queryAt: string, confirmedAt: string): DeliveryInfo[] {
+    // Windows DBG_TERMINATE_PROCESS, together with the desktop's confirmed session end. A coincident crash
+    // (or an RPC error containing the same digits in its text) is not evidence of system termination.
+    return (this.db.prepare(`SELECT * FROM deliveries WHERE
+      (state = 'failed' AND finished_at >= ? AND CASE WHEN json_valid(error) THEN
+        json_extract(error, '$.code') = 'turn.runtimeProcessExit'
+        AND json_extract(error, '$.params.exitCode') = ?
+        AND COALESCE(json_extract(error, '$.params.preparingAt'), dispatched_at) <= ? END)
+      OR (state = 'interrupted' AND dispatched_at <= ? AND finished_at >= ?)
+      ORDER BY created_at, rowid`).all(queryAt, WINDOWS_TERMINATE_PROCESS, confirmedAt, confirmedAt, confirmedAt) as Row[]).map(toDelivery);
+  }
+
+  resumeFor(roomId: string, agentId: string, sourceId: string, since: string): Message | undefined {
+    const row = this.db.prepare(`SELECT m.* FROM messages m, json_each(m.meta_json, '$.resume.agentIds') a
+      WHERE m.room_id = ? AND m.reply_to = ? AND m.kind = 'system' AND a.value = ? AND m.created_at >= ?
+      ORDER BY m.seq DESC LIMIT 1`).get(roomId, sourceId, agentId, since) as Row | undefined;
+    return row && toMessage(row);
+  }
+
+  turnContext(deliveryId: string): (ResumeTarget & { retry?: boolean }) | null {
+    const row = this.db.prepare('SELECT * FROM delivery_turn_contexts WHERE delivery_id=?').get(deliveryId);
+    return row ? { workspace: str(row.workspace), nativeSessionId: str(row.native_session_id), retry: row.retry === 1 } : null;
+  }
+
+  recordTurnContext(deliveryId: string, target: ResumeTarget, retry = false): void {
+    this.db.prepare(`INSERT INTO delivery_turn_contexts (delivery_id,workspace,native_session_id,retry)
+      SELECT id,?,?,? FROM deliveries WHERE id=?
+      ON CONFLICT(delivery_id) DO UPDATE SET workspace=excluded.workspace,native_session_id=excluded.native_session_id,retry=excluded.retry`)
+      .run(target.workspace, target.nativeSessionId, retry ? 1 : 0, deliveryId);
+  }
+
+  /** Called inside the same transaction that consumes a manual recovery card. */
+  retryUnsentDelivery(id: string): DeliveryInfo {
+    const r = this.db.prepare(`UPDATE deliveries SET state='queued', error=NULL, reply_message_id=NULL,
+      dispatched_at=NULL, accepted_at=NULL, replied_at=NULL, finished_at=NULL, updated_at=?
+      WHERE id=? AND state='interrupted'`).run(now(), id);
+    if (!r.changes) throw new Error('Delivery is no longer interrupted');
+    return this.getDelivery(id)!;
+  }
+
+  /** Mark in-flight work unknown/interrupted on startup; it may already have modified files. */
   recoverAfterRestart(): { deliveries: number; unknown: DeliveryInfo[]; requeue: DeliveryInfo[]; messages: Message[] } {
     const ts = now();
     // Dispatched/accepted: the runtime may or may not have acted on it (and may have edited files).

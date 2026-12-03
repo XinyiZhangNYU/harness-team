@@ -60,6 +60,19 @@ export function TitleBar() {
     if (colors) desktop.setTitleBarColors(colors[0], colors[1]);
   }, [height, desktop, dark, palette, theme, modal]);
 
+  // The desktop control overlay takes the accent color (#26123), read from a probe since palettes may set it any way.
+  useEffect(() => {
+    if (!desktop?.setAccentColors) return;
+    const probe = document.createElement('span');
+    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--accent);background-color:var(--accent-text)';
+    document.body.appendChild(probe);
+    const style = getComputedStyle(probe);
+    const accent = toHex(style.color);
+    const accentText = toHex(style.backgroundColor);
+    probe.remove();
+    if (accent && accentText) desktop.setAccentColors(accent, accentText);
+  }, [desktop, dark, palette, theme]);
+
   const openMenu = useCallback(() => {
     const b = buttonRef.current;
     if (!b || !desktop?.showMenu || document.querySelector('.dialog-backdrop')) return;

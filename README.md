@@ -6,13 +6,14 @@ A local group chat for coding agents. Put several coding CLIs in one room, @ment
 
 ![Files changed by a member in one turn, shown as a diff](assets/diff.png)
 
-## What's new in 0.18.0
+## What's new in 0.19.0
 
-Start a review workflow with `/flow`, give a chat access to multiple project folders, or open its terminal from the chat header. The [Features](#features) section covers these additions. Downloads for each platform are on the [Releases page](../../releases).
+Harness Team 0.19.0 is available for Windows x64. The macOS and Linux packages are available on the [0.18.0 release page](../../releases/tag/v0.18.0).
 
-Open **Add member** or a member's settings to check its CLI version. For supported global package-manager installs, an available update appears as **current → latest**. Use the copy button to take the update command to your terminal. Project-local copies are excluded. Harness Team checks the installed version hourly and retries if the CLI or its package manifest is temporarily unavailable during an upgrade.
-
-On Windows, if a member is keeping its companion desktop app from updating, a banner appears in the chat. Choose **Release and update** to let active turns finish. New messages stay queued, even if you restart Harness Team. Open the companion app to finish its update. Once Harness Team detects the updated app and a usable CLI, it resumes the queue. To resume before updating, choose **Keep using**. This checks the CLI immediately and keeps your messages queued if it is still unavailable.
+- **Windows desktop control.** With Cua Driver installed, enable **Use Harness Team desktop control** for a supported native member. Approve access to apps from the chat and press Esc to stop desktop control while it is active. Foreground actions have a separate setting.
+- **Optional working folders.** Start a chat with coding members before choosing a project. Members without an assigned folder use the chat's own working folder. Choose a project later from the chat menu.
+- **Composer and workflows.** Withdraw a queued message to edit its text and attachments in the composer. Name recipients after a slash command, for example `/compact @member`. When a workflow asks you to settle a disputed finding, you can give your own instructions for that finding.
+- **More native runtimes.** Add a pi member using its own CLI, login and sessions. Codex also has improved CLI detection and recovery of turns interrupted by a Windows shutdown.
 
 ## Features
 
@@ -41,7 +42,7 @@ Open the top-left menu with **Alt** or **F10**. Switch chats with **Ctrl+Tab** o
 
 ## Install (macOS)
 
-1. Download `Harness-Team-<version>-arm64.dmg` (Apple silicon) or `Harness-Team-<version>-x64.dmg` (Intel) from [Releases](../../releases).
+1. Download the arm64 DMG (Apple silicon) or x64 DMG (Intel) from the [0.18.0 release](../../releases/tag/v0.18.0).
 2. Open it and drag **Harness Team** to **Applications**.
 3. The macOS builds are ad-hoc signed. If macOS asks you to approve the app on first launch, follow the prompt in **System Settings → Privacy & Security** for the copy you downloaded from Releases.
 4. Sign in to a CLI or configure an API model provider, then add a member to a chat.
@@ -50,7 +51,7 @@ Data is stored in `~/Library/Application Support/Harness Team/data` and logs in 
 
 ## Install (Linux)
 
-1. Download `Harness-Team-<version>-amd64.deb` (Debian, Ubuntu) or `Harness-Team-<version>-x86_64.AppImage` (other x64 distributions) from [Releases](../../releases).
+1. Download the amd64 deb (Debian, Ubuntu) or x86_64 AppImage (other x64 distributions) from the [0.18.0 release](../../releases/tag/v0.18.0).
 2. deb: `sudo apt install ./Harness-Team-<version>-amd64.deb`, then start **Harness Team** from the applications menu. AppImage: `chmod +x Harness-Team-<version>-x86_64.AppImage` and run it; if it does not start, install FUSE 2 (`sudo apt install libfuse2t64` on Ubuntu 24.04).
 3. Sign in to a CLI or configure an API model provider, then add a member to a chat.
 
@@ -70,12 +71,13 @@ Each harness is optional. **Add member** shows the CLIs Harness Team detected an
 | Kimi Code | Install the `kimi` CLI. [Getting started](https://moonshotai.github.io/kimi-cli/en/guides/getting-started.html) | Run `kimi` and use `/login` to choose an account or configure a provider key. |
 | GitHub Copilot CLI | `winget install GitHub.Copilot`, `brew install --cask copilot-cli` or `npm i -g @github/copilot` (Node 22+ for npm). [Installation guide](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli) | Run `copilot` and follow its `/login` prompt, or configure your own provider. |
 | CodeBuddy Code | Install the `codebuddy` CLI. | Run `codebuddy` in your terminal and sign in. |
+| pi | Install the `pi` CLI, version 1.7.0 or later. | Run `pi` and use `/login` to select a provider. |
 
 Billing follows each harness's own login. The CLI handles its credentials, and usage counts against that account's plan and limits. Several agents working together use up a plan's limits faster. If your account has paid overage turned on, the harness bills it under your account's rules.
 
 When a runtime reports per-token billing, Harness Team shows it on the member. If a member previously shown on a subscription reports a switch to per-token billing during a turn, the turn stops and the chat explains why. Restore your subscription login or send the message again to use the newly reported billing mode. For harnesses with multiple model providers, check the account and model selected in the CLI for the applicable price.
 
-To use a CLI that is not on `PATH`, set `HT_ANTIGRAVITY_PATH`, `HT_DSH_PATH`, `HT_OPENCODE_PATH`, `HT_CURSOR_PATH`, `HT_GROK_PATH`, `HT_KIMI_PATH`, `HT_COPILOT_PATH` or `HT_CODEBUDDY_PATH`.
+To use a CLI that is not on `PATH`, set `HT_ANTIGRAVITY_PATH`, `HT_DSH_PATH`, `HT_OPENCODE_PATH`, `HT_CURSOR_PATH`, `HT_GROK_PATH`, `HT_KIMI_PATH`, `HT_COPILOT_PATH`, `HT_CODEBUDDY_PATH` or `HT_PI_PATH`.
 
 ## API members
 

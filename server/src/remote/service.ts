@@ -51,6 +51,8 @@ export interface RemoteOptions {
   local: () => { url: string; token: string };
   serverVersion: string;
   desktopName?: string;
+  /** Whether members operate this computer now (desktop control), for a page that subscribes meanwhile. */
+  desktopBusy?: () => boolean;
   /** Tests: how long a pairing stays open. */
   pairingMs?: number;
 }
@@ -147,6 +149,8 @@ export function remotePathAllowed(method: string, path: string): boolean {
   // The open pairing's code and QR secret are for this computer's own screen.
   if (p.startsWith('/api/remote/pairing')) return false;
   if (p.startsWith('/api/chat-providers') && method !== 'GET') return false;
+  // Desktop control: whether foreground steps ask and which apps are allowed for good are this computer's.
+  if (p.startsWith('/api/desktop-settings') && method !== 'GET') return false;
   // Terminals: a device sees the tabs, types into them, opens and closes them (it can already approve members' commands
   // and change their permissions); the shell setting and the tabs' size are this computer's.
   if (p.startsWith('/api/terminal/') && method !== 'GET') return false;
@@ -913,7 +917,7 @@ export class RemoteService {
       void tunnel.send({ t: 'info', desktopName: this.desktopName, version: this.opts.serverVersion, deviceId: c.deviceId });
     } else if (m.t === 'sub') {
       if (c.unsubscribe) return;
-      void tunnel.send({ t: 'ev', e: { type: 'hello', serverVersion: this.opts.serverVersion, eventSeq: this.opts.bus.currentSeq } });
+      void tunnel.send({ t: 'ev', e: { type: 'hello', serverVersion: this.opts.serverVersion, eventSeq: this.opts.bus.currentSeq, desktopBusy: this.opts.desktopBusy?.() ?? false } });
       c.unsubscribe = this.opts.bus.subscribe((e) => void tunnel.send({ t: 'ev', e }).catch(() => {}));
     } else if (m.t === 'req' && typeof m.id === 'number') {
       const id = m.id;

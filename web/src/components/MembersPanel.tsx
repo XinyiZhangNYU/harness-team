@@ -1,10 +1,11 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import type {
   AgentDetailResponse,
   AgentLanguage,
   AgentWithStatus,
   BrowserSettingsResponse,
+  DesktopSettingsResponse,
   ChatModel,
   ContextUsage,
   KimiWebbridgeState,
@@ -20,6 +21,8 @@ import type {
 } from '../../../shared/protocol.ts';
 import {
   ANTIGRAVITY_TERMS_URL,
+  memberWorkingFolder,
+  unquotePath,
   COLLAB_WARNING_VERSION,
   HANDLE_MAX,
   HANDLE_PATTERN,
@@ -57,9 +60,10 @@ import { Dialog, errorText } from './Dialog.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import { Icon } from './Icon.tsx';
 import { groupModels, isOpenCodeFreeModel } from '../model-groups.ts';
+import { billingShownFor } from '../billing-shown.ts';
 import { AgentAvatar, AvatarDefaultsContext, MeteredBadge, RUNTIME_NAME, RuntimeBadge } from './RuntimeBadge.tsx';
 import { ContextLabel, MemberPlanRing } from './PlanUsage.tsx';
-import { ChatModelPicker, ChatSettingsFields, cachedChatModel, reasoningName, speedTagName, chatDefaults, forModel, newChatDefaults, usableProviders, useChatModel, useChatProviders } from './ChatProviders.tsx';
+import { ChatModelPicker, ChatToolFields, ChatLimitFields, cachedChatModel, reasoningName, speedTagName, chatDefaults, forModel, newChatDefaults, usableProviders, useChatModel, useChatProviders } from './ChatProviders.tsx';
 import { WorkspacePicker } from './WorkspacePicker.tsx';
 import { RuntimeVersion, UpdateArrow } from './RuntimeVersion.tsx';
 
@@ -78,6 +82,11 @@ function scrollParent(el: HTMLElement): HTMLElement | null {
 }
 
 const catalogKey = (kind: RuntimeKind, cwd?: string | null) => `${kind}|${cwd ?? ''}`;
+
+/** The billing the model fields showed for the chosen model, with the fallback they group it by (billingShownFor). */
+function shownBilling(kind: RuntimeKind, cwd: string | null | undefined, model: string | null | undefined, fallback: RuntimeBilling | null | undefined): RuntimeBilling | null {
+  return billingShownFor(catalogCache.get(catalogKey(kind, cwd)), model, fallback);
+}
 
 /**
  * The runtime's model catalog. A list loaded earlier shows at once and is asked for again every time (the Core keeps
@@ -737,7 +746,7 @@ export function MembersPanel(props: {
   const [modeMenu, setModeMenu] = useState<MemberMenu | null>(null);
   const [effortMenu, setEffortMenu] = useState<MemberMenu | null>(null);
   const effortMember = effortMenu && props.members.find(a => a.id === effortMenu.agent.id);
-  const effortCatalog = useCatalog(effortMember && effortMember.runtimeKind !== 'chat' ? effortMember.runtimeKind : null, effortMember?.workspace);
+  const effortCatalog = useCatalog(effortMember && effortMember.runtimeKind !== 'chat' ? effortMember.runtimeKind : null, effortMember && memberWorkingFolder(props.room, effortMember));
   const [riskAsk, setRiskAsk] = useState<{ agent: AgentWithStatus; mode: PermissionMode } | null>(null);
   const [configBusy, setConfigBusy] = useState(false);
   const panelNoticeText = useNoticeText();
@@ -995,7 +1004,7 @@ export function MembersPanel(props: {
   async function saveMemberConfig(a: AgentWithStatus, patch: Parameters<typeof api.updateAgent>[1]) {
     setConfigBusy(true);
     try {
-      const r = await api.updateAgent(a.id, patch);
+      const r = await api.updateAgent(a.id, { ...patch, roomId });
       setRiskAsk(null);
       setFlash(r.applies === 'after_turn' ? t('agent.savedAfterTurn') : r.applies === 'now' ? t('agent.savedNext') : t('agent.noChange'));
     } catch (err) {
@@ -1018,7 +1027,7 @@ export function MembersPanel(props: {
     if (a.isMock) return false;
     if (a.effort) return true;
     if (a.runtimeKind === 'chat') return chatEfforts(a).length > 0;
-    const cached = catalogCache.get(catalogKey(a.runtimeKind, a.workspace));
+    const cached = catalogCache.get(catalogKey(a.runtimeKind, memberWorkingFolder(props.room, a)));
     return !cached || runtimeEfforts(a.runtimeKind, a.model, cached).efforts.length > 0;
   }
 
@@ -1047,9 +1056,10 @@ export function MembersPanel(props: {
 
   /** The runtime's catalog for the member's folder (what this machine allows), loaded once in the background. */
   function loadModeCatalog(a: AgentWithStatus) {
-    const key = catalogKey(a.runtimeKind, a.workspace);
+    const cwd = memberWorkingFolder(props.room, a);
+    const key = catalogKey(a.runtimeKind, cwd);
     if (a.isMock || catalogCache.has(key)) return;
-    api.modelCatalog(a.runtimeKind, a.workspace ? { cwd: a.workspace } : {}).then(
+    api.modelCatalog(a.runtimeKind, cwd ? { cwd } : {}).then(
       (c) => {
         if (!c.available) return;
         catalogCache.set(key, c);
@@ -1061,7 +1071,7 @@ export function MembersPanel(props: {
 
   const modeActions = (a: AgentWithStatus): MenuItem[] => {
     const modes = PERMISSION_MODES[a.runtimeKind] ?? [];
-    const off = unavailableModes(catalogCache.get(catalogKey(a.runtimeKind, a.workspace)));
+    const off = unavailableModes(catalogCache.get(catalogKey(a.runtimeKind, memberWorkingFolder(props.room, a))));
     // A chat member has no settings of its own to follow: nothing chosen is read-only.
     const chat = a.runtimeKind === 'chat';
     const current = chat ? (a.permissionMode ?? 'read-only') : a.permissionMode;
@@ -1251,11 +1261,13 @@ export function MembersPanel(props: {
       {open && (
         <AgentDialog
           agent={open}
-          update={props.runtimes.find((r) => r.kind === open.runtimeKind)?.update ?? null}
+          runtime={props.runtimes.find((r) => r.kind === open.runtimeKind)}
           terminalAvailable={props.terminalAvailable}
           roomId={memberIds.has(open.id) ? roomId : null}
           roomLanguage={memberIds.has(open.id) ? props.room.agentLanguage : null}
-          roomWorkspace={memberIds.has(open.id) && open.workspace ? (props.room.memberWorkspaces[open.id] ?? open.workspace) : null}
+          roomWorkspace={memberIds.has(open.id) && (open.workspace || (!open.isMock && open.runtimeKind !== 'chat'))
+            ? (props.room.memberWorkspaces[open.id] ?? open.workspace ?? '') : null}
+          defaultFolder={open.workspace ?? props.room.projectDir ?? props.room.managedWorkspace ?? null}
           defaultReply={defaults.has(open.id)}
           onClose={() => setOpenId(null)}
           onRemove={() => {
@@ -1408,7 +1420,6 @@ function AddMemberDialog(props: {
   const [defaultReply, setDefaultReply] = useState(props.firstMember);
   const [worktree, setWorktree] = useState(false);
   const showNew = tab === 'new' || props.others.length === 0;
-  const anyRunnable = props.runtimes.some((r) => (SHOW_MOCK || !r.isMock) && r.available);
   return (
     <Dialog
       title={t('add.title')}
@@ -1448,6 +1459,7 @@ function AddMemberDialog(props: {
           runtimes={props.runtimes}
           existingNames={props.existingNames}
           defaultReply={defaultReply}
+          onDefaultReply={setDefaultReply}
           busy={busy}
           onAdded={(a) => props.onAdded([a])}
           onBusy={setBusy}
@@ -1465,7 +1477,7 @@ function AddMemberDialog(props: {
             const added: AgentWithStatus[] = [];
             try {
               for (const a of picked) {
-                await api.addMember(props.room.id, a.id, defaultReply, true, worktree && !!a.workspace);
+                await api.addMember(props.room.id, a.id, defaultReply, true, worktree && !!(a.workspace || (!a.isMock && a.runtimeKind !== 'chat' && props.room.projectDir)));
                 added.push(a);
               }
               props.onAdded(added);
@@ -1518,14 +1530,26 @@ function AddMemberDialog(props: {
           onClose={() => setMenu(null)}
         />
       )}
-      {(anyRunnable || !showNew) && <DefaultReplyCheck checked={defaultReply} onChange={setDefaultReply} />}
-      {!showNew && picked.some((a) => a.workspace) && <WorktreeCheck checked={worktree} onChange={setWorktree} />}
+      {!showNew && <DefaultReplyCheck checked={defaultReply} onChange={setDefaultReply} />}
+      {!showNew && picked.some((a) => a.workspace || (!a.isMock && a.runtimeKind !== 'chat' && props.room.projectDir)) && (
+        <MemberAdvanced><WorktreeCheck checked={worktree} onChange={setWorktree} /></MemberAdvanced>
+      )}
     </Dialog>
   );
 }
 
 /** A folder inside a member worktree made by Harness Team (`<repo>.ht-worktrees/<handle>`), as the server's projectDirOf sees it. */
 const inWorktree = (p: string | null) => !!p && /[^\\/]\.ht-worktrees[\\/][^\\/]/.test(p);
+
+function MemberAdvanced({ children }: { children: ReactNode }) {
+  const t = useT();
+  return (
+    <details className="form-more">
+      <summary>{t('common.advanced')}</summary>
+      {children}
+    </details>
+  );
+}
 
 /** The member's own Git worktree (new member; an existing one joining; or in the current chat). */
 function WorktreeCheck(props: { checked: boolean; onChange: (v: boolean) => void }) {
@@ -1556,6 +1580,7 @@ function NewAgentForm(props: {
   runtimes: RuntimeDescriptor[];
   existingNames: { name: string; handle: string }[];
   defaultReply: boolean;
+  onDefaultReply: (v: boolean) => void;
   busy: boolean;
   onAdded: (a: AgentWithStatus) => void;
   onBusy: (busy: boolean) => void;
@@ -1602,10 +1627,15 @@ function NewAgentForm(props: {
   const [chrome, setChrome] = useState(true);
   /** Runtime members: Harness Team's browser, off unless ticked. */
   const [htBrowser, setHtBrowser] = useState(false);
+  const [htDesktop, setHtDesktop] = useState(false);
   const [askingCollab, setAskingCollab] = useState(false);
   // New members work in the room's project folder unless the user picks another one.
-  const [workspace, setWorkspace] = useState(props.room.projectDir ?? '');
+  const [workspace, setWorkspace] = useState('');
   const [worktree, setWorktree] = useState(false);
+  const defaultFolder = props.room.projectDir ?? props.room.managedWorkspace ?? null;
+  const worktreeRoot = workspace.trim() || props.room.projectDir;
+  const assignedFolder = workspace.trim() || (worktree ? props.room.projectDir : null);
+  const configDir = unquotePath(workspace) || defaultFolder;
   const [handle, setHandle] = useState('');
   const [suggested, setSuggested] = useState('');
   const creating = useRef(false);
@@ -1622,6 +1652,7 @@ function NewAgentForm(props: {
   const runtime = props.runtimes.find((r) => r.kind === runtimeKind);
   const isChat = runtimeKind === 'chat';
   const needsWorkspace = runtime?.requiresWorkspace ?? false;
+  const hasContext = !!(AUTO_COMPACT_RANGE[runtimeKind] || CONTEXT_TIERS[runtimeKind]);
   // The harness's own login bills per token (API key, cloud provider): allowed as in a terminal, with a note.
   // A model of the runtime's own login that bills per token (Kimi: an API-key provider) counts as well.
   const [modelMetered, setModelMetered] = useState(false);
@@ -1633,7 +1664,6 @@ function NewAgentForm(props: {
     !displayName.trim() ||
     !runtime ||
     !runtimeUsable(runtime) ||
-    (needsWorkspace && !workspace.trim()) ||
     !!handleErr ||
     !!accountBlocks[runtimeKind] ||
     (isChat && (!chatCfg.providerId || !chatCfg.model));
@@ -1774,6 +1804,7 @@ function NewAgentForm(props: {
         setError(null);
         try {
           const agent = await api.createAgent({
+            roomId: props.room.id,
             displayName: displayName.trim(),
             runtimeKind,
             ...(handle.trim() ? { handle: handle.trim() } : {}),
@@ -1787,16 +1818,18 @@ function NewAgentForm(props: {
                 }
               : {
                   ...(cfg.model ? { model: cfg.model } : {}),
+                  billingShown: shownBilling(runtimeKind, configDir, cfg.model, runtime?.billing),
                   ...(cfg.effort ? { effort: cfg.effort } : {}),
                   ...(speed && SPEED_RUNTIMES.has(runtimeKind) ? { speed } : {}),
                 }),
             ...Object.fromEntries(Object.entries(contextRequest(runtimeKind, context, isChat ? chatCfg.model : cfg.model)).filter(([, v]) => v !== null)),
             ...(perm && (PERMISSION_MODES[runtimeKind] ?? []).includes(perm as PermissionMode) ? { permissionMode: perm as PermissionMode, ...permissionRiskAck(perm) } : {}),
             ...(runtimeKind === 'antigravity' && collab === 'full' ? { collabMode: 'full' as const, acknowledgeCollabRisk: COLLAB_WARNING_VERSION } : {}),
-            ...(needsWorkspace ? { workspace: workspace.trim(), ...(worktree ? { worktree: true } : {}) } : {}),
+            ...(needsWorkspace && assignedFolder ? { workspace: assignedFolder, ...(worktree && { worktree: true }) } : {}),
             ...(asLanguage(language) ? { language: asLanguage(language) } : {}),
             ...(runtimeKind === 'claude' ? { chrome } : {}),
             ...(htBrowser && runtime?.capabilities.teamMcp && runtimeKind !== 'chat' ? { browser: true } : {}),
+            ...(htDesktop && desktopOffered(runtimeKind, runtime?.capabilities.teamMcp) ? { desktop: true } : {}),
           });
           await api.addMember(props.room.id, agent.id, props.defaultReply);
           props.onAdded(agent);
@@ -1845,53 +1878,53 @@ function NewAgentForm(props: {
           {handleErr && <div className="hint warn-text">{handleErr}</div>}
         </div>
       </div>
+      <LanguageField id="agent-lang" value={language} roomLanguage={props.room.agentLanguage} onChange={setLanguage} />
+      <DefaultReplyCheck checked={props.defaultReply} onChange={props.onDefaultReply} />
       {isChat ? (
         <ChatModelPicker providerId={chatCfg.providerId} model={chatCfg.model} effort={chatCfg.effort} speed={speed} onSpeed={setSpeed} onChange={setChatCfg} />
       ) : (
         !runtime?.isMock && (
           <>
-            <ModelEffortFields runtimeKind={runtimeKind} generation={detected} model={cfg.model} effort={cfg.effort} billing={runtime?.billing} onChange={setCfg} onMetered={setModelMetered}
+            <ModelEffortFields runtimeKind={runtimeKind} cwd={configDir} generation={detected} model={cfg.model} effort={cfg.effort} billing={runtime?.billing} onChange={setCfg} onMetered={setModelMetered}
               onAccountBlocked={(kind, reason) => setAccountBlocks((current) => ({ ...current, [kind]: reason }))} />
-            <SpeedField runtimeKind={runtimeKind} generation={detected} model={cfg.model} value={speed} onChange={setSpeed} />
+            <SpeedField runtimeKind={runtimeKind} cwd={configDir} generation={detected} model={cfg.model} value={speed} onChange={setSpeed} />
           </>
         )
       )}
-      {needsWorkspace && <WorkspacePicker value={workspace} onChange={setWorkspace} />}
-      {!runtime?.isMock && <PermissionField runtimeKind={runtimeKind} generation={detected} handle={handle.trim() || displayName.trim()}
+      {needsWorkspace && <WorkspacePicker label={t('add.optionalWorkspace')} placeholder={defaultFolder ?? t('add.autoWorkspace')}
+        value={workspace} onChange={setWorkspace} />}
+      {!runtime?.isMock && <PermissionField runtimeKind={runtimeKind} cwd={configDir} generation={detected} handle={handle.trim() || displayName.trim()}
         value={(PERMISSION_MODES[runtimeKind] ?? []).includes(perm as PermissionMode) ? perm : ''} onChange={setPerm} showSummary />}
-      <details className="form-more">
-        <summary>{t('common.advanced')}</summary>
-        <LanguageField id="agent-lang" value={language} roomLanguage={props.room.agentLanguage} onChange={setLanguage} />
-        {needsWorkspace && <WorktreeCheck checked={worktree} onChange={setWorktree} />}
-        {runtimeKind === 'claude' && <ChromeCheck checked={chrome} onChange={setChrome} />}
-        {runtimeKind === 'kimi' && !runtime?.isMock && <KimiBrowserCheck />}
-        {runtimeKind !== 'chat' && !runtime?.isMock && runtime?.capabilities.teamMcp && <HtBrowserCheck checked={htBrowser} onChange={setHtBrowser} />}
-        {isChat ? (
-          <>
-            <ChatContextFields model={chatModel} value={context} onChange={setContext} />
-            <ChatSettingsFields value={chatSettings} model={chatModel} onChange={setChatSettings} />
-          </>
-        ) : (
-          !runtime?.isMock && (
+      {isChat ? <ChatToolFields value={chatSettings} model={chatModel} onChange={setChatSettings} /> : !runtime?.isMock && (
+        <RuntimeBrowserFields kind={runtimeKind} teamBrowser={runtime?.capabilities.teamMcp} chrome={chrome} onChrome={setChrome}
+          htBrowser={htBrowser} onHtBrowser={setHtBrowser} htDesktop={htDesktop} onHtDesktop={setHtDesktop} />
+      )}
+      {(needsWorkspace || isChat || hasContext || runtimeKind === 'antigravity') && (
+        <MemberAdvanced>
+          {needsWorkspace && worktreeRoot && <WorktreeCheck checked={worktree} onChange={setWorktree} />}
+          {isChat ? (
             <>
-              <ContextFields runtimeKind={runtimeKind} generation={detected} model={cfg.model} metered={runtime?.billing === 'metered_api'} value={context} onChange={setContext} />
-              {runtimeKind === 'antigravity' && (
-                <CollabModeSelect
-                  value={collab}
-                  busy={false}
-                  asking={askingCollab}
-                  onAsk={setAskingCollab}
-                  onRestricted={() => setCollab('restricted')}
-                  onEnable={() => {
-                    setCollab('full');
-                    setAskingCollab(false);
-                  }}
-                />
-              )}
+              <ChatContextFields model={chatModel} value={context} onChange={setContext} />
+              <ChatLimitFields value={chatSettings} onChange={setChatSettings} />
             </>
-          )
-        )}
-      </details>
+          ) : hasContext && (
+            <ContextFields runtimeKind={runtimeKind} cwd={configDir} generation={detected} model={cfg.model} metered={runtime?.billing === 'metered_api'} value={context} onChange={setContext} />
+          )}
+          {runtimeKind === 'antigravity' && (
+            <CollabModeSelect
+              value={collab}
+              busy={false}
+              asking={askingCollab}
+              onAsk={setAskingCollab}
+              onRestricted={() => setCollab('restricted')}
+              onEnable={() => {
+                setCollab('full');
+                setAskingCollab(false);
+              }}
+            />
+          )}
+        </MemberAdvanced>
+      )}
       {ownMetered && (
         <div className="banner">
           {isChat ? t('add.meteredChat') : runtimeKind === 'opencode' ? t('add.meteredOpenCode') : t('add.meteredOwn', { runtime: runtime!.label })}
@@ -2069,10 +2102,57 @@ function HtBrowserCheck(props: { checked: boolean; onChange: (on: boolean) => vo
   );
 }
 
+/** Runtimes offered Harness Team's desktop control (Agent.desktop): all with Team MCP but API members (Codex too, #25802). */
+function desktopOffered(kind: RuntimeKind, teamMcp: boolean | undefined): boolean {
+  return !!teamMcp && kind !== 'chat';
+}
+
+/** Harness Team's desktop control as an MCP server of the member's session. Greyed with the reason while no Cua Driver is found. */
+function HtDesktopCheck(props: { checked: boolean; onChange: (on: boolean) => void }) {
+  const { t } = usePrefs();
+  const lz = useLocalized();
+  const [why, setWhy] = useState<DesktopSettingsResponse['unavailable']>(null);
+  useEffect(() => {
+    let live = true;
+    api.desktopSettings().then(
+      (r) => live && setWhy(r.unavailable),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  return (
+    <label className="check" title={why ? lz(why) : undefined}>
+      <input type="checkbox" checked={props.checked} disabled={!!why && !props.checked} onChange={(e) => props.onChange(e.target.checked)} />
+      <span>{t('add.htDesktop')}</span>
+    </label>
+  );
+}
+
+function RuntimeBrowserFields(props: {
+  kind: RuntimeKind;
+  teamBrowser?: boolean;
+  chrome: boolean;
+  onChrome: (v: boolean) => void;
+  htBrowser: boolean;
+  onHtBrowser: (v: boolean) => void;
+  htDesktop: boolean;
+  onHtDesktop: (v: boolean) => void;
+}) {
+  return (
+    <>
+      {props.kind === 'claude' && <ChromeCheck checked={props.chrome} onChange={props.onChrome} />}
+      {props.kind === 'kimi' && <KimiBrowserCheck />}
+      {props.teamBrowser && <HtBrowserCheck checked={props.htBrowser} onChange={props.onHtBrowser} />}
+      {desktopOffered(props.kind, props.teamBrowser) && <HtDesktopCheck checked={props.htDesktop} onChange={props.onHtDesktop} />}
+    </>
+  );
+}
+
 function AgentDialog(props: {
   agent: AgentWithStatus;
-  /** A newer release of the member's CLI (RuntimeDescriptor.update). */
-  update: RuntimeDescriptor['update'];
+  runtime?: RuntimeDescriptor;
   terminalAvailable?: boolean;
   /** The room the member is in (null when opened for an agent outside it). */
   roomId: string | null;
@@ -2080,6 +2160,7 @@ function AgentDialog(props: {
   roomLanguage: AgentLanguage | null;
   /** The member's working folder in that room (null: no room, or no folder). */
   roomWorkspace: string | null;
+  defaultFolder: string | null;
   defaultReply: boolean;
   onClose: () => void;
   onRemove: () => void;
@@ -2092,6 +2173,8 @@ function AgentDialog(props: {
   const [displayName, setDisplayName] = useState(a.displayName);
   const [cfg, setCfg] = useState({ model: a.model ?? '', effort: a.effort ?? '' });
   const isChat = a.runtimeKind === 'chat';
+  const hasContext = !!(AUTO_COMPACT_RANGE[a.runtimeKind] || CONTEXT_TIERS[a.runtimeKind]);
+  const hasRoomWorkspace = !!props.roomId && props.roomWorkspace !== null;
   const [chatSettings, setChatSettings] = useState(() => a.chat ?? chatDefaults());
   const chatModel = useChatModel(a.providerId ?? '', cfg.model);
   const chatProvider = useChatProviders().data?.providers.find((p) => p.id === a.providerId) ?? null;
@@ -2102,6 +2185,7 @@ function AgentDialog(props: {
   const [language, setLanguage] = useState<string>(a.language ?? '');
   const [chrome, setChrome] = useState(a.chrome === true);
   const [htBrowser, setHtBrowser] = useState(a.browser === true);
+  const [htDesktop, setHtDesktop] = useState(a.desktop === true);
   const [defaultReply, setDefaultReply] = useState(props.defaultReply);
   // The same for the chat's default reply: changed elsewhere, it follows unless changed here.
   const [defaultBase, setDefaultBase] = useState(props.defaultReply);
@@ -2111,6 +2195,7 @@ function AgentDialog(props: {
     setDefaultBase(props.defaultReply);
   }, [props.defaultReply]); // eslint-disable-line react-hooks/exhaustive-deps
   const [folder, setFolder] = useState(props.roomWorkspace ?? '');
+  const configDir = props.roomId ? unquotePath(folder) || props.defaultFolder : a.workspace;
   const [worktree, setWorktree] = useState(inWorktree(props.roomWorkspace));
   // Saved (here or elsewhere): the fields show the folder the member now works in.
   useEffect(() => {
@@ -2155,6 +2240,7 @@ function AgentDialog(props: {
     if (language === (base.language ?? '')) setLanguage(a.language ?? '');
     if (chrome === (base.chrome === true)) setChrome(a.chrome === true);
     if (htBrowser === (base.browser === true)) setHtBrowser(a.browser === true);
+    if (htDesktop === (base.desktop === true)) setHtDesktop(a.desktop === true);
     setBase(a);
   }, [a]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -2167,7 +2253,8 @@ function AgentDialog(props: {
   const permChanged = perm !== (base.permissionMode ?? '');
   const chatChanged = isChat && Object.keys(chatEdits).length > 0;
   const chromeChanged = a.runtimeKind === 'claude' && chrome !== (base.chrome === true);
-  const browserChanged = a.browser !== null && htBrowser !== (base.browser === true);
+  const browserChanged = !isChat && !!props.runtime?.capabilities.teamMcp && htBrowser !== (base.browser === true);
+  const desktopChanged = desktopOffered(a.runtimeKind, props.runtime?.capabilities.teamMcp) && htDesktop !== (base.desktop === true);
   const speedChanged = (SPEED_RUNTIMES.has(a.runtimeKind) || isChat) && speed !== (base.speed ?? '');
   const contextChanged = JSON.stringify(context) !== JSON.stringify(contextForm(base));
   const configChanged = modelChanged || permChanged || chatChanged || chromeChanged || speedChanged || contextChanged;
@@ -2176,7 +2263,7 @@ function AgentDialog(props: {
   const defaultChanged = !!props.roomId && defaultReply !== defaultBase;
   const folderChanged = !!props.roomId && props.roomWorkspace !== null && folder.trim() !== props.roomWorkspace;
   const worktreeChanged = !!props.roomId && props.roomWorkspace !== null && worktree !== inWorktree(props.roomWorkspace);
-  const agentChanged = displayName.trim() !== base.displayName || configChanged || avatarChanged || languageChanged || browserChanged;
+  const agentChanged = displayName.trim() !== base.displayName || configChanged || avatarChanged || languageChanged || browserChanged || desktopChanged;
   const dirty = agentChanged || defaultChanged || folderChanged || worktreeChanged;
   const eff = a.effective;
   const reported = a.permission;
@@ -2187,24 +2274,26 @@ function AgentDialog(props: {
     setBusy(true);
     setResult(null);
     try {
-      if (defaultChanged) await api.setDefaultReply(props.roomId!, a.id, defaultReply);
-      if (folderChanged) await api.setMemberWorkspace(props.roomId!, a.id, folder.trim() || null);
-      if (worktreeChanged) await api.setMemberWorktree(props.roomId!, a.id, worktree);
-      const r = agentChanged
+      const r = agentChanged || folderChanged
         ? await api.updateAgent(a.id, {
+            ...(props.roomId && { roomId: props.roomId }),
+            ...(folderChanged && { roomWorkspace: folder.trim() || null }),
             ...(displayName.trim() !== base.displayName ? { displayName: displayName.trim() } : {}),
-            ...(modelEdited ? { model: cfg.model || null } : {}),
+            ...(modelEdited ? { model: cfg.model || null, billingShown: shownBilling(a.runtimeKind, configDir, cfg.model, a.billing) } : {}),
             ...(effortEdited ? { effort: cfg.effort || null } : {}),
             ...(permChanged ? { permissionMode: (perm || null) as PermissionMode | null, ...permissionRiskAck(perm) } : {}),
             ...(chatChanged ? { chat: chatEdits } : {}),
             ...(chromeChanged ? { chrome } : {}),
             ...(browserChanged ? { browser: htBrowser } : {}),
+            ...(desktopChanged ? { desktop: htDesktop } : {}),
             ...(speedChanged ? { speed: speed || null } : {}),
             ...(contextChanged || (modelChanged && a.runtimeKind === 'opencode') ? contextRequest(a.runtimeKind, context, cfg.model) : {}),
             ...(avatarChanged ? { avatar } : {}),
             ...(languageChanged ? { language: asLanguage(language) } : {}),
           })
         : null;
+      if (worktreeChanged) await api.setMemberWorktree(props.roomId!, a.id, worktree);
+      if (defaultChanged) await api.setDefaultReply(props.roomId!, a.id, defaultReply);
       setResult({
         ok: true,
         text: !configChanged
@@ -2258,44 +2347,42 @@ function AgentDialog(props: {
         </div>
         <LanguageField id="agent-edit-lang" value={language} roomLanguage={props.roomLanguage} onChange={setLanguage} />
         {props.roomId && <DefaultReplyCheck checked={defaultReply} onChange={setDefaultReply} />}
-        {props.roomId && props.roomWorkspace !== null && (
-          <>
-            <WorkspacePicker value={folder} onChange={setFolder} />
-            <WorktreeCheck checked={worktree} onChange={setWorktree} />
-          </>
-        )}
         {isChat ? (
-          <>
-            <ChatModelPicker
-              providerId={a.providerId ?? ''}
-              model={cfg.model}
-              effort={cfg.effort}
-              speed={speed}
-              onSpeed={setSpeed}
-              fixedProvider
-              onChange={(v) => setCfg({ model: v.model, effort: v.effort })}
-            />
-            <ChatSettingsFields value={chatSettings} model={chatModel} onChange={setChatSettings} />
-            <PermissionField runtimeKind="chat" handle={a.handle} value={perm} onChange={setPerm} />
-            <details className="form-more">
-              <summary>{t('common.advanced')}</summary>
-              <ChatContextFields model={chatModel} value={context} onChange={setContext} />
-            </details>
-          </>
+          <ChatModelPicker
+            providerId={a.providerId ?? ''}
+            model={cfg.model}
+            effort={cfg.effort}
+            speed={speed}
+            onSpeed={setSpeed}
+            fixedProvider
+            onChange={(v) => setCfg({ model: v.model, effort: v.effort })}
+          />
         ) : !a.isMock && (
           <>
-            <ModelEffortFields runtimeKind={a.runtimeKind} cwd={a.workspace} model={cfg.model} effort={cfg.effort} billing={a.billing} onChange={setCfg} />
-            <SpeedField runtimeKind={a.runtimeKind} cwd={a.workspace} model={cfg.model} value={speed} onChange={setSpeed} />
-            <PermissionField runtimeKind={a.runtimeKind} cwd={a.workspace} handle={a.handle} value={perm} onChange={setPerm} />
-            {(AUTO_COMPACT_RANGE[a.runtimeKind] || CONTEXT_TIERS[a.runtimeKind] || a.runtimeKind === 'claude' || a.runtimeKind === 'kimi' || a.browser !== null) && <details className="form-more">
-              <summary>{t('common.advanced')}</summary>
-              <ContextFields runtimeKind={a.runtimeKind} cwd={a.workspace} model={cfg.model} metered={a.billing === 'metered_api'} value={context} onChange={setContext} />
-              {a.runtimeKind === 'claude' && <ChromeCheck checked={chrome} onChange={setChrome} />}
-              {a.runtimeKind === 'kimi' && <KimiBrowserCheck />}
-              {a.browser !== null && <HtBrowserCheck checked={htBrowser} onChange={setHtBrowser} />}
-            </details>}
-            <CollabModeField agent={a} onResult={setResult} />
+            <ModelEffortFields runtimeKind={a.runtimeKind} cwd={configDir} model={cfg.model} effort={cfg.effort} billing={a.billing} onChange={setCfg} />
+            <SpeedField runtimeKind={a.runtimeKind} cwd={configDir} model={cfg.model} value={speed} onChange={setSpeed} />
           </>
+        )}
+        {hasRoomWorkspace && <WorkspacePicker label={t('add.optionalWorkspace')} placeholder={props.defaultFolder ?? t('add.autoWorkspace')}
+          value={folder} onChange={setFolder} />}
+        {!a.isMock && <PermissionField runtimeKind={a.runtimeKind} cwd={configDir} handle={a.handle} value={perm} onChange={setPerm} showSummary />}
+        {isChat ? <ChatToolFields value={chatSettings} model={chatModel} onChange={setChatSettings} /> : !a.isMock && (
+          <RuntimeBrowserFields kind={a.runtimeKind} teamBrowser={props.runtime?.capabilities.teamMcp} chrome={chrome} onChrome={setChrome}
+            htBrowser={htBrowser} onHtBrowser={setHtBrowser} htDesktop={htDesktop} onHtDesktop={setHtDesktop} />
+        )}
+        {(hasRoomWorkspace || isChat || hasContext || a.runtimeKind === 'antigravity') && (
+          <MemberAdvanced>
+            {hasRoomWorkspace && (folder.trim() || props.defaultFolder) && <WorktreeCheck checked={worktree} onChange={setWorktree} />}
+            {isChat ? (
+              <>
+                <ChatContextFields model={chatModel} value={context} onChange={setContext} />
+                <ChatLimitFields value={chatSettings} onChange={setChatSettings} />
+              </>
+            ) : hasContext && (
+              <ContextFields runtimeKind={a.runtimeKind} cwd={configDir} model={cfg.model} metered={a.billing === 'metered_api'} value={context} onChange={setContext} />
+            )}
+            {a.runtimeKind === 'antigravity' && <CollabModeField agent={a} onResult={setResult} />}
+          </MemberAdvanced>
         )}
         {result && <div className={result.ok ? 'ok-text' : 'error-text'}>{result.text}</div>}
       </form>
@@ -2306,7 +2393,7 @@ function AgentDialog(props: {
         <dt>{t('agent.type')}</dt>
         <dd>
           {RUNTIME_NAME[a.runtimeKind]}
-          {props.update && <> · <UpdateArrow update={props.update} /></>}
+          {props.runtime?.update && <> · <UpdateArrow update={props.runtime.update} /></>}
         </dd>
         {props.terminalAvailable && !a.isMock && <>
           <dt>{t('terminal.memberShell')}</dt>

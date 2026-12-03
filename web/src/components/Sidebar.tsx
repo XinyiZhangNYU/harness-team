@@ -111,7 +111,7 @@ export function Sidebar(props: {
     { label: t('share.title'), onSelect: () => setSharing(r) },
     { label: t('room.rename'), onSelect: () => setRenaming(r) },
     ...(r.archived ? [] : [{ label: r.pinned ? t('room.unpin') : t('room.pin'), onSelect: () => update(r, { pinned: !r.pinned }) }]),
-    { label: t('room.setProject'), onSelect: () => setProjectFor(r) },
+    { label: t(r.managedWorkspace && !r.projectDir ? 'room.switchProject' : 'room.setProject'), onSelect: () => setProjectFor(r) },
     { label: r.archived ? t('room.unarchive') : t('room.archive'), onSelect: () => update(r, { archived: !r.archived }) },
     {
       label: r.agentLanguage === 'en' ? t('room.agentLangToZh') : t('room.agentLangToEn'),
@@ -341,6 +341,7 @@ export function Sidebar(props: {
       {projectFor && (
         <ProjectDialog
           initial={projectFor.projectDir}
+          managedWorkspace={props.rooms.find(r => r.id === projectFor.id)?.managedWorkspace}
           initialExtras={projectFor.extraDirs ?? []}
           onClose={() => setProjectFor(null)}
           onSave={(dir, extraDirs) =>
@@ -603,8 +604,9 @@ function ProjectFolders(props: { mainLabel: string; main: string; extras: string
  * `dir` undefined: the main folder was not changed here; `extraDirs` undefined: nor the others (changes made meanwhile in
  * another window stay).
  */
-function ProjectDialog(props: { initial: string | null; initialExtras: string[]; onSave: (dir: string | null | undefined, extraDirs?: string[]) => Promise<void>; onClose: () => void }) {
+function ProjectDialog(props: { initial: string | null; managedWorkspace?: string; initialExtras: string[]; onSave: (dir: string | null | undefined, extraDirs?: string[]) => Promise<void>; onClose: () => void }) {
   const t = useT();
+  const openFolder = remoteHost() ? undefined : window.harnessDesktop?.localFile;
   const [dir, setDir] = useState(props.initial ?? '');
   const [extras, setExtras] = useState<string[]>(props.initialExtras);
   const [busy, setBusy] = useState(false);
@@ -655,6 +657,21 @@ function ProjectDialog(props: { initial: string | null; initialExtras: string[];
         }}
       >
         <ProjectFolders mainLabel={t('project.title')} main={dir} extras={extras} onMain={setDir} onExtras={setExtras} />
+        {props.managedWorkspace && (
+          <div className="field">
+            <span className="field-label">{t('project.managedWorkspace')}</span>
+            <span className="mono">{props.managedWorkspace}</span>
+            {openFolder
+              ? <button type="button" onClick={async () => {
+                  try {
+                    const result = await openFolder('open', props.managedWorkspace!);
+                    if (!result.ok) setError(t('project.openFailed'));
+                  } catch (e) { setError(errorText(e)); }
+                }}>{t('project.openFolder')}</button>
+              : <CopyButton text={() => props.managedWorkspace!} className="icon-btn" label="project.copyFolder" />}
+          </div>
+        )}
+        {(props.initial || dir.trim()) && <p className="hint">{t('project.switchSessions')}</p>}
         {error && <div className="error-text">{error}</div>}
       </form>
     </Dialog>

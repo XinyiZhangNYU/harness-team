@@ -24,7 +24,7 @@ export function MessageDeliveryChips({ message, deliveries, agents, onWithdraw, 
   message: Message;
   deliveries?: DeliveryInfo[];
   agents: Record<string, AgentWithStatus>;
-  onWithdraw?: (message: Message, edit: boolean) => void;
+  onWithdraw?: (message: Message, returnToComposer: boolean) => void;
   onSteer?: (message: Message) => void;
   /** Icon-only actions (the queue above the composer). */
   compact?: boolean;
@@ -32,8 +32,8 @@ export function MessageDeliveryChips({ message, deliveries, agents, onWithdraw, 
   if (!deliveries?.length) return null;
   const handoff = message.meta?.type === 'handoff';
   const relay = message.senderKind === 'agent' && message.kind === 'chat' && (!message.meta || message.meta.type === 'chat');
-  return <DeliveryChips deliveries={deliveries} agents={agents} withdrawOnly={handoff} relay={relay} compact={compact}
-    onWithdraw={(message.senderKind === 'user' || relay) && onWithdraw ? (edit) => onWithdraw(message, edit) : undefined}
+  return <DeliveryChips deliveries={deliveries} agents={agents} relay={relay} compact={compact}
+    onWithdraw={(message.senderKind === 'user' || relay) && onWithdraw ? (restore) => onWithdraw(message, restore) : undefined}
     onSteer={(message.senderKind === 'user' || message.senderKind === 'agent') && !handoff && message.meta?.type !== 'command' && onSteer
       ? () => onSteer(message) : undefined} />;
 }
@@ -46,8 +46,7 @@ export function MessageDeliveryChips({ message, deliveries, agents, onWithdraw, 
 export function DeliveryChips(props: {
   deliveries: DeliveryInfo[];
   agents: Record<string, AgentWithStatus>;
-  onWithdraw?: (edit: boolean) => void;
-  withdrawOnly?: boolean;
+  onWithdraw?: (returnToComposer: boolean) => void;
   relay?: boolean;
   /** Adds the message to the running turn: offered while a member it waits for is working. */
   onSteer?: () => void;
@@ -84,8 +83,8 @@ export function DeliveryChips(props: {
       {steer && steerable && action('enter', t('msg.steer'), steer)}
       {withdraw && waiting && (
         <>
-          {(untouched || props.relay) && !props.withdrawOnly && action('edit', t(props.relay ? 'msg.editQueuedCopy' : 'msg.withdrawEdit'), () => withdraw(true))}
-          {action('x', t(untouched && !props.relay ? 'msg.withdraw' : 'msg.cancelQueued'), () => withdraw(false))}
+          {props.relay && action('edit', t('msg.editQueuedCopy'), () => withdraw(true))}
+          {action('x', t(untouched && !props.relay ? 'msg.withdraw' : 'msg.cancelQueued'), () => withdraw(untouched && !props.relay))}
         </>
       )}
     </div>

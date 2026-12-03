@@ -10,7 +10,7 @@ import { Icon } from './Icon.tsx';
  * one of the project folders already used with Codex / Claude Code.
  */
 /** `onRemove`: a button that takes this folder out; null: its space only (the fields of a list line up). */
-export function WorkspacePicker(props: { value: string; onChange: (path: string) => void; label?: string; onRemove?: (() => void) | null }) {
+export function WorkspacePicker(props: { value: string; onChange: (path: string) => void; label?: string; placeholder?: string; onRemove?: (() => void) | null }) {
   const t = useT();
   const [recentOpen, setRecentOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -35,7 +35,7 @@ export function WorkspacePicker(props: { value: string; onChange: (path: string)
     <div className="field">
       <label className="field-label">{props.label ?? t('add.workspace')}</label>
       <div className="input-group">
-        <input value={props.value} maxLength={1000} aria-label={props.label ?? t('add.workspace')} onChange={(e) => props.onChange(pasted(e.target.value))} />
+        <input value={props.value} placeholder={props.placeholder} maxLength={1000} aria-label={props.label ?? t('add.workspace')} onChange={(e) => props.onChange(pasted(e.target.value))} />
         <button type="button" onClick={() => void browse()}>
           {t('ws.browse')}
         </button>

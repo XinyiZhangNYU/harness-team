@@ -1,4 +1,8 @@
-import { ATTACHMENT_LIMITS, type AttachmentInfo, type RuntimeCommand, type WorkflowDef, type WorkflowTemplate } from '../../shared/protocol.ts';
+import { ATTACHMENT_LIMITS, type AttachmentInfo, type HandoffPreviewRequest, type HandoffWhenBusy, type RuntimeCommand, type WorkflowDef, type WorkflowTemplate } from '../../shared/protocol.ts';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+import { trackDraftFiles } from './draft-file-owners.ts';
+import { commandFirstName } from '../../shared/protocol.ts';
 
 /** Finds an "@prefix" ending at the caret, including when it follows text or numbers. */
 export function mentionQuery(text: string, caret: number): { start: number; query: string } | null {
@@ -76,6 +80,61 @@ export function matchCommands<T extends Pick<RuntimeCommand, 'name'>>(list: T[],
   return [...starts, ...contains];
 }
 
+/** Keep the menu sections in place, but prefer an exact name or prefix across all sections. */
+export function preferredCommandIndex(commands: Pick<RuntimeCommand, 'name'>[], query: string): number {
+  const q = query.toLowerCase();
+  const exact = commands.findIndex((c) => c.name.toLowerCase() === q);
+  return exact >= 0 ? exact : Math.max(0, commands.findIndex((c) => c.name.toLowerCase().startsWith(q)));
+}
+
+/** `end`: where the typed command word ends when the caret is inside it (a pick replaces the whole word). */
+export type CommandQuery = { handle?: string; handles?: string[]; start: number; end?: number; query: string; implicit?: boolean; commandFirst?: boolean };
+
+/** The leading mentions select whose commands are offered. */
+export function commandQuery(text: string, caret: number): CommandQuery | null {
+  const m = /^(\s*(?:@[^\s@]+\s+)+)\/([\w:-]*)$/.exec(text.slice(0, caret));
+  if (!m) return null;
+  const handles = m[1]!.trim().split(/\s+/).map((handle) => handle.slice(1));
+  return { handle: handles.length === 1 ? handles[0] : undefined, handles, start: m[1]!.length, query: m[2]!.toLowerCase() };
+}
+
+/**
+ * "/partial" with no member before it: the commands of the members mentioned right after the word ("/name @member",
+ * #24069), else of the member an unaddressed message goes to. An "@" there that names no member ("/name @",
+ * "/name @a @", "/name @a@b") is a command for no one yet: no member's commands, nobody put in front (#24654).
+ */
+export function implicitCommandQuery(text: string, caret: number, handle?: string): CommandQuery | null {
+  const m = /^(\s*)\/([\w:-]*)$/.exec(text.slice(0, caret));
+  if (!m) return null;
+  const after = text.slice(caret).replace(/^[\w:-]+/, '');
+  const mentioned = /^((?:\s+@[^\s@]+)+)(?=\s*$|\s+[^\s@])/.exec(after);
+  if (mentioned) {
+    const handles = mentioned[1]!.trim().split(/\s+/).map((h) => h.slice(1));
+    return { handle: handles.length === 1 ? handles[0] : undefined, handles, start: m[1]!.length, query: m[2]!.toLowerCase(), commandFirst: true };
+  }
+  if (/^\s+@/.test(after)) return { start: m[1]!.length, query: m[2]!.toLowerCase(), commandFirst: true };
+  return { handle, start: m[1]!.length, query: m[2]!.toLowerCase(), implicit: true };
+}
+
+/** A "/name" with no member mentioned before it (commands always go to one member). */
+export const BARE_COMMAND = /^\s*\/[A-Za-z][\w:-]*(\s|$)/;
+
+/** A "/name" with no member mentioned before or right after it (nor an "@" there that names none). */
+export const bareCommand = (text: string) => BARE_COMMAND.test(text) && !commandFirstName(text);
+
+/**
+ * A command picked from the list of the members mentioned right after its name ("/name @member"): the caret goes past
+ * those mentions and the blank after them (one is added when nothing follows), so what is typed next is an argument:
+ * it neither comes between the name and the recipients (#24508) nor runs into the last one's name (#24654).
+ * `suffix` is the text after the name; returns it and the caret's offset in it.
+ */
+export function pastRecipients(suffix: string): { suffix: string; offset: number } {
+  const run = /^(?:\s+@[^\s@]+)+/.exec(suffix)?.[0] ?? '';
+  const rest = suffix.slice(run.length);
+  if (!rest) return { suffix: `${run} `, offset: run.length + 1 };
+  return { suffix, offset: run.length + (/^\s/.test(rest) ? 1 : 0) };
+}
+
 /** The room command opens the template picker. Addressed commands still belong to the member named first. */
 export function workflowCommandTask(text: string): string | null {
   const command = /^\s*\/flow(?:[ \t]+|\r?\n|$)/i.exec(text);
@@ -108,12 +167,44 @@ export function trailingWorkflowTask(text: string, caret: number): string | null
   return flow && flow.partial.toLowerCase() === 'flow' ? flow.task : null;
 }
 
-/** What the local user sent in this room, oldest first, for ↑ / ↓ (repeats in a row kept once). */
-export function sentHistory(messages: { kind: string; senderKind: string; body: string }[] | null): string[] {
+/**
+ * The text of messages the user withdrew in this page, by message id (#21347). The host keeps only a "withdrawn" mark;
+ * the text is held here for ↑ only, in memory: not in the browser's storage, gone with the page (it may have been
+ * withdrawn because it should not have been sent).
+ */
+const withdrawnTexts = new Map<string, { body: string; confirmed: boolean }>();
+
+/** What the host returned on withdrawing the message: its original, which nothing replaces. */
+export function rememberWithdrawn(messageId: string, body: string): void {
+  if (body.trim()) withdrawnTexts.set(messageId, { body, confirmed: true });
+}
+
+/**
+ * Before asking to withdraw: the text shown, for an answer that gets lost (#21449). It does not replace what is there
+ * already; true when it was kept, so the request can take it back when the host refused (#21499).
+ */
+export function rememberWithdrawing(messageId: string, body: string): boolean {
+  if (!body.trim() || withdrawnTexts.has(messageId)) return false;
+  withdrawnTexts.set(messageId, { body, confirmed: false });
+  return true;
+}
+
+/** The host answered that it did not withdraw it: the text kept before asking is dropped (an earlier original stays). */
+export function forgetWithdrawing(messageId: string): void {
+  if (withdrawnTexts.get(messageId)?.confirmed === false) withdrawnTexts.delete(messageId);
+}
+
+/** What the local user sent in this room, oldest first, for ↑ / ↓ (repeats in a row kept once), withdrawn ones in place. */
+export function sentHistory(
+  messages: { id?: string; kind: string; senderKind: string; body: string; meta?: { type?: string } | null }[] | null,
+  withdrawn: (id: string) => string | undefined = (id) => withdrawnTexts.get(id)?.body,
+): string[] {
   const out: string[] = [];
   for (const m of messages ?? []) {
-    if (m.kind !== 'chat' || m.senderKind !== 'user' || !m.body.trim()) continue;
-    if (out[out.length - 1] !== m.body) out.push(m.body);
+    if (m.kind !== 'chat' || m.senderKind !== 'user') continue;
+    const body = m.meta?.type === 'withdrawn' && m.id ? (withdrawn(m.id) ?? '') : m.body;
+    if (!body.trim()) continue;
+    if (out[out.length - 1] !== body) out.push(body);
   }
   return out.slice(-100);
 }
@@ -150,6 +241,56 @@ export const proposalDraftScope = (roomId: string) => `proposal:${roomId}`;
 // The normal chat draft is shared between windows; an edit of a proposal belongs to the window that opened it.
 const draftStorage = (scope: string) => scope.startsWith('proposal:') ? sessionStorage : localStorage;
 const WORKFLOW_DRAFT = '\u0000ht-workflow:';
+const RETURNED_DRAFT = '\u0000ht-returned:';
+const WINDOW_DRAFT_PREFIX = 'ht.window-draft.';
+const windowDraftKey = (scope: string) => WINDOW_DRAFT_PREFIX + scope;
+
+/** New windows start from the shared draft. An open window keeps its own recovered version through room switches
+ * and reloads, even when another window publishes a newer draft for the room. */
+function windowDraft(scope: string): string | null {
+  const key = windowDraftKey(scope);
+  const large = pageDrafts.get(key);
+  if (large !== undefined) return large;
+  try { return sessionStorage.getItem(key); } catch { return null; }
+}
+
+function writeWindowDraft(scope: string, value: string | null) {
+  const key = windowDraftKey(scope);
+  pageDrafts.delete(key);
+  try {
+    if (value !== null && value.length <= DRAFT_STORE_MAX) sessionStorage.setItem(key, value);
+    else {
+      sessionStorage.removeItem(key);
+      if (value !== null) pageDrafts.set(key, value);
+    }
+  } catch { if (value !== null) pageDrafts.set(key, value); }
+}
+
+export interface HandoffDraft {
+  input: HandoffPreviewRequest;
+  sourceSeq?: number;
+  fromHandle: string;
+  toHandle: string;
+  clientMessageId: string;
+  whenBusy: HandoffWhenBusy;
+  restored?: true;
+}
+
+/** A restored card is shared between windows. Identify a submission by its original card and the user's effective
+ * request. Refreshing the host preview alone is still a retry of that request. */
+export function handoffSubmissionId(handoff: HandoffDraft, text: string, fileIds: (string | null)[], quotes: Quote[]): string {
+  if (!handoff.restored) return handoff.clientMessageId;
+  const { sourceMessageId, toAgentId, mode, readOnly } = handoff.input;
+  const included = quotes.filter(q => q.text.trim() || q.note.trim());
+  const payload = [handoff.clientMessageId, sourceMessageId, toAgentId, mode, readOnly, handoff.whenBusy,
+    withQuotes(included, text.trim()), fileIds, [...new Set(included.flatMap(q => q.from))]];
+  // A name-based UUIDv8 with SHA-256. Each withdrawal starts with a fresh random card ID.
+  const bytes = sha256(utf8ToBytes(JSON.stringify(payload))).subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytesToHex(bytes);
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
 
 export interface WorkflowDraft {
   template: WorkflowTemplate;
@@ -163,10 +304,18 @@ export interface WorkflowDraft {
   saveAsNew?: boolean;
 }
 
+/** A draft may keep files already accepted with an earlier ordinary submission. */
+export interface DraftFileInfo extends AttachmentInfo {
+  copyFrom?: string[];
+}
+
 interface WorkflowDraftContent {
   /** null marks an upload that had not completed when the draft was saved. */
-  attachments: (AttachmentInfo | null)[];
+  attachments: (DraftFileInfo | null)[];
   quotes: Quote[];
+  /** Ordinary drafts persist files released by a withdrawal and its handoff context. */
+  returnedFiles?: DraftFileInfo[];
+  handoff?: HandoffDraft;
 }
 
 export interface ComposerDraft extends Partial<WorkflowDraftContent> {
@@ -208,9 +357,10 @@ function isWorkflowDraft(value: unknown): value is WorkflowDraft {
     (value.saveAsNew === undefined || typeof value.saveAsNew === 'boolean');
 }
 
-function isAttachmentInfo(value: unknown): value is AttachmentInfo {
+function isAttachmentInfo(value: unknown): value is DraftFileInfo {
   return record(value) && typeof value.id === 'string' && typeof value.name === 'string' &&
-    typeof value.size === 'number' && typeof value.mime === 'string' && (value.kind === 'file' || value.kind === 'image');
+    typeof value.size === 'number' && typeof value.mime === 'string' && (value.kind === 'file' || value.kind === 'image') &&
+    (value.copyFrom === undefined || (Array.isArray(value.copyFrom) && value.copyFrom.every(id => typeof id === 'string' && id.length <= 100)));
 }
 
 function isQuote(value: unknown): value is Quote {
@@ -218,21 +368,34 @@ function isQuote(value: unknown): value is Quote {
     typeof value.note === 'string' && Array.isArray(value.from) && value.from.every((id: unknown) => typeof id === 'string');
 }
 
-/** Ordinary drafts keep their old text format. A workflow and its text are stored under the same key. */
+function isRestoredHandoff(value: unknown): value is HandoffDraft {
+  if (!record(value) || value.restored !== true || !record(value.input)) return false;
+  const input = value.input;
+  return typeof input.sourceMessageId === 'string' && typeof input.toAgentId === 'string' &&
+    (input.mode === 'review' || input.mode === 'takeover') && typeof input.readOnly === 'boolean' &&
+    typeof value.fromHandle === 'string' && typeof value.toHandle === 'string' && typeof value.clientMessageId === 'string' &&
+    (value.whenBusy === 'wait' || value.whenBusy === 'stop') &&
+    (value.sourceSeq === undefined || Number.isSafeInteger(value.sourceSeq));
+}
+
+/** Plain text stays compatible. A restored handoff or returned attachments travel with the text under the same key. */
 export function loadComposerDraft(roomId: string): ComposerDraft {
-  let raw: string;
+  const raw = windowDraft(roomId) ?? storedDraft(roomId) ?? '';
+  const returned = raw.startsWith(RETURNED_DRAFT);
+  if (!returned && !raw.startsWith(WORKFLOW_DRAFT)) return { text: raw };
   try {
-    raw = pageDrafts.get(draftKey(roomId)) ?? draftStorage(roomId).getItem(draftKey(roomId)) ?? '';
-  } catch {
-    return { text: '' };
-  }
-  if (!raw.startsWith(WORKFLOW_DRAFT)) return { text: raw };
-  try {
-    const value: unknown = JSON.parse(raw.slice(WORKFLOW_DRAFT.length));
+    const value: unknown = JSON.parse(raw.slice(returned ? RETURNED_DRAFT.length : WORKFLOW_DRAFT.length));
     if (!record(value)) return { text: '', workflow: null };
+    let handoff: HandoffDraft | undefined;
+    if (returned && value.handoff !== undefined) {
+      if (!isRestoredHandoff(value.handoff)) return { text: '', workflow: null };
+      handoff = value.handoff;
+    }
     return {
       text: typeof value.text === 'string' ? value.text : '',
-      workflow: isWorkflowDraft(value.workflow) ? value.workflow : null,
+      ...(!returned && { workflow: isWorkflowDraft(value.workflow) ? value.workflow : null }),
+      ...(handoff && { handoff }),
+      ...(Array.isArray(value.returnedFiles) && { returnedFiles: value.returnedFiles.slice(0, ATTACHMENT_LIMITS.perMessage).filter(isAttachmentInfo) }),
       ...(Array.isArray(value.attachments) && {
         attachments: value.attachments.slice(0, ATTACHMENT_LIMITS.perMessage).map((file: unknown) => isAttachmentInfo(file) ? file : null),
       }),
@@ -248,26 +411,53 @@ export function loadDraft(roomId: string): string {
 }
 
 /** After a send: the room's kept draft goes, unless it was changed since (then it is newer than what was sent). */
-export function clearSentDraft(roomId: string, sent: string, workflowMessageId?: string): void {
+export function clearSentDraft(roomId: string, sent: string, workflowMessageId?: string, fileIds: string[] = [], handoffId?: string, keepText = false): void {
   const draft = loadComposerDraft(roomId);
   if (draft.workflow === null || draft.workflow?.clientMessageId !== workflowMessageId) return;
-  if (draft.text.trim() === sent) saveDraft(roomId, '');
+  if (draft.handoff && (keepText || savedHandoffSubmissionId(draft) !== handoffId)) return;
+  if (draft.workflow === undefined && (draft.returnedFiles?.length || draft.handoff)) {
+    const returnedFiles = draft.returnedFiles?.filter(f => !fileIds.includes(f.id));
+    saveDraft(roomId, !keepText && draft.text.trim() === sent ? '' : draft.text, undefined, {attachments:[],quotes:[],returnedFiles});
+    return;
+  }
+  if (!keepText && draft.text.trim() === sent) saveDraft(roomId, '');
+}
+
+export function savedHandoffSubmissionId(draft: ComposerDraft): string | undefined {
+  return draft.handoff && handoffSubmissionId(draft.handoff, draft.text,
+    (draft.attachments ?? draft.returnedFiles ?? []).map(f => f?.id ?? null), draft.quotes ?? []);
+}
+
+/** A confirmed removal may finish after the user leaves the room. Update only that file in the latest draft. */
+export function forgetDraftAttachment(roomId: string, id: string, expectedCard?: { handoffId?: string }) {
+  const shared = storedDraft(roomId);
+  const own = windowDraft(roomId);
+  const draft = loadComposerDraft(roomId);
+  if (expectedCard && draft.handoff && draft.handoff.clientMessageId !== expectedCard.handoffId) return;
+  if (!draft.attachments?.some(f => f?.id === id) && !draft.returnedFiles?.some(f => f.id === id)) return;
+  const remaining = saveDraft(roomId, draft.text, draft.workflow, {
+    attachments: (draft.attachments ?? []).filter(f => f?.id !== id),
+    returnedFiles: draft.returnedFiles?.filter(f => f.id !== id),
+    quotes: draft.quotes ?? [], handoff: draft.handoff,
+  }, own === null || shared === own);
+  // This window explicitly emptied its draft. A refresh must not adopt another window's copy with the old file.
+  if (remaining === null) writeWindowDraft(roomId, '');
 }
 
 /** What a key does to an open @ / command list (null: not the list's key). */
 export function menuKey(
   e: { key: string; shiftKey: boolean; altKey: boolean; ctrlKey: boolean; metaKey: boolean },
-  list: { open: boolean; length: number; exact: boolean },
-): 'close' | 'next' | 'prev' | 'pick' | null {
+  list: { open: boolean; length: number; commandMenu?: boolean },
+): 'close' | 'next' | 'prev' | 'pick' | 'activate' | null {
   if (!list.open) return null;
   // Esc closes the list even when nothing in it matches.
   if (e.key === 'Escape') return 'close';
   if (!list.length || e.altKey || e.ctrlKey || e.metaKey) return null;
   if (e.key === 'ArrowDown' && !e.shiftKey) return 'next';
   if (e.key === 'ArrowUp' && !e.shiftKey) return 'prev';
-  // Tab picks (Shift+Tab moves the focus as usual); Enter picks unless a command is typed out in full (then it sends).
+  // Tab completes a name. Enter activates the selected slash command or picks an item in other lists.
   if (e.key === 'Tab' && !e.shiftKey) return 'pick';
-  if (e.key === 'Enter' && !e.shiftKey && !list.exact) return 'pick';
+  if (e.key === 'Enter' && !e.shiftKey) return list.commandMenu ? 'activate' : 'pick';
   return null;
 }
 
@@ -285,13 +475,25 @@ export function storedDraft(roomId: string): string | null {
 /** What saveDraft stores for this (null: it removes the draft). */
 export function draftValue(text: string, workflow?: WorkflowDraft | null, content?: WorkflowDraftContent): string | null {
   if (workflow !== undefined) return WORKFLOW_DRAFT + JSON.stringify({ text, workflow, ...content });
+  if (content?.handoff?.restored) return RETURNED_DRAFT + JSON.stringify({ text, ...content });
+  if (content?.returnedFiles?.length) return RETURNED_DRAFT + JSON.stringify({ text, returnedFiles: content.returnedFiles });
   return text.trim() ? text : null;
 }
 
 /** Stores the room's draft; returns what was stored (null: none). */
-export function saveDraft(roomId: string, text: string, workflow?: WorkflowDraft | null, content?: WorkflowDraftContent): string | null {
+export function saveDraft(roomId: string, text: string, workflow?: WorkflowDraft | null, content?: WorkflowDraftContent, publish = true): string | null {
   const value = draftValue(text, workflow, content);
   const key = draftKey(roomId);
+  const previous = windowDraft(roomId);
+  const recovered = !!(content?.handoff?.restored || content?.returnedFiles?.length);
+  if (recovered || previous !== null) {
+    // Rechecking or remounting an unchanged private draft must not overwrite another window's shared version.
+    if ((value === previous || value === null) && storedDraft(roomId) !== previous) publish = false;
+    // Preserve an explicitly empty window on a composer re-render. An explicit clear without content drops it.
+    writeWindowDraft(roomId, value ?? (previous === '' && content ? '' : null));
+  }
+  trackDraftFiles(roomId, retainedFileIds(content));
+  if (!publish) return value;
   if (value !== null && value.length > DRAFT_STORE_MAX) {
     // In this page only; a shorter copy stored before goes, so a reload does not bring back an older text.
     pageDrafts.set(key, value);
@@ -311,4 +513,21 @@ export function saveDraft(roomId: string, text: string, workflow?: WorkflowDraft
     // no storage: drafts just are not kept
   }
   return value;
+}
+
+function retainedFileIds(content?: Partial<WorkflowDraftContent>) {
+  const files = content?.handoff?.restored ? content.attachments ?? content.returnedFiles : content?.returnedFiles;
+  return files?.flatMap(file => file ? [file.id] : []) ?? [];
+}
+
+// Restore ownership on reload even when a different room is shown first. The saved draft itself is the index.
+if (typeof window !== 'undefined') {
+  try {
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      if (!key?.startsWith(WINDOW_DRAFT_PREFIX)) continue;
+      const scope = key.slice(WINDOW_DRAFT_PREFIX.length);
+      trackDraftFiles(scope, retainedFileIds(loadComposerDraft(scope)));
+    }
+  } catch { /* Session storage may be unavailable. */ }
 }

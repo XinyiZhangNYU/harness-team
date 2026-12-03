@@ -2,6 +2,7 @@ import { useEffect, useId, useState, useSyncExternalStore } from 'react';
 import type {
   AgentWithStatus, DeliveryInfo, WorkflowActionRequest, WorkflowAttempt, WorkflowCursor, WorkflowDef, WorkflowDispute, WorkflowProposal, WorkflowRoleDef, WorkflowRun, WorkflowStepDef, WorkflowStepMeta, WorkflowTemplate, WorkflowTemplateList,
 } from '../../../shared/protocol.ts';
+import { usesRoomWorkspace, WORKFLOW_RULING_TEXT_MAX } from '../../../shared/protocol.ts';
 import { api, newClientMessageId } from '../api.ts';
 import { proposalStarts, subscribeStarts } from '../proposal-starts.ts';
 import type { WorkflowDraft } from '../composer-logic.ts';
@@ -39,7 +40,11 @@ export function WorkflowDraftBlock({
   const edited = JSON.stringify(def) !== JSON.stringify(draft.template.def);
   const steps = workflowSteps(def);
   const duplicateReviewRoles = workflowDuplicateReviewerRoles(def).length > 0;
-  const sharesFolder = workflowSharesBranchFolder(def, draft.bindings, (id) => memberWorkspaces?.[id] ?? members.find((member) => member.id === id)?.workspace ?? null);
+  const sharesFolder = workflowSharesBranchFolder(def, draft.bindings, (id) => {
+    const member = members.find(m => m.id === id);
+    // Two unassigned native members will share the chat folder even before its first use.
+    return memberWorkspaces?.[id] ?? member?.workspace ?? (member && usesRoomWorkspace(member.runtimeKind) ? 'chat-managed' : null);
+  });
   const change = (next: WorkflowDraft) => {
     setSaved(false);
     onChange(next);
@@ -359,20 +364,30 @@ function WorkflowSuggestions({ attempt, mayAdopt, disabled, adopt }: {
   );
 }
 
-function WorkflowDisputes({ items, ruling, disabled, onSubmit }: {
+type DisputeRuling = Pick<WorkflowActionRequest, 'fix' | 'instructions'>;
+type DisputeChoice = 'fix' | 'skip' | 'custom';
+
+function WorkflowDisputes({ items, ruling, rulingInstructions, disabled, onSubmit }: {
   items: WorkflowDispute[];
   ruling?: number[];
+  rulingInstructions?: WorkflowAttempt['rulingInstructions'];
   disabled?: boolean;
-  onSubmit?: (fix: number[]) => void;
+  onSubmit?: (ruling: DisputeRuling) => void;
 }) {
   const t = useT();
   const group = useId();
-  const [choices, setChoices] = useState<Partial<Record<number, boolean>>>({});
-  const ready = items.length > 0 && items.every(({ item }) => choices[item] !== undefined);
+  const [choices, setChoices] = useState<Partial<Record<number, DisputeChoice>>>({});
+  const [texts, setTexts] = useState<Partial<Record<number, string>>>({});
+  const ready = items.length > 0 && items.every(({ item }) => choices[item] && (choices[item] !== 'custom' || texts[item]?.trim()));
+  const submit = () => {
+    const fix = items.filter(({ item }) => choices[item] === 'fix').map(({ item }) => item);
+    const instructions = items.filter(({ item }) => choices[item] === 'custom').map(({ item }) => ({ item, text: texts[item]!.trim() }));
+    onSubmit?.({ fix, ...(instructions.length && { instructions }) });
+  };
 
   return (
     <div className="workflow-disputes">
-      {items.map(({ item, text, stance, fixer, reviewer }) => (
+      {items.map(({ item, text, stance, fixer, reviewer, instruction }) => (
         <fieldset key={item} disabled={disabled}>
           <legend>{item}. {text}</legend>
           <dl className="workflow-dispute-reasons">
@@ -384,24 +399,36 @@ function WorkflowDisputes({ items, ruling, disabled, onSubmit }: {
               <dt>{t('flow.dispute.reviewer')}</dt>
               <dd>{reviewer}</dd>
             </div>
+            {instruction && <div>
+              <dt>{t('flow.dispute.previousInstruction')}</dt>
+              <dd>{instruction}</dd>
+            </div>}
           </dl>
           {onSubmit && (
-            <div className="workflow-dispute-options">
-              <label>
-                <input type="radio" name={`${group}-${item}`} checked={choices[item] === true} onChange={() => setChoices((prev) => ({ ...prev, [item]: true }))} />
-                {t('flow.dispute.fix')}
-              </label>
-              <label>
-                <input type="radio" name={`${group}-${item}`} checked={choices[item] === false} onChange={() => setChoices((prev) => ({ ...prev, [item]: false }))} />
-                {t('flow.dispute.skip')}
-              </label>
-            </div>
+            <>
+              <div className="workflow-dispute-options">
+                {(['fix', 'skip', 'custom'] as const).map((choice) => (
+                  <label key={choice}>
+                    <input type="radio" name={`${group}-${item}`} checked={choices[item] === choice} onChange={() => setChoices((prev) => ({ ...prev, [item]: choice }))} />
+                    {t(`flow.dispute.${choice}`)}
+                  </label>
+                ))}
+              </div>
+              {choices[item] === 'custom' && <label className="workflow-dispute-instruction">
+                {t('flow.dispute.instruction')}
+                <textarea rows={3} required maxLength={WORKFLOW_RULING_TEXT_MAX} value={texts[item] ?? ''}
+                  onChange={(e) => { const value = e.target.value; setTexts((prev) => ({ ...prev, [item]: value })); }} />
+              </label>}
+            </>
           )}
-          {ruling !== undefined && <p>{t('flow.decidedByUser')} · {t(ruling.includes(item) ? 'flow.dispute.fix' : 'flow.dispute.skip')}</p>}
+          {ruling !== undefined && <p className="workflow-note">
+            {t('flow.decidedByUser')} · {t(rulingInstructions?.[item] ? 'flow.dispute.custom' : ruling.includes(item) ? 'flow.dispute.fix' : 'flow.dispute.skip')}
+            {rulingInstructions?.[item] && `\n${rulingInstructions[item]}`}
+          </p>}
         </fieldset>
       ))}
       {onSubmit && (
-        <button type="button" disabled={disabled || !ready} onClick={() => onSubmit(items.filter(({ item }) => choices[item] === true).map(({ item }) => item))}>
+        <button type="button" disabled={disabled || !ready} onClick={submit}>
           {t('flow.dispute.submit')}
         </button>
       )}
@@ -474,7 +501,7 @@ function WorkflowHoldControls({ hold, attempt, step, showStep, paused, disabled,
       {!!remainingFindings?.length && <ul>{remainingFindings.map((finding, i) => <li key={i}>{finding}</li>)}</ul>}
       {hold.reason === 'wait' && (attempt?.note ?? step?.prompt) && <p className="workflow-note">{attempt?.note ?? step?.prompt}</p>}
       {hold.reason === 'dispute' && !!attempt?.disputes?.length && (
-        <WorkflowDisputes items={attempt.disputes} disabled={disabled} onSubmit={(fix) => perform({ action: 'accept', ...target, fix })} />
+        <WorkflowDisputes items={attempt.disputes} disabled={disabled} onSubmit={(ruling) => perform({ action: 'accept', ...target, ...ruling })} />
       )}
       {approve && (
         <div className="workflow-actions">
@@ -744,7 +771,7 @@ export function WorkflowRunCard({
       {run.attempts.map((attempt) => !!attempt.disputes?.length && !holds.some(({ hold }) => hold.reason === 'dispute' && hold.attemptId === attempt.id) && (
         <details key={attempt.id}>
           <summary>{t('flow.dispute.title')} · {t(attempt.round ? 'flow.attempt' : 'flow.initialAttempt', { round: attempt.round, attempt: attempt.n })}</summary>
-          <WorkflowDisputes items={attempt.disputes} ruling={attempt.ruling} />
+          <WorkflowDisputes items={attempt.disputes} ruling={attempt.ruling} rulingInstructions={attempt.rulingInstructions} />
         </details>
       ))}
       {briefAttempts.length > 0 && (

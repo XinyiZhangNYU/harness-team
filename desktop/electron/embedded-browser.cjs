@@ -14,6 +14,15 @@ const TAB_LIMIT = 20;
 const ROOM_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const PRESENTATION_TOOLS = new Set(['browser_navigate', 'browser_click', 'browser_hover', 'browser_type', 'browser_press_key', 'browser_take_screenshot']);
 const tabList = (name, args) => name === 'browser_tabs' && args.action === 'list';
+/** host[:port] of a web page, lower case (as the server's pageHost); null for anything else. */
+function webHost(raw) {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
 // Annotation mode (browser-annotate.js) runs in its own world of the page, apart from the page's scripts.
 const ANNOTATE_WORLD = 1717;
 const ANNOTATE_SCRIPT = fs.readFileSync(path.join(__dirname, 'browser-annotate.js'), 'utf8');
@@ -266,7 +275,8 @@ function createEmbeddedBrowser({ dataDir, window, coreUrl, notify, initialBlockP
     for (const wake of lease.tab.wake) wake();
     publish(lease.room);
   }
-  async function take(r, t, target, signal) {
+  /** refuse(t), checked once the tab is free and before it is taken: true leaves it untaken (returns false). */
+  async function take(r, t, target, signal, refuse = null) {
     const id = target.turnId;
     signal.throwIfAborted();
     checkPageAvailable(t);
@@ -284,6 +294,7 @@ function createEmbeddedBrowser({ dataDir, window, coreUrl, notify, initialBlockP
     if (ended.has(id) || !r.tabs.includes(t)) throw new Error('Browser tab is no longer available');
     checkPageAvailable(t);
     if (leases.get(id)?.tab === t) return null;
+    if (refuse?.(t)) return false;
     const lease = { tab: t, room: r };
     // A member taking the tab ends the user's annotation mode in it.
     t.annotate?.stop();
@@ -742,6 +753,12 @@ function createEmbeddedBrowser({ dataDir, window, coreUrl, notify, initialBlockP
       const r = room(target.roomId);
       const signal = controller.signal;
       if (m.action === 'page') return info(leases.get(id)?.tab);
+      // The tab a read would use, without taking, opening or loading one (a read-only turn's check); null: none open.
+      if (m.action === 'peek') {
+        const held = leases.get(id)?.tab;
+        const t = held ?? r.active;
+        return t ? { url: t.url ?? null, held: !!held } : null;
+      }
       if (m.action === 'call') {
         if (!PRESENTATION_TOOLS.has(m.name) && !(m.name === 'browser_tabs' && ['new', 'select'].includes(m.args.action))) {
           return await call(r, target, m.name, m.args, m.revision, signal);
@@ -757,9 +774,17 @@ function createEmbeddedBrowser({ dataDir, window, coreUrl, notify, initialBlockP
       if (m.action !== 'prepare') throw new Error('Unknown browser request');
       if (tabList(m.name, m.args) || (m.name === 'browser_tabs' && m.args.action === 'new')) return info(null);
       const explicit = m.name === 'browser_tabs' && (m.args.action === 'select' || m.args.action === 'close') && m.args.index !== undefined;
-      const t = explicit ? r.tabs[m.args.index] : leases.get(id)?.tab ?? r.active ?? add(r);
-      if (!t) throw new Error('No such browser tab');
-      const acquired = await take(r, t, target, signal);
+      // m.readOnly ({ host }: the site this member was last shown): a read-only turn's read opens no tab, and one it had
+      // to wait for that now shows another site is let go at once, before anything loads (its first read would ask).
+      const readOnly = m.readOnly && typeof m.readOnly === 'object' ? m.readOnly : null;
+      const t = explicit ? r.tabs[m.args.index] : leases.get(id)?.tab ?? r.active ?? (readOnly ? null : add(r));
+      if (!t) {
+        if (readOnly) return { ...info(null), refused: 'empty' };
+        throw new Error('No such browser tab');
+      }
+      const otherSite = readOnly ? (x) => { const host = webHost(x.url); return !!host && host !== readOnly.host; } : null;
+      const acquired = await take(r, t, target, signal, otherSite);
+      if (acquired === false) return { ...info(t), refused: 'shared' };
       try {
         await view(r, t);
         signal.throwIfAborted();

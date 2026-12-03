@@ -573,6 +573,25 @@ export function browserCallKind(name: BrowserToolName, args: Record<string, unkn
   }
 }
 
+/**
+ * A call that only reads what is already there and changes nothing: no page loaded, no tab opened, closed or selected,
+ * no other browser connected. All a read-only review may use (#21957).
+ */
+export function browserCallOnlyReads(name: BrowserToolName, args: Record<string, unknown>): boolean {
+  switch (name) {
+    case 'browser_snapshot':
+    case 'browser_find':
+    case 'browser_take_screenshot':
+    case 'browser_wait_for':
+    case 'browser_profiles':
+      return true;
+    case 'browser_tabs':
+      return args.action === 'list';
+    default:
+      return false;
+  }
+}
+
 /** A call on the page that is open (act, upload): which page that is gets read again first, as it may have moved by itself. */
 export function actsOnPage(name: BrowserToolName, raw: Record<string, unknown>): boolean {
   const k = browserCallKind(name, browserArgs(name, raw)).kind;
@@ -878,6 +897,18 @@ export function playwrightArgs(cli: string, found: FoundBrowser, userProfile: st
 }
 
 /** One Playwright MCP process. Started on the first call; the browser itself starts on the first page. */
+/** A read-only turn's read that would open a page ('empty') or first read another site's page ('shared'). */
+export class ReadOnlyRefusal extends Error {
+  readonly reason: 'empty' | 'shared';
+  constructor(reason: 'empty' | 'shared') {
+    super(`read-only: ${reason}`);
+    this.reason = reason;
+  }
+}
+
+/** Reads of a shared tab's page: the first one by a member asks (BrowserProcess.sharedRead). */
+const SHARED_READS: readonly BrowserToolName[] = ['browser_snapshot', 'browser_find', 'browser_wait_for', 'browser_take_screenshot'];
+
 export class BrowserProcess {
   private rpc: JsonRpcProcess | null = null;
   private starting: Promise<JsonRpcProcess> | null = null;
@@ -923,7 +954,8 @@ export class BrowserProcess {
     return this.opts.embedded && connection.kind === 'own' ? 'embedded' : 'external';
   }
 
-  async prepare(name: BrowserToolName, args: Record<string, unknown>, turn: AbortSignal, signal: AbortSignal): Promise<void> {
+  /** readOnly: a read-only turn's read; what it may not do (open a tab, take one showing another site) throws ReadOnlyRefusal. */
+  async prepare(name: BrowserToolName, args: Record<string, unknown>, turn: AbortSignal, signal: AbortSignal, readOnly = false): Promise<void> {
     const desktop = this.opts.embedded;
     this.embeddedTarget = null;
     this.embeddedRevision = null;
@@ -933,16 +965,40 @@ export class BrowserProcess {
     }
     if (name === 'browser_connect' || name === 'browser_profiles' || this.connection.kind !== 'own') return;
     const target = desktop.bridge.target(desktop.roomId, desktop.agentId, turn);
-    const page = await desktop.bridge.prepare(target, name, browserArgs(name, args), signal);
+    const page = await desktop.bridge.prepare(target, name, browserArgs(name, args), signal, readOnly ? { host: this.shownHost } : undefined);
+    if (page.refused) throw new ReadOnlyRefusal(page.refused);
     this.embeddedTarget = target;
     this.embeddedRevision = page.revision;
     this.pageUrls = page.url ? [page.url] : null;
   }
 
+  /**
+   * A read in a read-only turn, before prepare, found without taking, opening or loading a tab or starting a browser
+   * (#22032): 'empty' when no page is open (the read would open one), 'shared' when it is the first read of a shared
+   * tab this member was not shown (it would ask, see sharedRead); null: it may go on.
+   */
+  async readOnlyBlock(name: BrowserToolName, turn: AbortSignal, signal: AbortSignal): Promise<'empty' | 'shared' | null> {
+    if (name === 'browser_profiles') return null;
+    const desktop = this.opts.embedded;
+    const connection = this.wantedConnection();
+    if (!desktop || connection.kind !== 'own') {
+      // Playwright's browser: nothing is open until it runs on that browser, or after its last tab list showed none
+      // (closed with browser_close, say); a read would open it again. (Its window closed by the user is not known.)
+      const running = this.rpc?.running && JSON.stringify(connection) === JSON.stringify(this.connection);
+      return running && this.pageUrls?.length ? null : 'empty';
+    }
+    if (name === 'browser_tabs') return null; // the list, which takes no tab
+    const page = await desktop.bridge.peek(desktop.bridge.target(desktop.roomId, desktop.agentId, turn), signal);
+    if (!page) return 'empty';
+    if (page.held) return null;
+    const host = pageHost(page.url);
+    return host && host !== this.shownHost && SHARED_READS.includes(name) ? 'shared' : null;
+  }
+
   /** A shared tab can have been opened by someone else. Its first read asks for this member's own permission. */
   sharedRead(plan: BrowserPlan, name: BrowserToolName, lang: AgentLanguage): BrowserPlan {
     if (!this.embeddedTarget || plan.kind.kind !== 'observe' || !plan.host || plan.host === this.shownHost ||
-        !['browser_snapshot', 'browser_find', 'browser_wait_for', 'browser_take_screenshot'].includes(name)) return plan;
+        !SHARED_READS.includes(name)) return plan;
     return { ...plan, kind: { kind: 'act' }, reason: lang === 'zh'
       ? `允许这位成员读取共享标签页 ${plan.host}，网页内容会发给模型`
       : `Let this member read the shared tab at ${plan.host}. The page content is sent to the model.` };
@@ -966,8 +1022,10 @@ export class BrowserProcess {
       const args = playwrightArgs(cli, found, c.kind === 'user' ? c.dir : null, profileDir, this.opts.outDir, !!this.opts.headless);
       // In the desktop app this process is Electron: run the script as plain Node.
       const env: NodeJS.ProcessEnv = { ...this.opts.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
-      if (c.kind === 'user' && !this.opts.embedded) {
+      if (c.kind === 'user') {
         // A saved token: the extension connects without asking in the browser (Playwright reads it from here only).
+        // The user saved it for this profile in the settings (and can remove it there): no tab is picked then, the
+        // member gets a new tab of its own. Without one the user picks the tab to share, also in the desktop app.
         const token = await this.opts.extensionToken?.(c.browser, c.dir).catch(() => null);
         if (token) env.PLAYWRIGHT_MCP_EXTENSION_TOKEN = token;
       }
@@ -1062,12 +1120,14 @@ export class BrowserProcess {
    * browser_tabs answers with the tab list itself.
    */
   async checkPage(name: BrowserToolName, r: BrowserResult, gate: PageGate, signal: AbortSignal): Promise<string | null> {
-    if (name === 'browser_close' || name === 'browser_connect') {
+    if (name === 'browser_close') {
       this.pageUrls = null;
       this.shownHost = null;
       return null;
     }
-    if (name === 'browser_profiles') return null;
+    // Switching to another browser forgot the page already (stop); choosing the one in use again changes nothing, and
+    // its open page stays known (a read-only turn may read it, #22306).
+    if (name === 'browser_connect' || name === 'browser_profiles') return null;
     try {
       if (!this.embeddedTarget && name === 'browser_tabs' && !r.isError) this.pageUrls = currentTabUrls(r.raw);
       else await this.readPage(signal);
@@ -1088,7 +1148,7 @@ export class BrowserProcess {
   async call(name: BrowserToolName, args: Record<string, unknown>, signal: AbortSignal): Promise<BrowserResult> {
     const answer = (text: string): BrowserResult => ({ text, media: [], isError: false, raw: text });
     if (name === 'browser_profiles')
-      return answer(profilesText(browserProfiles(), this.connection, installedBrowsers(), (p) => !this.opts.embedded && !!this.opts.extensionTokenSaved?.(p.browser, p.dir)));
+      return answer(profilesText(browserProfiles(), this.connection, installedBrowsers(), (p) => !!this.opts.extensionTokenSaved?.(p.browser, p.dir)));
     if (name === 'browser_connect') {
       const next: BrowserConnection =
         args.browser === 'chrome' || args.browser === 'msedge'

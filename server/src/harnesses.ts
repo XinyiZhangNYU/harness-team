@@ -13,6 +13,7 @@ import { type GrokAdapterOptions, type GrokDetection, detectGrok } from './adapt
 import { type KimiAdapterOptions, type KimiDetection, detectKimi } from './adapters/kimi/adapter.ts';
 import { type CopilotAdapterOptions, type CopilotDetection, detectCopilot } from './adapters/copilot/adapter.ts';
 import { detectCodeBuddy, type CodeBuddyDetection } from './adapters/codebuddy/adapter.ts';
+import { detectPi, type PiAdapterOptions, type PiDetection } from './adapters/pi/adapter.ts';
 import type { AcpAdapterOptions } from './adapters/acp/adapter.ts';
 import { redactText } from './redact.ts';
 
@@ -35,6 +36,7 @@ export interface DetectedRuntimes {
   kimi: Detected<KimiAdapterOptions> & { detection: KimiDetection | null };
   copilot: Detected<CopilotAdapterOptions> & { detection: CopilotDetection | null };
   codebuddy: Detected<AcpAdapterOptions> & { detection: CodeBuddyDetection | null };
+  pi: Detected<PiAdapterOptions> & { detection: PiDetection | null };
 }
 
 export interface DetectOptions {
@@ -55,6 +57,8 @@ export interface DetectOptions {
   /** Absent = true. */
   copilot?: boolean;
   codebuddy?: boolean;
+  /** Absent = true. */
+  pi?: boolean;
   codexProtocolLog?: string;
   claudeProtocolLog?: string;
   antigravityProtocolLog?: string;
@@ -65,6 +69,7 @@ export interface DetectOptions {
   kimiProtocolLog?: string;
   copilotProtocolLog?: string;
   codebuddyProtocolLog?: string;
+  piProtocolLog?: string;
 }
 
 const notice = (x: Localized): NoticeText => (typeof x === 'string' ? L(x, x) : x);
@@ -90,7 +95,7 @@ async function isolated<T>(name: string, detect: () => Promise<T>): Promise<T> {
 
 export async function detectRuntimes(o: DetectOptions): Promise<DetectedRuntimes> {
   await widenPath().catch(() => {});
-  const [codex, claude, antigravity, dsh, opencode, cursor, grok, kimi, copilot, codebuddy] = await Promise.all([
+  const [codex, claude, antigravity, dsh, opencode, cursor, grok, kimi, copilot, codebuddy, pi] = await Promise.all([
     o.codex ? isolated('codex', () => detectCodex()) : null,
     o.claude ? isolated('claude', () => detectClaude()) : null,
     o.antigravity !== false ? isolated('agy', () => detectAntigravity()) : null,
@@ -101,6 +106,7 @@ export async function detectRuntimes(o: DetectOptions): Promise<DetectedRuntimes
     o.kimi !== false ? isolated('kimi', () => detectKimi()) : null,
     o.copilot !== false ? isolated('copilot', () => detectCopilot()) : null,
     o.codebuddy !== false ? isolated('codebuddy', () => detectCodeBuddy()) : null,
+    o.pi !== false ? isolated('pi', () => detectPi()) : null,
   ]);
   return {
     codex: !codex
@@ -194,6 +200,14 @@ export async function detectRuntimes(o: DetectOptions): Promise<DetectedRuntimes
         : {
             options: { command: kimi.command, argsPrefix: kimi.argsPrefix, version: kimi.version, problem: null, protocolLog: o.kimiProtocolLog },
             detection: kimi,
+          },
+    pi: !pi
+      ? { missing: L('已用 --no-pi 停用', 'Disabled with --no-pi'), detection: null }
+      : !pi.command || pi.error
+        ? { missing: notice(pi.error ?? L('未找到 pi', 'pi was not found')), detection: pi }
+        : {
+            options: { command: pi.command, argsPrefix: pi.argsPrefix, version: pi.version, problem: pi.problem, protocolLog: o.piProtocolLog },
+            detection: pi,
           },
     codebuddy: !codebuddy
       ? { missing: L('已用 --no-codebuddy 停用', 'Disabled with --no-codebuddy'), detection: null }

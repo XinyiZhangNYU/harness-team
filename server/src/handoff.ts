@@ -43,8 +43,14 @@ export const READ_ONLY_MODES: Partial<Record<RuntimeKind, PermissionMode>> = {
   chat: 'read-only',
 };
 
+/**
+ * Runtimes without a read-only permission mode that run a read-only review turn on their own read tools only
+ * (TurnConfig.readOnlyReview: pi `--tools read,grep,find,ls`).
+ */
+const READ_ONLY_TOOLS_RUNTIMES: ReadonlySet<RuntimeKind> = new Set<RuntimeKind>(['pi']);
+
 export function readOnlyReason(agent: Agent): NoticeText | null {
-  if (READ_ONLY_MODES[agent.runtimeKind]) return null;
+  if (READ_ONLY_MODES[agent.runtimeKind] || READ_ONLY_TOOLS_RUNTIMES.has(agent.runtimeKind)) return null;
   return L('@{handle} 的运行时无法保证只读', 'The runtime of @{handle} cannot guarantee read-only', { handle: agent.handle });
 }
 

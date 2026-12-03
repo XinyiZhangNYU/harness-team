@@ -1,12 +1,12 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type Ref } from 'react';
-import { AVATAR_DEFAULT_KINDS, chatAvatarKey, type AvatarDefaultKey, type BrowserSettings, type BrowserSettingsChange, type BrowserSettingsResponse, type BrowserSettingsUpdate, type RelayDelivery } from '../../../shared/protocol.ts';
+import { AVATAR_DEFAULT_KINDS, chatAvatarKey, type AvatarDefaultKey, type BrowserSettings, type BrowserSettingsChange, type BrowserSettingsResponse, type BrowserSettingsUpdate, type DesktopSettingsResponse, type RelayDelivery } from '../../../shared/protocol.ts';
 import { api, ApiError } from '../api.ts';
 import { remoteHost } from '../remote-host.ts';
 import { VoiceContext } from '../voice-input.ts';
 import { HelpTip } from './HelpTip.tsx';
 import type { NotifyState } from '../attention.ts';
 import { AvatarError, avatarFromFile, initial } from '../avatar.ts';
-import { USER_NAME_MAX, useNoticeText, usePrefs, useT, type Lang, type Theme } from '../i18n.tsx';
+import { USER_NAME_MAX, useLocalized, useNoticeText, usePrefs, useT, type Lang, type Theme } from '../i18n.tsx';
 import { PALETTE_IDS, paletteName, paletteSwatch } from '../themes.ts';
 import { ProviderSettings, useChatProviders, useProviderPage, type ProviderView } from './ChatProviders.tsx';
 import { Dialog } from './Dialog.tsx';
@@ -14,7 +14,7 @@ import { AgentAvatar, RUNTIME_NAME, useAvatarDefault } from './RuntimeBadge.tsx'
 import { WorkflowSettings } from './WorkflowSettings.tsx';
 import { TerminalShellSetting } from './TerminalShellSetting.tsx';
 
-type Section = 'avatars' | 'providers' | 'browser' | 'workflows';
+type Section = 'avatars' | 'providers' | 'browser' | 'desktop' | 'workflows';
 
 const LANGS: { value: Lang; label: string }[] = [
   { value: 'en', label: 'English' },
@@ -71,7 +71,7 @@ export function SettingsDialog(props: {
     );
     return (
       <Dialog
-        title={section === 'avatars' ? t('settings.memberAvatars') : section === 'browser' ? t('settings.browser') : section === 'workflows' ? t('flow.manage') : t('cp.providers')}
+        title={section === 'avatars' ? t('settings.memberAvatars') : section === 'browser' ? t('settings.browser') : section === 'desktop' ? t('settings.desktop') : section === 'workflows' ? t('flow.manage') : t('cp.providers')}
         className="settings-dialog settings-page"
         onClose={props.onClose}
         actions={back}
@@ -81,6 +81,8 @@ export function SettingsDialog(props: {
           <AvatarDefaults />
         ) : section === 'browser' ? (
           <BrowserSettingsPage />
+        ) : section === 'desktop' ? (
+          <DesktopSettingsPage />
         ) : section === 'workflows' ? (
           <WorkflowSettings revision={props.workflowTemplatesRevision} />
         ) : (
@@ -107,6 +109,12 @@ export function SettingsDialog(props: {
         <div className="settings-label">{t('settings.browser')}</div>
         <BrowserEntry buttonRef={(b) => void (openers.current.browser = b)} onOpen={() => setSection('browser')} />
       </section>
+      {!remoteHost() && (
+        <section className="settings-row">
+          <div className="settings-label">{t('settings.desktop')}</div>
+          <DesktopEntry buttonRef={(b) => void (openers.current.desktop = b)} onOpen={() => setSection('desktop')} />
+        </section>
+      )}
       {!remoteHost() && <TerminalShellSetting />}
       <section className="settings-row">
         <div className="settings-label">{t('flow.manage')}</div>
@@ -639,6 +647,104 @@ function BrowserSettingsPage() {
               <li key={a.key}>
                 <span>{a.label}</span>
                 <button type="button" disabled={busy} onClick={() => saveProfile({ removeAlwaysApp: a.key })}>
+                  {t('settings.avatarRemove')}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
+    </>
+  );
+}
+
+function useDesktopSettings() {
+  const [data, setData] = useState<DesktopSettingsResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.desktopSettings().then(
+      (r) => live && setData(r),
+      (e) => live && setError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  return { data, setData, error, setError };
+}
+
+/** Harness Team's desktop control: which Cua Driver members use (or why none). */
+function DesktopEntry(props: { buttonRef: Ref<HTMLButtonElement>; onOpen: () => void }) {
+  const t = useT();
+  const { data } = useDesktopSettings();
+  return (
+    <button type="button" ref={props.buttonRef} className="choice provider-row providers-entry" onClick={props.onOpen}>
+      <span className="choice-main">
+        <span className="choice-title">{data?.driver ? `Cua Driver ${data.driver.version}` : data ? t('settings.desktopNoDriver') : t('settings.desktop')}</span>
+      </span>
+    </button>
+  );
+}
+
+/** The driver, whether foreground steps ask, and the apps allowed for good. */
+function DesktopSettingsPage() {
+  const t = useT();
+  const loc = useLocalized();
+  const { data, setData, error, setError } = useDesktopSettings();
+  const [busy, setBusy] = useState(false);
+  if (!data) return error ? <div className="error-text" role="alert">{error}</div> : null;
+  const run = (p: Promise<DesktopSettingsResponse>) => {
+    setBusy(true);
+    setError(null);
+    p.then(setData, (e) => setError(e instanceof Error ? e.message : String(e))).finally(() => setBusy(false));
+  };
+  const s = data.settings;
+  return (
+    <>
+      <section className="settings-row">
+        <div className="settings-label">Cua Driver</div>
+        <div>
+          {data.driver ? (
+            <div>
+              {data.driver.version} <span className="mono muted">{data.driver.path}</span>
+            </div>
+          ) : (
+            <div className="error-text" role="alert">
+              {loc(data.unavailable)}
+            </div>
+          )}
+          <button type="button" disabled={busy} onClick={() => run(api.desktopSettings(true))}>
+            {t('settings.desktopDetect')}
+          </button>
+        </div>
+      </section>
+      <section className="settings-row">
+        <div className="settings-label">{t('settings.desktopApprovals')}</div>
+        <div>
+          <label className="check">
+            <input type="checkbox" checked={s.allowForeground} disabled={busy} onChange={(e) => run(api.setDesktopSettings({ allowForeground: e.target.checked }))} />
+            {t('settings.desktopForeground')}
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={s.guardFullscreen} disabled={busy} onChange={(e) => run(api.setDesktopSettings({ guardFullscreen: e.target.checked }))} />
+            {t('settings.desktopGuardFullscreen')}
+          </label>
+        </div>
+      </section>
+      {s.alwaysApps.length > 0 && (
+        <section className="settings-row">
+          <div className="settings-label">{t('settings.alwaysApps')}</div>
+          <ul className="settings-list">
+            {s.alwaysApps.map((a) => (
+              <li key={a.key}>
+                <span>{a.label}</span>
+                <button type="button" disabled={busy} onClick={() => run(api.setDesktopSettings({ removeAlwaysApp: a.key }))}>
                   {t('settings.avatarRemove')}
                 </button>
               </li>

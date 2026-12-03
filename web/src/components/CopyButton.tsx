@@ -30,7 +30,7 @@ export async function copyText(text: string): Promise<boolean> {
  * An icon button that copies `text()`; shows a tick for a moment after it worked. `showLabel`: the label is written next to
  * the icon (a text button).
  */
-export function CopyButton({ text, className, label, showLabel }: { text: () => string; className: string; label: 'msg.copyCode' | 'msg.copyReply' | 'share.copy' | 'update.copy'; showLabel?: boolean }) {
+export function CopyButton({ text, className, label, showLabel }: { text: () => string; className: string; label: 'msg.copyCode' | 'msg.copyReply' | 'share.copy' | 'update.copy' | 'project.copyFolder'; showLabel?: boolean }) {
   const { t } = usePrefs();
   const [copied, setCopied] = useState(false);
   useEffect(() => {

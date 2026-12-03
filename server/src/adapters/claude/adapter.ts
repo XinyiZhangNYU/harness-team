@@ -530,6 +530,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
       args.extraDirs ?? [],
     );
     if (args.browserMcp) session.browserMcp = args.browserMcp;
+    if (args.desktopMcp) session.desktopMcp = args.desktopMcp;
     if (args.language) session.language = args.language;
     if (args.reopened) session.initShownForPid = null;
     if (args.billing) session.shownBilling = args.billing;
@@ -832,6 +833,8 @@ class ClaudeSession implements AgentSession {
   readonly teamMcp: TeamMcpConfig | undefined;
   /** Harness Team's browser (Agent.browser), in the same MCP config file; its tools are allowed like Team MCP's. */
   browserMcp: TeamMcpConfig | undefined;
+  /** Harness Team's desktop control (Agent.desktop), likewise. */
+  desktopMcp: TeamMcpConfig | undefined;
   /**
    * Harness Team rules passed with --append-system-prompt on every process start of this session. Claude Code records
    * the system prompt on the conversation's first request and reuses that record on resume.
@@ -896,7 +899,7 @@ class ClaudeSession implements AgentSession {
     const config = { ...this.config };
     const env = nativeClaudeEnv(o.baseEnv ?? process.env);
     this.billing = this.shownBilling();
-    const servers = [this.teamMcp, this.browserMcp].filter((s): s is TeamMcpConfig => !!s);
+    const servers = [this.teamMcp, this.browserMcp, this.desktopMcp].filter((s): s is TeamMcpConfig => !!s);
     const mcpFile = servers.length ? writeTeamMcpConfig(servers) : null;
     const args = [
       ...(o.argsPrefix ?? []),
@@ -918,9 +921,9 @@ class ClaudeSession implements AgentSession {
     }
     const proc = new StreamJsonProcess(o.command, args, { cwd: this.cwd, env, protocolLog: o.protocolLog, killTree: o.killTree }, {
       onMessage: (m) => (this.proc === proc ? this.onMessage(m) : undefined),
-      onExit: (reason) => {
+      onExit: (reason, code) => {
         mcpFile?.remove();
-        if (this.proc === proc) this.turn?.onExit(reason);
+        if (this.proc === proc) this.turn?.onExit(reason, code);
       },
     });
     this.proc = proc;
@@ -1649,9 +1652,9 @@ class ClaudeTurn {
     this.finish(this.usage ? { ...r, usage: this.usage } : r);
   }
 
-  onExit(reason: Localized) {
+  onExit(reason: Localized, code: number | null) {
     if (this.forcing || this.stopping) return; // forceStop / endStoppingBackground report the outcome themselves
-    this.end({ status: 'failed', error: reason });
+    this.end({ status: 'failed', runtimeExited: { code }, error: reason });
   }
 
   /** Set while background agents are stopped and the process closed at the end of the turn; its output is ignored. */

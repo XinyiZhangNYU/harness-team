@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { WINDOWS_TERMINATE_PROCESS } from '../../../../shared/system-end.ts';
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathKey } from '../../path-key.ts';
-import { type CliLaunch, cliFromPath, findCli, olderThan, parseVersion, versionLabel } from '../cli-path.ts';
+import { type CliLaunch, cliFromPath, compareCliVersions, findCli, olderThan, parseVersion, versionLabel } from '../cli-path.ts';
 import {
   type ActivityKind,
   type AgentLanguage,
@@ -28,6 +29,7 @@ import {
   type RuntimeSpeedOption,
   STANDARD_SPEED,
   type FileChange,
+  type MemberQuestion,
   type ContextUsage,
   type PlanUsage,
 } from '../../../../shared/protocol.ts';
@@ -61,12 +63,12 @@ import {
   REQUEST_INTERRUPTED,
   unsupportedDecision,
 } from '../types.ts';
-import { JsonRpcProcess, type RpcId, RpcError } from './rpc.ts';
+import { JsonRpcProcess, type RpcId, RpcError, RpcProcessExit } from './rpc.ts';
 import { codexContextUsage, codexPlanUsage, meteredPlanUsage } from '../../plan-usage.ts';
 import { choiceTexts, elicitationContent, fieldsFromSchema } from '../forms.ts';
 import { type ChildProcessTracker, descendantsOf, processInfo, type ProcessInfo } from '../../child-processes.ts';
 import { defaultKillTree } from '../claude/process.ts';
-import { blockedInstalls, compareVersions, configPackages, inFolder, newestPackage, readDeploymentLog } from './desktop-update.ts';
+import { type AppPackage, blockedInstalls, compareVersions, configPackages, inFolder, installedAppPackages, newestPackage, packageOfPath, packagedCodexClis, readDeploymentLog } from './desktop-update.ts';
 
 /**
  * Codex runtime through the official `codex app-server` (stdio JSON-RPC, protocol v2).
@@ -125,7 +127,15 @@ export interface CodexAdapterOptions {
    * Windows: watches for an update of the Codex app that Windows could not install because Harness Team's Codex process
    * uses the old version (CodexDesktopUpdate). `codexHome`: Codex's folder with config.toml.
    */
-  desktopUpdates?: { codexHome: string; readLog?: () => Promise<string>; checkEveryMs?: number } | null;
+  desktopUpdates?: {
+    codexHome: string;
+    readLog?: () => Promise<string>;
+    checkEveryMs?: number;
+    /** Tests only: the Codex app packages Windows has installed (installedAppPackages). */
+    installed?: () => Promise<AppPackage[]>;
+    /** Tests only: a CLI's `--version` line. */
+    probe?: (command: string) => Promise<string>;
+  } | null;
   /**
    * Where a release the user asked for is kept while messages wait for the app's update, so a restart of Harness Team
    * keeps them waiting (no Codex is started until the app was updated or the user chose Keep using).
@@ -185,7 +195,9 @@ const EXCLUDE_TURNS_SINCE = '0.151.0';
 
 /** Finds the official Codex CLI binary without touching its credentials (`login status` is Codex's own check). */
 export async function detectCodex(env: NodeJS.ProcessEnv = process.env): Promise<CodexDetection> {
-  const found = findCodexBinary(env);
+  // The Codex app's own CLI in its package: a newer app does not always refresh its CLI folder (#20741).
+  const packaged = process.platform === 'win32' && !env.HT_CODEX_PATH ? await packagedCodexClis().catch(() => []) : [];
+  const found = await findCodexBinary(env, packaged);
   if (!found) {
     return {
       command: null,
@@ -200,7 +212,7 @@ export async function detectCodex(env: NodeJS.ProcessEnv = process.env): Promise
   const base = { command: found.command, argsPrefix: found.argsPrefix };
   let version: string;
   try {
-    version = versionLine(await run(found.command, [...found.argsPrefix, '--version'], env));
+    version = found.version ?? versionLine(await run(found.command, [...found.argsPrefix, '--version'], env));
   } catch (e) {
     return { ...base, version: null, loginStatus: null, loggedIn: false, error: L('无法运行 codex：{error}', 'Could not run codex: {error}', { error: firstLine(e) }) };
   }
@@ -252,14 +264,58 @@ function firstLine(e: unknown): string {
   return (e as Error).message.split('\n')[0] ?? 'error';
 }
 
-function findCodexBinary(env: NodeJS.ProcessEnv): CliLaunch | null {
+async function findCodexBinary(env: NodeJS.ProcessEnv, packaged: string[] = []): Promise<(CliLaunch & { version?: string }) | null> {
   if (env.HT_CODEX_PATH) return cliFromPath(env.HT_CODEX_PATH, env);
   const onPath = findCli('codex', env, codexInstallDirs(env));
-  // The copy inside the Codex app's Windows package (on PATH when HT is started from a Codex session) cannot start
-  // sandboxed commands outside that app ("registered Core launch requires an installed app"): the app's own CLI folder
-  // is taken first.
+  // Harness Team started from a Codex session has the package's copy on PATH; started so, that copy could not start
+  // sandboxed commands ("registered Core launch requires an installed app", #3846, 2026-11-20): the app's CLI folder is
+  // taken first, and no package copy (the one on PATH only when there is no folder).
   if (onPath && isPackagedCodex(onPath.path)) return codexFromDesktopApp(env) ?? onPath;
-  return onPath ?? codexFromDesktopApp(env);
+  if (onPath) return onPath;
+  // Otherwise the package's copy runs sandboxed commands outside the app (Codex 0.171, 2026-12-01, #20764): the highest
+  // version of it and the CLI folder's copies that answers is taken.
+  const candidates = desktopCodexCandidates(env, process.platform, packaged);
+  if (candidates.length < 2) return candidates[0] ? { command: candidates[0], argsPrefix: [], path: candidates[0] } : codexFromDesktopApp(env);
+  const best = await highestCodex(candidates, (p) => run(p, ['--version'], env).then(versionLine));
+  // Its --version line was read already: not asked again (the package could be replaced in between, #21162 R07).
+  return best ? { command: best.command, argsPrefix: [], path: best.command, ...(best.version ? { version: best.version } : {}) } : null;
+}
+
+/** The Codex app's CLI copies on Windows (its CLI folder, then `packaged`) that exist, newest file first. */
+function desktopCodexCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, packaged: string[] = []): string[] {
+  if (platform !== 'win32') return [];
+  const root = env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin') : null;
+  const inFolder = root && existsSync(root) ? readdirSync(root).map((d) => join(root, d, 'codex.exe')) : [];
+  const mtime = (p: string) => {
+    try {
+      return statSync(p).mtimeMs;
+    } catch {
+      return -1;
+    }
+  };
+  return [...inFolder, ...packaged]
+    .map((p) => ({ p, at: mtime(p) }))
+    .filter((c) => c.at >= 0)
+    .sort((a, b) => b.at - a.at)
+    .map((c) => c.p);
+}
+
+/**
+ * The candidate whose `--version` is the highest (a file's time is no version: a restored copy can be newer and older,
+ * #21039 T03), pre-releases included (0.171.0-alpha.13.2 after alpha.9, #21162 R04), with that line. One that does not
+ * answer is passed over (T05); none answering: the first, without a version (its error is then shown). Equal versions
+ * keep the given order.
+ */
+export async function highestCodex(candidates: string[], probe: (command: string) => Promise<string>): Promise<{ command: string; version: string | null } | undefined> {
+  const versions = await Promise.all(candidates.map((c) => probe(c).then((v) => (parseVersion(v) ? v : null), () => null)));
+  let best = -1;
+  for (let i = 0; i < candidates.length; i++) {
+    const v = versions[i];
+    if (!v) continue;
+    if (best < 0 || (compareCliVersions(v, versions[best]) ?? 0) > 0) best = i;
+  }
+  if (!candidates.length) return undefined;
+  return best >= 0 ? { command: candidates[best]!, version: versions[best]! } : { command: candidates[0]!, version: null };
 }
 
 /** Where OpenAI's install script puts the CLI on Windows (it updates itself; not on PATH for an app started before). */
@@ -274,12 +330,14 @@ export function isPackagedCodex(path: string | undefined): boolean {
 
 /**
  * The Codex CLI that a desktop app carries, for when none is on PATH: the Codex app on Windows keeps it in a versioned
- * folder (the newest is taken), ChatGPT for Mac inside its bundle. `appDirs` (macOS): where apps are installed.
+ * folder and in its package (`packaged`: those copies; a newer app does not always refresh the folder), the newest
+ * file is taken; ChatGPT for Mac inside its bundle. `appDirs` (macOS): where apps are installed.
  */
 export function codexFromDesktopApp(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
   appDirs: string[] = ['/Applications', join(homedir(), 'Applications')],
+  packaged: string[] = [],
 ): CliLaunch | null {
   if (platform === 'darwin') {
     for (const dir of appDirs) {
@@ -288,17 +346,8 @@ export function codexFromDesktopApp(
     }
     return null;
   }
-  if (platform === 'win32' && env.LOCALAPPDATA) {
-    const root = join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
-    if (existsSync(root)) {
-      const candidates = readdirSync(root)
-        .map((d) => join(root, d, 'codex.exe'))
-        .filter((p) => existsSync(p))
-        .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-      if (candidates[0]) return { command: candidates[0], argsPrefix: [], path: candidates[0] };
-    }
-  }
-  return null;
+  const first = desktopCodexCandidates(env, platform, packaged)[0];
+  return first ? { command: first, argsPrefix: [], path: first } : null;
 }
 
 function run(cmd: string, args: string[], env: NodeJS.ProcessEnv = process.env): Promise<string> {
@@ -326,7 +375,7 @@ const APPROVAL_METHODS = new Set([
 interface ThreadListener {
   onNotification(method: string, params: any): void;
   onServerRequest(id: RpcId, method: string, params: any): boolean;
-  onExit(reason: string): void;
+  onExit(reason: string, code: number | null): void;
 }
 
 /** One running app-server process. */
@@ -342,11 +391,18 @@ class CodexConnection {
   exitReason: string | null = null;
   /** Whether thread/resume may send `excludeTurns` (EXCLUDE_TURNS_SINCE). */
   readonly excludeTurns: boolean;
+  /** The CLI this process runs, and its version (a newer one found meanwhile is used from the next start). */
+  readonly command: string;
+  readonly version: string | null;
+  /** The process ended (closed or gone). */
+  onClosed: (() => void) | null = null;
   /** Threads opened on this process: asked for commands left running in the background before it is released. */
   readonly threads = new Set<string>();
 
   constructor(opts: CodexAdapterOptions) {
     this.excludeTurns = !olderThan(opts.version, EXCLUDE_TURNS_SINCE);
+    this.command = opts.command;
+    this.version = opts.version ?? null;
     const rpc: JsonRpcProcess = new JsonRpcProcess(
       opts.command,
       [...(opts.argsPrefix ?? []), ...(opts.args ?? ['app-server'])],
@@ -366,11 +422,12 @@ class CodexConnection {
           // Nothing is waiting for it: never approve; decline/cancel where the protocol allows, else error.
           respondCancel(rpc, id, method, 'no active Harness Team turn for this request');
         },
-        onExit: (reason) => {
+        onExit: (reason, code) => {
           this.alive = false;
           this.exitReason = reason;
           if (pid) opts.processes?.remove(pid);
-          for (const l of [...this.listeners.values()]) l.onExit(reason);
+          this.onClosed?.();
+          for (const l of [...this.listeners.values()]) l.onExit(reason, code);
         },
       },
       { protocolLog: opts.protocolLog },
@@ -625,6 +682,7 @@ export class CodexAdapter implements RuntimeAdapter {
   /** "from>to" of the update notice the user closed or went on from: not shown again for the same versions. */
   private dismissed: string | null = null;
   private lastDesktopCheck = 0;
+  private lastCliCheck = 0;
   private releasing: Promise<void> | null = null;
   private releaseDetailsPending = false;
   /** What describe() shows changed on its own (the desktop update), or messages held for it may go out again. */
@@ -652,10 +710,10 @@ export class CodexAdapter implements RuntimeAdapter {
       note: problem ? L('不可用：{problem}', 'Not available: {problem}', { problem }) : L(
         '{version} · {login}。沙箱与审批策略沿用你的 Codex 配置；审批人是你，选了「自动审批（auto-review）」权限模式的成员除外（由 Codex 的审核代理决定，结果显示在群聊中）。需要你确认的请求显示在群聊中，只有你在群内点选才会批准。',
         '{version} · {login}. Sandbox and approval policy follow your Codex configuration; the approver is you, except for members set to the Auto-review permission mode (Codex’s reviewer agent decides; its decisions appear in the chat). Requests that need your confirmation appear in the chat and are approved only when you click there.',
-        { version: this.opts.version ?? 'codex', login: this.opts.loginStatus ?? L('登录状态未知', 'login status unknown') },
+        { version: this.runningVersion() ?? 'codex', login: this.opts.loginStatus ?? L('登录状态未知', 'login status unknown') },
       ),
       requiresWorkspace: true,
-      version: this.opts.version ?? null,
+      version: this.runningVersion(),
       billing: problem ? null : (this.opts.billing ?? null),
       desktopUpdate: this.shownDesktopUpdate(),
       capabilities: {
@@ -701,7 +759,8 @@ export class CodexAdapter implements RuntimeAdapter {
           await c.ready;
         } catch (e) {
           await c.close().catch(() => {});
-          if (existsSync(this.opts.command) || !this.opts.redetect) {
+          if (existsSync(this.opts.command) || !this.opts.redetect || (e instanceof RpcProcessExit && e.exitCode === WINDOWS_TERMINATE_PROCESS)) {
+            if (e instanceof RpcProcessExit) throw e;
             throw new NoticeError(L('无法启动 codex app-server：{error}', 'Could not start codex app-server: {error}', { error: (e as Error).message }));
           }
           // The binary vanished between the check and the spawn (self-update in progress): look once more.
@@ -711,6 +770,7 @@ export class CodexAdapter implements RuntimeAdapter {
             await c.ready;
           } catch (e2) {
             await c.close().catch(() => {});
+            if (e2 instanceof RpcProcessExit) throw e2;
             throw new NoticeError(L('无法启动 codex app-server：{error}', 'Could not start codex app-server: {error}', { error: (e2 as Error).message }));
           }
         }
@@ -721,6 +781,10 @@ export class CodexAdapter implements RuntimeAdapter {
           else if (method === 'account/rateLimits/updated') this.planUsageChanged();
         };
         this.conn = c;
+        // When it ends, the version shown is the one the next start uses.
+        c.onClosed = () => {
+          if (c.version !== (this.opts.version ?? null)) this.onStateChange?.();
+        };
         return c;
       })().finally(() => {
         this.starting = null;
@@ -828,31 +892,44 @@ export class CodexAdapter implements RuntimeAdapter {
     await this.checkBilling(conn, args);
     const want = codexMode(args.agent.permissionMode);
     const context = this.contextFor(args.agent.model, args.agent.contextWindow, args.agent.autoCompact);
-    const res = await openThread(conn, cwd, args.resumeNativeSessionId, args.teamMcp, args.instructions, want, want ? 'user' : await this.ownReviewer(cwd), args.browserMcp, context);
+    const res = await openThread(conn, cwd, args.resumeNativeSessionId, args.teamMcp, args.instructions, want, want ? 'user' : await this.ownReviewer(cwd), args.browserMcp, context, args.desktopMcp);
     const s = new CodexSession(this, conn, res.threadId, cwd, res.info, this.opts.interruptTimeoutMs ?? 20_000, args.teamMcp, args.instructions);
     conn.threads.add(res.threadId);
     this.openSessions.add(s);
     this.lastUse = Date.now();
     s.browserMcp = args.browserMcp;
+    s.desktopMcp = args.desktopMcp;
     s.extraDirs = args.extraDirs ?? [];
     s.retiredDirs = args.retiredDirs ?? [];
     if (args.language) s.language = args.language;
     if (args.onContext) s.onContext = args.onContext;
+    if (args.onAdapterState) s.onAdapterState = args.onAdapterState;
     const source = args.resumeNativeSessionId ? RESUME_SOURCE : L('Codex thread/start 响应', 'Codex thread/start response');
     s.current = { model: res.model, effort: res.effort, source };
     s.notePermission(res.sandbox, res.approvalPolicy, want, source, res.reviewer);
-    if (want) s.overridden = true;
-    else if (!args.resumeNativeSessionId) {
+    // What this thread's previous session knew (CodexSession.adapterState): the user's own setting, and whether the
+    // thread was left on another one (a mode, or a read-only review) without being given it back.
+    const saved = args.resumeNativeSessionId ? savedPermission(args.adapterState) : null;
+    if (want) {
+      s.overridden = true;
+      s.baseline = saved?.baseline ?? null;
+    } else if (!args.resumeNativeSessionId) {
       // A new thread opened without an override: what Codex reports is the user's own setting, restored when "follow"
       // is chosen again after a mode.
       s.baseline = { sandbox: res.sandbox, approvalPolicy: res.approvalPolicy };
     } else {
       // A resumed thread keeps the sandbox / approval policy of its last turn, which may be a mode chosen earlier
       // (verified with Codex 0.167). "Follow" means the user's own config.toml; when the thread differs from it, the
-      // next turn sends the user's settings back. When config.toml does not set both, what the thread reports is kept.
+      // next turn sends the user's settings back. When config.toml does not set both, the setting the previous session
+      // knew as the user's goes back the same way; with neither, what the thread reports is kept.
       const own = await this.permissionDefaults(cwd);
-      if (own && !samePermission(own.sandboxPolicy, own.approvalPolicy, res.sandbox, res.approvalPolicy)) {
-        s.baseline = { sandbox: own.sandboxPolicy, approvalPolicy: own.approvalPolicy };
+      const base = own
+        ? { sandbox: own.sandboxPolicy, approvalPolicy: own.approvalPolicy }
+        : saved?.overridden && saved.baseline
+          ? saved.baseline
+          : null;
+      if (base && !samePermission(base.sandbox, base.approvalPolicy, res.sandbox, res.approvalPolicy)) {
+        s.baseline = base;
         s.overridden = true;
       } else s.baseline = { sandbox: res.sandbox, approvalPolicy: res.approvalPolicy };
     }
@@ -1097,6 +1174,11 @@ export class CodexAdapter implements RuntimeAdapter {
 
   // ---- Releasing the shared app-server (Windows: so Codex and the Codex app can update) ----
 
+  /** The version of the CLI the running app-server was started with, else the one the next start uses (#21039 T04). */
+  private runningVersion(): string | null {
+    return this.conn?.alive ? this.conn.version : (this.opts.version ?? null);
+  }
+
   /** Messages to Codex members wait (stay queued) while the old Codex app is being released for its update. */
   held(): boolean {
     return this.desktop?.state === 'releasing' || this.desktop?.state === 'released';
@@ -1151,6 +1233,7 @@ export class CodexAdapter implements RuntimeAdapter {
     this.watching ??= (async () => {
       try {
         await this.checkDesktop(now);
+        await this.checkNewerCli(now);
         if (this.desktop?.state === 'releasing') await this.finishRelease();
         else if (!this.held()) await this.releaseIfIdle(now);
       } finally {
@@ -1158,6 +1241,40 @@ export class CodexAdapter implements RuntimeAdapter {
       }
     })();
     return this.watching;
+  }
+
+  /**
+   * Windows: the Codex app updated while Harness Team runs puts a newer CLI in its package (not always in its CLI folder):
+   * once an hour, when a package copy is newer than the CLI in use, Codex is looked for again. The next app-server start
+   * uses what is found (a running one is kept); the version shown changes at once.
+   */
+  private async checkNewerCli(now: number): Promise<void> {
+    const opt = this.opts.desktopUpdates;
+    if (!opt || !this.opts.redetect || this.held()) return;
+    if (this.lastCliCheck && now - this.lastCliCheck < (opt.checkEveryMs ?? DESKTOP_CHECK_MS)) return;
+    this.lastCliCheck = now;
+    const packaged = await packagedCodexClis(opt.installed ?? installedAppPackages).catch(() => []);
+    const probe = opt.probe ?? ((p: string) => run(p, ['--version']).then(versionLine));
+    let newer = false;
+    for (const p of packaged) {
+      if (this.held()) return;
+      if (p.toLowerCase() === this.opts.command.toLowerCase()) continue;
+      const v = await probe(p).catch(() => null);
+      if (v && (compareCliVersions(this.opts.version, v) ?? 0) < 0) newer = true;
+    }
+    // A release may have started meanwhile: nothing of Codex is started then (#21039 T07).
+    if (!newer || this.held()) return;
+    const found = await this.opts.redetect().catch(() => null);
+    if (this.held() || !found?.command || !found.version || found.problem || !existsSync(found.command)) return;
+    // The same path can have been updated in place, or logged in since: what was found counts, not only its path (R06).
+    // The arguments too: an npm shim runs the same node.exe with its own script (#21279 R06).
+    const same = found.command === this.opts.command && JSON.stringify(found.argsPrefix ?? []) === JSON.stringify(this.opts.argsPrefix ?? []) &&
+      found.version === this.opts.version && !this.opts.problem &&
+      JSON.stringify(found.loginStatus ?? null) === JSON.stringify(this.opts.loginStatus ?? null) && (found.billing ?? null) === (this.opts.billing ?? null);
+    if (same) return;
+    // Found usable: an earlier reason it could not be used no longer holds (T06).
+    this.update({ command: found.command, argsPrefix: found.argsPrefix ?? [], version: found.version, loginStatus: found.loginStatus, billing: found.billing ?? null, problem: null });
+    this.onStateChange?.();
   }
 
   private async releaseIfIdle(now: number): Promise<void> {
@@ -1202,7 +1319,10 @@ export class CodexAdapter implements RuntimeAdapter {
     const pid = c.rpc.pid;
     const below = pid ? await tree.descendants(pid).catch(() => null) : null;
     await c.close().catch(() => {});
-    if (!below) return null;
+    // The app-server itself (it may run from the app's package): counted while its exit was not seen, read when the
+    // count is made, so an exit during the checks below counts (#21162 R08, #21279 R08).
+    const root = () => (c.rpc.running ? 1 : 0);
+    if (!below) return root() || null;
     const running = async () => {
       const now = await tree.probe([...below.keys()]);
       return [...now].filter(([p, info]) => {
@@ -1212,13 +1332,13 @@ export class CodexAdapter implements RuntimeAdapter {
     };
     try {
       let left = await running();
-      if (!left.length) return 0;
+      if (!left.length) return root();
       for (const p of left) tree.kill(p);
       await new Promise((r) => setTimeout(r, RELEASE_SETTLE_MS));
       left = await running();
-      return left.length;
+      return left.length + root();
     } catch {
-      return null;
+      return root() || null;
     }
   }
 
@@ -1237,16 +1357,31 @@ export class CodexAdapter implements RuntimeAdapter {
     const pkgs = configPackages(opt.codexHome);
     if (d?.state === 'released') {
       if (this.releaseDetailsPending) this.releaseDetailsPending = !writeHold(this.opts.holdFile, d);
-      if (pkgs.length && pkgs.every((p) => p.version !== d.from && existsSync(p.root))) await this.endHold(true);
+      // Updated: the version Windows could not install (`to`), or a later one, is in place: config.toml points into it
+      // (the app was opened), or, when it names no app path, Windows has it installed (#21039 T01). Another version
+      // that is merely still there is no update (#21162 R02).
+      const reached = (v: string) => (d.to ? compareVersions(v, d.to) >= 0 : compareVersions(v, d.from) > 0);
+      const moved = pkgs.length
+        ? pkgs.every((p) => reached(p.version) && existsSync(p.root))
+        : (await (opt.installed ?? installedAppPackages)().catch(() => [])).some((p) => reached(p.version) && existsSync(p.root));
+      if (moved && this.desktop === d) await this.endHold(true);
       return;
     }
     if (d?.state === 'releasing') return;
     const gone = pkgs.find((p) => !existsSync(p.root));
-    if (gone) return this.setDesktop({ state: 'stale', from: gone.version, to: null });
-    const from = newestPackage(pkgs);
+    // The package Harness Team's app-server itself runs from (the app's CLI, #21039 T01), else the one config.toml points into.
+    const own = this.conn?.alive ? packageOfPath(this.conn.command) : null;
+    // config.toml points into a removed version: "open the app once". When Harness Team's app-server runs from an
+    // installed package, a blocked update of that package is shown instead, with its release (#21162 R03).
+    const otherwise: CodexDesktopUpdate | null = gone ? { state: 'stale', from: gone.version, to: null } : null;
+    if (gone && !own) return this.setDesktop(otherwise);
+    const from = own ?? newestPackage(pkgs);
     if (!from || !this.conn?.alive) return this.setDesktop(null);
-    if (d?.state === 'stale') this.setDesktop(null);
-    if (this.lastDesktopCheck && now - this.lastDesktopCheck < (opt.checkEveryMs ?? DESKTOP_CHECK_MS)) return;
+    if (d?.state === 'stale' && !gone) this.setDesktop(null);
+    if (this.lastDesktopCheck && now - this.lastDesktopCheck < (opt.checkEveryMs ?? DESKTOP_CHECK_MS)) {
+      if (gone && d?.state !== 'blocked') this.setDesktop(otherwise);
+      return;
+    }
     this.lastDesktopCheck = now;
     const observed = this.desktop;
     const conn = this.conn;
@@ -1257,23 +1392,25 @@ export class CodexAdapter implements RuntimeAdapter {
     } catch {
       if (current()) {
         this.lastDesktopCheck = 0;
-        this.setDesktop(null);
+        this.setDesktop(otherwise);
       }
       return;
     }
     if (!current()) return;
     const to = blockedInstalls(xml).filter((b) => compareVersions(b.version, from.version) > 0).sort((a, b) => compareVersions(b.version, a.version))[0];
-    if (!to || !this.conn?.alive) return this.setDesktop(null);
-    // Only when a program Harness Team's app-server started runs from that version (a thread's computer-use plugin).
-    // When the processes cannot be looked at, nothing is claimed: the next check looks again.
-    const pid = conn.rpc.pid;
-    const below = pid ? await (this.opts.releaseTree?.descendants ?? descendantsOf)(pid).catch(() => null) : null;
-    if (!current()) return;
-    if (!below) {
-      this.lastDesktopCheck = 0;
-      return this.setDesktop(null);
+    if (!to || !this.conn?.alive) return this.setDesktop(otherwise);
+    // Only when Harness Team's app-server runs from that version, or a program it started does (a thread's computer-use
+    // plugin). When the processes cannot be looked at, nothing is claimed: the next check looks again.
+    if (!own) {
+      const pid = conn.rpc.pid;
+      const below = pid ? await (this.opts.releaseTree?.descendants ?? descendantsOf)(pid).catch(() => null) : null;
+      if (!current()) return;
+      if (!below) {
+        this.lastDesktopCheck = 0;
+        return this.setDesktop(null);
+      }
+      if (![...below.values()].some((p) => inFolder(p.exe, from.root))) return this.setDesktop(null);
     }
-    if (![...below.values()].some((p) => inFolder(p.exe, from.root))) return this.setDesktop(null);
     this.setDesktop(this.conn?.alive ? { state: 'blocked', from: from.version, to: to.version } : null);
   }
 
@@ -1397,6 +1534,18 @@ function writeHold(file: string | undefined, hold: CodexDesktopUpdate | null): b
   }
 }
 
+/** Preserve native question boundaries. Unrecognized item data keeps its ordinary text fallback. */
+function memberQuestions(raw: unknown): MemberQuestion[] | undefined {
+  if (!Array.isArray(raw) || !raw.length) return undefined;
+  const questions: MemberQuestion[] = [];
+  for (const q of raw) {
+    if (typeof q?.title !== 'string' || !q.title.trim()) return undefined;
+    if (q.options != null && (!Array.isArray(q.options) || !q.options.every((s: unknown) => typeof s === 'string' && s.trim()))) return undefined;
+    questions.push(q.options?.length ? { title: q.title, options: q.options } : { title: q.title });
+  }
+  return questions;
+}
+
 /** The service tiers model/list offers this account for a model (e.g. "priority" = Fast; "ultrafast" only on the plans
  *  that have it). The standard tier is not listed: it is always available. */
 export function codexSpeeds(tiers: unknown): RuntimeSpeedOption[] {
@@ -1458,7 +1607,7 @@ export const CODEX_THREAD_CONFIG: Record<string, unknown> = {
 // Team terminal and browser calls may wait for a user decision as well as for the operation itself.
 const MCP_TOOL_TIMEOUT_SECONDS = 3_600;
 
-export function codexThreadConfig(team: TeamMcpConfig | undefined, browser?: TeamMcpConfig, context?: CodexContextConfig): Record<string, unknown> {
+export function codexThreadConfig(team: TeamMcpConfig | undefined, browser?: TeamMcpConfig, context?: CodexContextConfig, desktop?: TeamMcpConfig): Record<string, unknown> {
   return {
     config: {
       ...CODEX_THREAD_CONFIG,
@@ -1482,6 +1631,19 @@ export function codexThreadConfig(team: TeamMcpConfig | undefined, browser?: Tea
         ? {
             [`mcp_servers.${browser.serverName}`]: {
               url: browser.url,
+              required: false,
+              startup_timeout_sec: 20,
+              tool_timeout_sec: MCP_TOOL_TIMEOUT_SECONDS,
+              default_tools_approval_mode: 'approve',
+            },
+          }
+        : {}),
+      // Harness Team's desktop control (Agent.desktop) likewise asks in the chat itself (#25802: a Codex CLI without
+      // the desktop app has no computer use of its own).
+      ...(desktop
+        ? {
+            [`mcp_servers.${desktop.serverName}`]: {
+              url: desktop.url,
               required: false,
               startup_timeout_sec: 20,
               tool_timeout_sec: MCP_TOOL_TIMEOUT_SECONDS,
@@ -1586,6 +1748,19 @@ function workspaceWritePolicy(ww: any): Record<string, unknown> {
   };
 }
 
+/** CodexSession.adapterState() as saved with the binding; null when absent or not readable. */
+function savedPermission(state: string | null | undefined): { baseline: { sandbox: unknown; approvalPolicy: unknown } | null; overridden: boolean } | null {
+  if (!state) return null;
+  try {
+    const v = JSON.parse(state);
+    const b = v?.baseline;
+    const baseline = b && typeof b === 'object' && b.sandbox != null && b.approvalPolicy != null ? { sandbox: b.sandbox, approvalPolicy: b.approvalPolicy } : null;
+    return { baseline, overridden: v?.overridden === true };
+  } catch {
+    return null;
+  }
+}
+
 /** SandboxPolicy.type of a reported sandbox (object form, or the SandboxMode string some responses use). */
 /** Same sandbox kind and approval policy (the details of a workspace-write sandbox are not compared). */
 function samePermission(sandboxA: unknown, approvalA: unknown, sandboxB: unknown, approvalB: unknown): boolean {
@@ -1622,7 +1797,8 @@ export function codexPermission(
       ? L('Codex 报告的权限是 {got}，不是所选的 {want}', 'Codex reports the permissions {got}, not the chosen {want}', { got: native, want })
       : null;
   const noSandbox = type === 'dangerFullAccess';
-  const neverAsks = policy === 'never';
+  // Never asking within the read-only sandbox lets nothing write: not flagged (a read-only review turn runs so).
+  const neverAsks = policy === 'never' && type !== 'readOnly';
   const risky =
     noSandbox || neverAsks
       ? L('{a}{b}如不希望这样，请在成员设置中选择一个权限模式。', '{a}{b}If you do not want that, choose a permission mode in the member settings.', {
@@ -1643,6 +1819,7 @@ async function openThread(
   followReviewer: CodexReviewer = 'user',
   browser?: TeamMcpConfig,
   context?: CodexContextConfig,
+  desktop?: TeamMcpConfig,
 ): Promise<{ threadId: string; info: NoticeText[]; model: string | null; effort: string | null; sandbox: unknown; approvalPolicy: unknown; reviewer: string }> {
   let res: any;
   // The approver: the one of the chosen mode (Codex's own reviewer for auto-review, otherwise the user), or for
@@ -1651,7 +1828,7 @@ async function openThread(
   // developerInstructions: the official per-thread option for extra developer instructions (the Harness Team rules).
   // A chosen permission mode is the official sandbox / approvalPolicy thread option; nothing is sent for "follow".
   const extra = {
-    ...codexThreadConfig(team, browser, context),
+    ...codexThreadConfig(team, browser, context, desktop),
     ...(instructions ? { developerInstructions: instructions } : {}),
     ...(perm ? { sandbox: CODEX_MODES[perm].sandbox, approvalPolicy: CODEX_MODES[perm].approvalPolicy } : {}),
   };
@@ -1828,6 +2005,8 @@ class CodexSession implements AgentSession {
   private readonly teamMcp: TeamMcpConfig | undefined;
   /** Harness Team's browser this thread was opened with (Agent.browser); given again on a re-resume. */
   browserMcp: TeamMcpConfig | undefined;
+  /** Harness Team's desktop control this thread was opened with (Agent.desktop); likewise. */
+  desktopMcp: TeamMcpConfig | undefined;
   /** Harness Team rules this thread was opened with; given again when it is re-resumed after an app-server restart. */
   private readonly instructions: string | undefined;
   /** The room's agent language, for the reason sent back with a "no" (OpenSessionArgs.language). */
@@ -1846,6 +2025,8 @@ class CodexSession implements AgentSession {
   baseline: { sandbox: unknown; approvalPolicy: unknown } | null = null;
   /** A permission mode was applied to this thread (opened with one, or sent on turn/start). */
   overridden = false;
+  /** OpenSessionArgs.onAdapterState: saves adapterState() with the binding right away. */
+  onAdapterState: ((nativeSessionId: string, state: string | null) => void) | null = null;
 
   constructor(
     adapter: CodexAdapter,
@@ -1876,6 +2057,13 @@ class CodexSession implements AgentSession {
     if (signal.aborted) return { status: 'interrupted' }; // nothing was sent
     this.running = true;
     this.adapter.noteTurn(1);
+    let beforeSend = true;
+    const beginDispatch = () => {
+      if (signal.aborted) return false;
+      beforeSend = false;
+      input.onDispatch?.();
+      return true;
+    };
     try {
       if (!this.conn.alive) {
         // app-server restarted: resume this exact thread on the new process (never "most recent").
@@ -1883,7 +2071,7 @@ class CodexSession implements AgentSession {
         this.adapter.sessionReopened(this, this.conn);
         const want = codexMode(input.config?.permissionMode);
         const context = this.adapter.contextFor(input.config?.model, input.config?.contextWindow, input.config?.autoCompact);
-        const r = await openThread(this.conn, this.cwd, this.nativeSessionId, this.teamMcp, this.instructions, want, want ? 'user' : await this.adapter.ownReviewer(this.cwd), this.browserMcp, context);
+        const r = await openThread(this.conn, this.cwd, this.nativeSessionId, this.teamMcp, this.instructions, want, want ? 'user' : await this.adapter.ownReviewer(this.cwd), this.browserMcp, context, this.desktopMcp);
         this.current = { model: r.model, effort: r.effort, source: RESUME_SOURCE };
         this.notePermission(r.sandbox, r.approvalPolicy, want, RESUME_SOURCE, r.reviewer);
         if (want) this.overridden = true;
@@ -1892,9 +2080,12 @@ class CodexSession implements AgentSession {
       // A slash command's method takes no model or permission override: a changed setting goes with the next turn.
       // A skill is an ordinary turn with the skill's own input item next to the text.
       const command = input.command && !input.command.skill ? input.command : null;
-      if (command?.name === 'approve') return await this.approveDenied(command.args, sink);
-      if (command?.name === 'reload') return await this.reload(sink);
-      if (command?.name === 'mcp-login') return await this.mcpLogin(command.args.trim(), sink, signal);
+      if (command && ['approve', 'reload', 'mcp-login'].includes(command.name)) {
+        if (!beginDispatch()) return { status: 'interrupted' };
+        if (command.name === 'approve') return await this.approveDenied(command.args, sink);
+        if (command.name === 'reload') return await this.reload(sink);
+        return await this.mcpLogin(command.args.trim(), sink, signal);
+      }
       let skill: { name: string; path: string } | null = null;
       if (input.command?.skill) {
         let path = input.command.skill.path;
@@ -1912,13 +2103,30 @@ class CodexSession implements AgentSession {
           overrides = await turnOverrides(this.adapter, this.cwd, input.config, this.current);
           serviceTier = await turnServiceTier(this.adapter, this.cwd, input.config?.speed ?? null, overrides.model ?? this.current?.model ?? null);
         } catch (e) {
-          return { status: 'failed', error: (e as Error).message };
+          // The catalogue also serves the UI and can report unavailability instead of throwing.
+          throw this.conn.rpc.exitError ?? e;
         }
       }
       if (overrides.note) sink(noticeEvent(overrides.note));
-      const want = codexMode(input.config?.permissionMode);
-      const perm: { approvalPolicy?: unknown; sandboxPolicy?: unknown; approvalsReviewer?: CodexReviewer; note?: NoticeText } = command ? {} : await this.withExtraRoots(await this.permissionOverrides(want));
+      // A read-only review: the read-only sandbox (no network) and nothing asked of anyone; the next turn is back on the
+      // member's own setting (#21558).
+      const strict = !command && input.config?.readOnlyReview === true;
+      const want = strict ? null : codexMode(input.config?.permissionMode);
+      const perm: { approvalPolicy?: unknown; sandboxPolicy?: unknown; approvalsReviewer?: CodexReviewer; note?: NoticeText } = command
+        ? {}
+        : strict
+          ? this.readOnlyReviewPermission()
+          : await this.withExtraRoots(await this.permissionOverrides(want));
       if (perm.note) sink(noticeEvent(perm.note));
+      // Saved before the thread can be on another setting: if Harness Team stops abruptly during this turn, the reopened
+      // thread still gives the member's own setting back (#21957). Not saved, not sent.
+      if (perm.approvalPolicy !== undefined && this.overridden && this.onAdapterState) {
+        try {
+          this.onAdapterState(this.nativeSessionId, this.adapterState());
+        } catch (e) {
+          return { status: 'failed', error: L('无法保存该会话的权限状态，本消息未发送：{error}', 'Could not save this session’s permission state; this message was not sent: {error}', { error: (e as Error).message }) };
+        }
+      }
       const requested = overrides.model || overrides.effort ? { model: overrides.model ?? null, effort: overrides.effort ?? null } : null;
       const turn = new TurnRun(this.conn, this.nativeSessionId, sink, signal, this.interruptTimeoutMs, {
         requested,
@@ -1965,6 +2173,8 @@ class CodexSession implements AgentSession {
         list.splice(MAX_DENIALS);
       };
       this.turn = turn;
+      if (this.conn.rpc.exitError) throw this.conn.rpc.exitError;
+      if (!beginDispatch()) return { status: 'interrupted' };
       const result = await turn.run(input.text, requested, input.attachments ?? [], command, skill);
       const settled = result.nativeSettled;
       if (settled) {
@@ -1976,6 +2186,9 @@ class CodexSession implements AgentSession {
       }
       return result;
     } catch (e) {
+      if (e instanceof RpcProcessExit) return { status: 'failed', error: e.message,
+        runtimeExited: { code: e.exitCode, ...(beforeSend && { beforeSend: true }) } };
+      if (beforeSend && signal.aborted) return { status: 'interrupted' };
       return { status: 'failed', error: (e as Error).message };
     } finally {
       this.turn = null;
@@ -2226,6 +2439,16 @@ class CodexSession implements AgentSession {
     const r = codexReviewer(reviewer);
     if (r) this.reviewer = r;
     this.permission = codexPermission(sandbox ?? this.sandbox, approvalPolicy, want, source, this.reviewer);
+    // Back on the user's own setting (Codex took the turn that sent it back, or reports it): nothing left to restore.
+    // Not before: a turn stopped before it went out has restored nothing.
+    if (!want && this.overridden && this.baseline && samePermission(this.baseline.sandbox, this.baseline.approvalPolicy, sandbox ?? this.sandbox, approvalPolicy)) {
+      this.overridden = false;
+    }
+  }
+
+  /** Kept with the binding: the user's own setting and whether the thread is off it, for when the thread is opened again. */
+  adapterState(): string | null {
+    return this.baseline || this.overridden ? JSON.stringify({ baseline: this.baseline, overridden: this.overridden }) : null;
   }
 
   /**
@@ -2258,6 +2481,12 @@ class CodexSession implements AgentSession {
     return { ...perm, sandboxPolicy: { ...(sandbox as Record<string, unknown>), writableRoots: want } };
   }
 
+  /** A read-only review turn: Codex's read-only sandbox without network, approval policy never (no one is asked). */
+  private readOnlyReviewPermission(): { approvalPolicy: unknown; sandboxPolicy: unknown; approvalsReviewer: CodexReviewer } {
+    this.overridden = true;
+    return { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalsReviewer: 'user' };
+  }
+
   private async permissionOverrides(
     want: CodexPermissionMode | null,
   ): Promise<{ approvalPolicy?: unknown; sandboxPolicy?: unknown; approvalsReviewer?: CodexReviewer; note?: NoticeText }> {
@@ -2286,7 +2515,8 @@ class CodexSession implements AgentSession {
         ),
       };
     }
-    this.overridden = false;
+    // Cleared once Codex takes it (notePermission), so a turn stopped before it went out sends it again next time.
+    this.baseline ??= { sandbox: base.sandboxPolicy, approvalPolicy: base.approvalPolicy };
     // Back to "follow": the approver of the user's own configuration too.
     return { ...base, approvalsReviewer: await this.adapter.ownReviewer(this.cwd) };
   }
@@ -2520,9 +2750,9 @@ class TurnRun {
     const unlisten = this.conn.listen(this.threadId, {
       onNotification: (m, p) => this.onNotification(m, p),
       onServerRequest: (id, m, p) => this.onServerRequest(id, m, p),
-      onExit: (reason) => {
+      onExit: (reason, code) => {
         this.markNativeEnded();
-        this.end({ status: 'failed', error: L('codex app-server 已退出：{reason}', 'codex app-server exited: {reason}', { reason }) });
+        this.end({ status: 'failed', runtimeExited: { code }, error: L('codex app-server 已退出：{reason}', 'codex app-server exited: {reason}', { reason }) });
       },
     });
     const onAbort = () => void this.interrupt();
@@ -2887,7 +3117,8 @@ class TurnRun {
               this.replyTexts.add(String(item.text).trim());
               if (this.reviewText !== null) this.reviewShown = true;
             }
-            this.emit({ type: 'text.done', itemId: item.id, text: String(item.text ?? ''), phase: item.phase ?? null });
+            const questions = item.delivery === 'async' ? memberQuestions(item.questions) : undefined;
+            this.emit({ type: 'text.done', itemId: item.id, text: String(item.text ?? ''), phase: item.phase ?? null, questions });
           }
           return;
         }

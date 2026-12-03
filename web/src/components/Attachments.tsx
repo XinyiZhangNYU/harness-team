@@ -267,7 +267,7 @@ export function DraftStrip({ drafts, onRemove }: { drafts: DraftAttachment[]; on
             )}
             {d.state === 'uploading' && <span className="draft-veil">{t('attach.uploading')}</span>}
             {d.state === 'checking' && <span className="draft-veil">{t('attach.checking')}</span>}
-            <button type="button" className="draft-remove" aria-label={t('attach.remove', { name: d.name })} onClick={() => onRemove(d.key)}>
+            <button type="button" className="draft-remove" disabled={d.state === 'removing'} aria-label={t('attach.remove', { name: d.name })} onClick={() => onRemove(d.key)}>
               <Icon name="x" size={12} />
             </button>
           </li>

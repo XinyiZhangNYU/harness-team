@@ -53,6 +53,7 @@ const MEMBER_NAME: Record<RuntimeDescriptor['kind'], string> = {
   kimi: 'Kimi',
   copilot: 'Copilot',
   codebuddy: 'CodeBuddy',
+  pi: 'pi',
   chat: 'API',
 };
 

@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { chatWriteMode } from './adapters/chat/coding-tools.ts';
+import type { SystemEnd } from '../../shared/system-end.ts';
+import { RpcProcessExit } from './adapters/codex/rpc.ts';
 import type { Terminals } from './terminal/terminals.ts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type {
@@ -11,6 +13,7 @@ import type {
   RelayDelivery,
   QuotaChoice,
   ResumeChoice,
+  ResumeTarget,
   Agent,
   AgentCommands,
   CollabMode,
@@ -96,12 +99,13 @@ import {
   type SteerAnswer,
   type TurnUsage,
 } from './adapters/types.ts';
-import { AttachmentFiles, safeAttachmentName, detectType } from './attachments.ts';
+import { AttachmentFiles, safeAttachmentName, detectType, replacementName } from './attachments.ts';
 import type { EventBus } from './events.ts';
 import { AttachmentBindError, type Store, type StoredAttachment, type WorkflowAttemptRecord, type WorkflowRunRecord } from './store.ts';
-import { BROWSER_MCP_SERVER, TEAM_MCP_SERVER, type FolderPeer, buildEnvelope, buildSteerText, buildTeamInstructions, instructionsVersion, messageText, senderLabel } from './team/envelope.ts';
-import { commonRuntimeCommands, DEFAULT_ROOM_PARALLEL_IN_FOLDER, parseAddressedSlashCommand, ROOM_EXTRA_DIRS_MAX } from '../../shared/protocol.ts';
+import { BROWSER_MCP_SERVER, DESKTOP_MCP_SERVER, TEAM_MCP_SERVER, type FolderPeer, buildEnvelope, buildSteerText, buildTeamInstructions, instructionsVersion, messageText, senderLabel } from './team/envelope.ts';
+import { commandFirstName, commonRuntimeCommands, DEFAULT_ROOM_PARALLEL_IN_FOLDER, parseAddressedSlashCommand, ROOM_EXTRA_DIRS_MAX } from '../../shared/protocol.ts';
 import { projectDirOf } from './workspaces.ts';
+import { rememberProjectFiles } from './historical-files.ts';
 import { redactStrings, redactText, StreamRedactor } from './redact.ts';
 import { workspaceDiff } from './git-diff.ts';
 import { redactLocalized } from './message-copy.ts';
@@ -109,7 +113,7 @@ import { pathKey, pathsOverlap, realPath, relativeInside } from './path-key.ts';
 import { nextRunAfter, normalizeRepeat } from './schedule.ts';
 import { isPlanRuntime } from './plan-usage.ts';
 import { blindReason, buildHandoffPackage, gitSnapshot, type HandoffSource, packageSnapshot, READ_ONLY_MODES, readOnlyReason, sameFolder, turnOutcome } from './handoff.ts';
-import { independentReviewRoles } from '../../shared/protocol.ts';
+import { independentReviewRoles, memberWorkingFolder, usesRoomWorkspace } from '../../shared/protocol.ts';
 import { allSteps, auditLoop, buildStepPackage, builtInTemplates, checkDef, checkDefV2, cleanBrief, cleanVerdict, fillVariables, stepOf, WorkflowDefError } from './workflow.ts';
 
 /** A scheduled run found more than this late (the app was closed, the computer slept) is recorded as missed, not sent. */
@@ -118,6 +122,7 @@ export const SCHEDULE_GRACE_MS = 5 * 60_000;
 const SCHEDULE_PROMPT_MAX = 10_000;
 /** Workflow proposals a member can have waiting for the user in one chat. */
 const WORKFLOW_PROPOSALS_PENDING_MAX = 3;
+const STOPPED_BEFORE_SEND = N('turn.stoppedBeforeSend');
 
 /** An error for the HTTP caller. `notice` (when given) is the same text in both languages; `message` is Chinese. */
 const saidVerdict = (v: WorkflowVerdict['verdict'], lang: AgentLanguage) =>
@@ -170,6 +175,8 @@ interface MemberLane {
   turnFolder: string | null;
   /** Messages the batch being processed handles. */
   turnMessages: string[];
+  /** Only true before Codex's first task request. Waiting for its acknowledgement is already past this point. */
+  codexPreparing?: boolean;
   /** Agents this agent already woke via Team MCP during the current turn (its final reply will not wake them again). */
   pushed: Set<string>;
   /** Set while the agent waits for another agent to release a shared workspace; aborting it cancels the wait. */
@@ -225,7 +232,8 @@ interface WorkspaceLock {
   /** The lane (`agentId:roomId`) holding the folder, and its member. */
   holder: string;
   holderAgent: string;
-  waiters: { lane: string; agentId: string; grant: (ok: boolean) => void }[];
+  /** 'held': the folder is the waiter's now; 'free': it goes on without it (its chat now shares the folder); false: cancelled. */
+  waiters: { lane: string; agentId: string; roomId: string; grant: (got: 'held' | 'free' | false) => void }[];
 }
 
 /** Identity bound to a Team MCP token. Assigned by the Core; never taken from tool arguments. */
@@ -277,6 +285,8 @@ const AGENT_BODY_MAX = 8_000;
 export class Core {
   private readonly onBrowserTurnEnd?: (signal: AbortSignal) => void;
   private readonly onBrowserRoomDeleted?: (roomId: string) => void;
+  /** A member's desktop control was turned off: what it was allowed is forgotten. */
+  private readonly onDesktopOff?: (agentId: string) => void;
   private readonly store: Store;
   private readonly bus: EventBus;
   private readonly registry: AdapterRegistry;
@@ -297,19 +307,21 @@ export class Core {
   private teamBaseUrl: string | null = null;
   /** Where Harness Team's browser is served to runtime members (`.../browser-mcp/`), or null when it is not. */
   private browserBaseUrl: string | null = null;
+  private desktopBaseUrl: string | null = null;
   private readonly teamTokens = new Map<string, TeamIdentity>();
   /** "agent:room" -> the turn running there: questions Harness Team itself asks during it (the browser) go into it. */
-  private readonly turnSinks = new Map<string, { emit: (ev: TurnEvent) => void; signal: AbortSignal; permissionMode: PermissionMode | null }>();
+  private readonly turnSinks = new Map<string, { emit: (ev: TurnEvent) => void; signal: AbortSignal; permissionMode: PermissionMode | null; readOnly: boolean }>();
   /** Request id -> a question Harness Team asked in a running turn (askInTurn), answered by decideApproval. */
   private readonly ownApprovals = new Map<string, { key: string; settle: (d: ApprovalDecision | 'cancelled') => void }>();
   /** Whether a session was opened with Harness Team's browser (Agent.browser at that time). */
   private readonly sessionBrowser = new WeakMap<AgentSession, boolean>();
+  private readonly sessionDesktop = new WeakMap<AgentSession, boolean>();
   /** Codex: the context window / auto-compact threshold a session's thread was opened with (thread config, not per turn). */
   private readonly sessionContext = new WeakMap<AgentSession, string>();
   /** The chat's other project folders a session was opened with (a change reopens it on the same native session). */
   private readonly sessionDirs = new WeakMap<AgentSession, string>();
   /** Told when a member's live handles in a room go away (room null: every room), e.g. to close its browser. */
-  private readonly releaseListeners = new Set<(agentId: string | null, roomId: string | null) => void | Promise<void>>();
+  private readonly releaseListeners = new Set<(agentId: string | null, roomId: string | null, why?: 'browser') => void | Promise<void>>();
   /** What release listeners are still closing (a member's browser): its profile is deleted once they are done. */
   private readonly releasing = new Set<Promise<void>>();
   private readonly teamTokenByKey = new Map<string, string>();
@@ -335,9 +347,8 @@ export class Core {
   private readonly modeReports = new Map<string, { at: number; modes: PermissionModeAvailability[] }>();
   /** Agents whose saved model/effort has not been applied to a live session yet (applies at the next turn start). */
   private readonly configPending = new Set<string>();
-  /** agentId -> skills its runtime last reported for its workspace (for `@handle /skill`; this server run only). */
-  /** The last skill list each member's runtime returned (the adapters cache it; this is only for recognising messages). */
-  private readonly skills = new Map<string, { at: number; workspace: string; value: SkillInfo[]; error: Localized | null; warning: Localized | null }>();
+  /** Last verified skills per member and working folder, for recognising slash commands in this server run. */
+  private readonly skills = new Map<string, SkillInfo[]>();
   /** When listing a member's skills last failed. */
   private readonly skillFailures = new Map<string, number>();
   private started = false;
@@ -357,6 +368,7 @@ export class Core {
 
   /** Directories no agent workspace may contain or sit inside (the data directory: token, database, backups). */
   private readonly protectedDirs: string[];
+  private readonly managedWorkspacesDir?: string;
   /** Where attached files are kept (`<dataDir>/attachments`). null = attachments are not available. */
   private readonly files: AttachmentFiles | null;
   /** The chat members' providers and models (null = chat members are not available). */
@@ -372,6 +384,7 @@ export class Core {
     registry: AdapterRegistry,
     opts: {
       protectedDirs?: string[];
+      managedWorkspacesDir?: string;
       attachmentsDir?: string;
       browserDir?: string;
       chatModels?: ChatModelResolver;
@@ -382,9 +395,11 @@ export class Core {
       relayDelivery?: () => RelayDelivery;
       onBrowserTurnEnd?: (signal: AbortSignal) => void;
       onBrowserRoomDeleted?: (roomId: string) => void;
+      onDesktopOff?: (agentId: string) => void;
     } = {},
   ) {
     this.onBrowserTurnEnd = opts.onBrowserTurnEnd;
+    this.onDesktopOff = opts.onDesktopOff;
     this.onBrowserRoomDeleted = opts.onBrowserRoomDeleted;
     this.busyRetryMs = opts.busyRetryMs ?? BUSY_RETRY_MS;
     this.browserDir = opts.browserDir ?? null;
@@ -396,6 +411,7 @@ export class Core {
     this.bus = bus;
     this.registry = registry;
     this.protectedDirs = (opts.protectedDirs ?? []).map((d) => resolve(d));
+    this.managedWorkspacesDir = opts.managedWorkspacesDir && resolve(opts.managedWorkspacesDir);
     this.files = opts.attachmentsDir ? new AttachmentFiles(opts.attachmentsDir) : null;
     if (this.files) for (const a of store.redactedAttachments()) this.files.reconcileName(a);
     for (const d of registry.describeAll()) this.detectedBilling.set(d.kind, d.billing ?? null);
@@ -410,18 +426,57 @@ export class Core {
    */
   private ownBilling(a: Agent): RuntimeBilling | null {
     const adapter = this.registry.get(a.runtimeKind);
-    const detected = adapter?.describe().billing ?? null;
-    if (!detected) return null;
+    const d = adapter?.describe();
+    if (!d?.available) return null;
+    const detected = d.billing ?? null;
+    if (!detected) {
+      if (!adapter?.modelBilling) return null;
+      // Billed per model by logins the user can change (pi: how each provider is signed in): what this member was last
+      // told, else the chosen model's. What another member or a model list read meanwhile is not shown on this one.
+      return a.billingSeen ?? (a.model ? adapter.modelBilling(a.model) : null);
+    }
     // A chosen model whose id tells how it is billed (Kimi: the provider) is shown so at once.
     return (a.model ? adapter?.modelBilling?.(a.model) : null) ?? a.billingSeen ?? detected;
   }
 
+  /**
+   * The member chose a model (or "follow") of a runtime billed per model by logins the user can change (pi): the
+   * billing the folder's model list showed for it (for the default model on "follow") is what this member was told,
+   * until a turn finds otherwise. The list is the one the choice was checked against (cached per folder), not another
+   * folder's read meanwhile (#23562, #23646). True when it changed.
+   */
+  private async noteChosenBilling(agentId: string, cwd: string | null, shown: RuntimeBilling | null): Promise<boolean> {
+    const a = this.store.getAgent(agentId);
+    const adapter = a ? this.registry.get(a.runtimeKind) : undefined;
+    if (!a || !adapter?.modelBilling || adapter.describe().billing) return false;
+    // What the form showed when the user chose (#23714); a client that sends none: the folder's list.
+    if (shown) return this.store.setAgentBillingSeen(agentId, shown);
+    const cat = await this.modelCatalog(a.runtimeKind, { cwd });
+    const id = a.model ?? cat.nativeDefault?.model ?? null;
+    const b = (id ? cat.models.find((m) => m.id === id)?.billing : null) ?? (a.model ? adapter.modelBilling(a.model) : null);
+    return !!b && this.store.setAgentBillingSeen(agentId, b);
+  }
+
   /** The runtime reported how a member's own login is billed: kept, and shown on the member when it changed. */
   private noteBilling(agentId: string, billing: RuntimeBilling) {
+    // From a turn on settings the user replaced since (they apply from the next turn): not what this member is told now.
+    if (this.configPending.has(agentId)) return;
     if (this.store.setAgentBillingSeen(agentId, billing)) this.publishAgent(agentId);
   }
 
+  /** Billing each running turn confirmed (member:room), for its own replies: later settings do not relabel them. */
+  private readonly turnBilling = new Map<string, RuntimeBilling>();
+  /** Counts each member's settings changes; the count each batch (member:room) was dispatched on. */
+  private readonly configEpoch = new Map<string, number>();
+  private readonly turnEpoch = new Map<string, number>();
+
   // ---- attachments (local user only; images for now) ----
+
+  private requireAttachmentSpace(roomId: string, size: number): void {
+    if (this.store.roomAttachmentBytes(roomId) + size > ATTACHMENT_LIMITS.roomBytes) {
+      throw new CoreError(413, 'this room has reached its attachment storage limit');
+    }
+  }
 
   /**
    * Stores a file the local user is about to send. The type is decided from the bytes, never from the client; for
@@ -434,9 +489,7 @@ export class Core {
     const { kind, mime } = detectType(bytes, rawName);
     const max = kind === 'image' ? ATTACHMENT_LIMITS.imageBytes : ATTACHMENT_LIMITS.fileBytes;
     if (bytes.length > max) throw new CoreError(413, `${kind === 'image' ? 'image' : 'file'} too large (max ${max / 1024 / 1024} MB)`);
-    if (this.store.roomAttachmentBytes(roomId) + bytes.length > ATTACHMENT_LIMITS.roomBytes) {
-      throw new CoreError(413, 'this room has reached its attachment storage limit');
-    }
+    this.requireAttachmentSpace(roomId, bytes.length);
     const id = randomUUID();
     const { name, redacted } = safeAttachmentName(rawName, mime, id);
     this.files.write(roomId, id, name, bytes);
@@ -451,11 +504,38 @@ export class Core {
   }
 
   /** Removes an attachment the user took back before sending. Sent attachments stay with their message. */
-  deleteAttachment(id: string): void {
+  deleteAttachment(id: string, unboundSince?: string | null): void {
     const a = this.store.getAttachment(id);
     if (!a) throw new CoreError(404, 'attachment not found');
     if (a.messageId !== null) throw new CoreError(409, 'attachment already sent');
-    if (this.store.deleteUnboundAttachment(id)) this.files?.remove(a.roomId, a.id);
+    if (unboundSince !== undefined && unboundSince !== a.createdAt) throw new CoreError(409, 'attachment now belongs to another draft');
+    if (this.store.deleteUnboundAttachment(id, a.createdAt)) this.files?.remove(a.roomId, a.id);
+  }
+
+  /** Another revision already sent this file. Its message keeps its own bytes and binding. */
+  private copySubmittedFile(file: StoredAttachment): string {
+    if (!this.files) throw new CoreError(503, 'attachments are not available');
+    this.requireAttachmentSpace(file.roomId, file.size);
+    let bytes: Buffer;
+    try {
+      const path = this.files.pathFor(file.roomId, file.id, file.name);
+      const stat = lstatSync(path);
+      if (!stat.isFile() || stat.size !== file.size) throw new Error();
+      bytes = readFileSync(path);
+      if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error();
+    } catch {
+      throw new CoreError(409, L('原附件已变化或无法读取，请重新添加文件', 'The original attachment changed or could not be read. Attach the file again.'));
+    }
+    const id = randomUUID();
+    const name = file.nameRedacted ? replacementName(file.mime, id) : file.name;
+    this.store.insertAttachment({ ...file, id, name });
+    try {
+      this.files.write(file.roomId, id, name, bytes);
+      return id;
+    } catch (err) {
+      this.deleteAttachment(id);
+      throw err;
+    }
   }
 
   /** The stored file of an attachment (for the local user's client only). */
@@ -529,7 +609,7 @@ export class Core {
   }
 
   /** Call once at startup, before serving requests. Does not dispatch anything yet (see `start`). */
-  recover(): void {
+  recover(systemEnds: SystemEnd[] = []): void {
     const res = this.store.recoverAfterRestart();
     const notified = new Set<string>();
     // A member runs one turn at a time in a chat, so it gets one "continue" there, however many messages that turn took.
@@ -555,7 +635,7 @@ export class Core {
         senderKind: 'system',
         senderId: 'system',
         body: zhText(unknown),
-        meta: { type: 'notice', notice: unknown, ...(agentIds.length ? { resume: { agentIds, state: 'pending' as const } } : {}) },
+        meta: { type: 'notice', notice: unknown, ...(agentIds.length ? { resume: { agentIds, state: 'pending' as const, targets: this.recoveryTargets(list) } } : {}) },
         status: 'complete',
         replyTo: messageId,
       });
@@ -579,13 +659,14 @@ export class Core {
           type: 'notice',
           notice: CUT_OFF_NOTICE,
           ...(m.senderKind === 'agent' && this.store.getAgent(m.senderId) && !this.workflowStepBehind(m.replyTo) && resumeOnce(m.roomId, [m.senderId]).length
-            ? { resume: { agentIds: [m.senderId], state: 'pending' as const } }
+            ? { resume: { agentIds: [m.senderId], state: 'pending' as const, targets: this.recoveryTargets(this.store.messageDeliveries(key)) } }
             : {}),
         },
         status: 'complete',
         replyTo: m.id,
       });
     }
+    for (const end of systemEnds) this.recoverSystemEnd(end, resumable);
     for (const d of res.requeue) this.lane(d.agentId, d.roomId).queue.push(d);
     // Handoffs waiting for a source turn the app stopped during: whether it changed files is unknown, so the user decides.
     for (const m of this.store.heldHandoffs()) {
@@ -601,9 +682,10 @@ export class Core {
    * Starts dispatching (persistent queue resumes here). `teamBaseUrl` is where Team MCP is served, e.g.
    * `http://127.0.0.1:4317/team-mcp/`; null disables Team MCP for new sessions.
    */
-  start(teamBaseUrl: string | null, browserBaseUrl: string | null = null): void {
+  start(teamBaseUrl: string | null, browserBaseUrl: string | null = null, desktopBaseUrl: string | null = null): void {
     this.teamBaseUrl = teamBaseUrl;
     this.browserBaseUrl = browserBaseUrl;
+    this.desktopBaseUrl = desktopBaseUrl;
     this.started = true;
     if (this.files && !this.sweepTimer) {
       // Attachments uploaded but never sent: once now, then hourly.
@@ -825,9 +907,49 @@ export class Core {
 
   /** The member as it works in this room: in the room's own folder for it when one is set (Room.memberWorkspaces). */
   private inRoom<T extends Agent | undefined>(agent: T, roomId: string): T {
-    if (!agent?.workspace) return agent;
-    const ws = this.store.memberWorkspace(roomId, agent.id);
-    return ws ? { ...agent, workspace: ws } : agent;
+    if (!agent) return agent;
+    let ws = this.store.memberWorkspace(roomId, agent.id);
+    if (!ws && !agent.workspace && usesRoomWorkspace(agent.runtimeKind)) {
+      const room = this.store.getRoom(roomId);
+      ws = room?.projectDir ?? room?.managedWorkspace ?? null;
+    }
+    return ws && ws !== agent.workspace ? { ...agent, workspace: ws } : agent;
+  }
+
+  private validManagedPath(room: Room, dir: string): boolean {
+    const root = this.managedWorkspacesDir;
+    return !!root && dirname(dir) === root && basename(dir) === room.id && !this.overlapsDataDir(dir) &&
+      !lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink() && !lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink();
+  }
+
+  /** A managed folder is also a root for opening file links, including its old files after a project switch. */
+  managedFileRoot(room: Room): string | null {
+    const dir = room.managedWorkspace;
+    try { return dir && this.validManagedPath(room, dir) ? dir : null; } catch { return null; }
+  }
+
+  /** Only first use may create this directory. A missing previously used folder should be reported to its owner. */
+  private prepareManagedWorkspace(room: Room): string {
+    if (!this.managedWorkspacesDir) throw new Error('No chat workspace directory configured');
+    const dir = room.managedWorkspace ?? join(this.managedWorkspacesDir, room.id);
+    if (!this.validManagedPath(room, dir)) {
+      throw new CoreError(400, L('群工作目录路径无效，请选择项目目录。', 'Invalid chat workspace path. Choose a project folder.'));
+    }
+    if (!room.managedWorkspace) mkdirSync(dir, { recursive: true });
+    this.checkWorkspace(dir);
+    return dir;
+  }
+
+  private ensureManagedWorkspace(room: Room): string {
+    const dir = this.prepareManagedWorkspace(room);
+    if (!room.managedWorkspace) this.bus.publish({ type: 'room.updated', room: this.store.recordManagedWorkspace(room.id, dir) });
+    return dir;
+  }
+
+  private workingMember(member: Agent, room: Room): Agent {
+    const assigned = room.memberWorkspaces[member.id] ?? member.workspace;
+    if (assigned || !usesRoomWorkspace(member.runtimeKind)) return assigned ? { ...member, workspace: assigned } : member;
+    return { ...member, workspace: room.projectDir ? this.checkWorkspace(room.projectDir) : this.ensureManagedWorkspace(room) };
   }
 
   private overlapsDataDir(p: string): string | null {
@@ -883,8 +1005,8 @@ export class Core {
    * Rename, pause/resume automatic agent-to-agent delivery, change the hop limit, or the sidebar placement (project
    * group, pinned, archived — display only).
    */
-  updateRoom(roomId: string, input: RoomPatch): Room {
-    const cur = this.store.getRoom(roomId);
+  async updateRoom(roomId: string, input: RoomPatch): Promise<Room> {
+    let cur = this.store.getRoom(roomId);
     if (!cur) throw new CoreError(404, 'room not found');
     const patch: RoomPatch = { ...input };
     if (patch.name !== undefined) {
@@ -918,8 +1040,43 @@ export class Core {
         throw new CoreError(400, `autoHopLimit must be an integer 0-${MAX_HOP_LIMIT}`);
       }
     }
-    const room = this.store.updateRoom(roomId, patch);
+    const previousDefault = cur.projectDir ?? cur.managedWorkspace;
+    const nextDefault = main ?? cur.managedWorkspace;
+    const followers = (room: Room) => this.store.listMembers(room.id).filter(a => usesRoomWorkspace(a.runtimeKind) && !a.workspace && !room.memberWorkspaces[a.id]);
+    const changedFolder = previousDefault !== nextDefault && !(previousDefault && nextDefault && sameFolder(previousDefault, nextDefault))
+      ? followers(cur)
+      : [];
+    for (const a of changedFolder) this.assertFolderIdle(roomId, a);
+    const configured = changedFolder.filter(needsFolderValidation);
+    let prepared: string | null = null;
+    if (configured.length) {
+      if (!nextDefault && configured.some(needsFolderModelProbe)) prepared = this.prepareManagedWorkspace(cur);
+      const cwd = nextDefault ?? prepared;
+      const originalPath = cwd && pathKey(cwd);
+      for (const member of configured) await this.validateMemberFolder(member, cwd);
+      const latest = this.store.getRoom(roomId);
+      if (!latest) throw new CoreError(404, 'room not found');
+      if (latest.projectDir !== cur.projectDir || JSON.stringify(latest.extraDirs) !== JSON.stringify(cur.extraDirs) ||
+          folderConfigSnapshot(followers(latest)) !== folderConfigSnapshot(changedFolder) || (cwd && pathKey(this.checkWorkspace(cwd)) !== originalPath)) {
+        throw new CoreError(409, N('err.folderSettingsChanged'));
+      }
+      for (const a of changedFolder) this.assertFolderIdle(roomId, a);
+      cur = latest;
+    }
+    const room = this.store.transaction(() => {
+      if (prepared && !cur.managedWorkspace) this.store.recordManagedWorkspace(roomId, prepared);
+      if (cur.projectDir && (patch.projectDir !== undefined || patch.extraDirs !== undefined)) {
+        const kept = new Set((main ? [main, ...(patch.extraDirs ?? cur.extraDirs)] : []).map(pathKey));
+        const retired = [cur.projectDir, ...cur.extraDirs].filter(dir => !kept.has(pathKey(dir)) && !this.overlapsDataDir(dir));
+        rememberProjectFiles(this.store, roomId, retired);
+      }
+      const updated = this.store.updateRoom(roomId, patch);
+      for (const a of changedFolder) this.resetFolderSession(a.id, roomId);
+      return updated;
+    });
     this.bus.publish({ type: 'room.updated', room });
+    // Members may now share a folder in this chat: those of its members waiting for one go on at once (#21644).
+    if (!cur.parallelInFolder && room.parallelInFolder) this.freeFolderWaiters(roomId);
     if (!cur.autoPaused && room.autoPaused) {
       // Pull not-yet-dispatched agent-to-agent deliveries of this room out of the queues.
       let held = 0;
@@ -1000,6 +1157,7 @@ export class Core {
    * The handle is allocated and inserted synchronously (no await in between), so concurrent requests cannot collide.
    */
   async createAgent(input: {
+    roomId?: string;
     handle?: string | null;
     displayName: string;
     runtimeKind: RuntimeKind;
@@ -1007,6 +1165,7 @@ export class Core {
     worktree?: boolean;
     model?: string | null;
     effort?: string | null;
+    billingShown?: RuntimeBilling | null;
     speed?: string | null;
     contextWindow?: number | null;
     autoCompact?: number | null;
@@ -1018,6 +1177,7 @@ export class Core {
     language?: AgentLanguage | null;
     chrome?: boolean;
     browser?: boolean;
+    desktop?: boolean;
     providerId?: string | null;
     chat?: ChatMemberSettings;
   }): Promise<AgentWithStatus> {
@@ -1041,8 +1201,9 @@ export class Core {
     const desc = adapter?.describe();
     if (!adapter || !desc?.available) throw new CoreError(400, runtimeUnavailable(desc?.label ?? input.runtimeKind, desc?.note));
     if (input.browser !== undefined && (isChat || !desc.capabilities.teamMcp)) throw browserRefused(desc.label);
+    if (input.desktop !== undefined && !desktopRuntime(input.runtimeKind, desc.capabilities.teamMcp)) throw desktopRefused(desc.label);
     let workspace: string | undefined;
-    if (desc.requiresWorkspace || input.workspace?.trim()) {
+    if (input.workspace?.trim()) {
       const ws = unquotePath(input.workspace ?? '');
       if (!ws) throw new CoreError(400, L('{runtime} 成员需要工作目录', '{runtime} members need a working folder', { runtime: desc.label }));
       workspace = this.checkWorkspace(ws);
@@ -1053,11 +1214,21 @@ export class Core {
     const speedIn = normalizeOption(input.speed);
     // API members: standard is no faster tier, stored as null (nothing is sent).
     const speed = isChat && speedIn === STANDARD_SPEED ? null : speedIn;
+    const room = input.roomId ? this.store.getRoom(input.roomId) : undefined;
+    if (input.roomId && !room) throw new CoreError(404, 'room not found');
+    const needsModelProbe = !!(model || effort || (speed && speed !== STANDARD_SPEED));
+    const configDir = workspace ?? (room && usesRoomWorkspace(input.runtimeKind)
+      ? room.projectDir ?? room.managedWorkspace ?? (needsModelProbe ? this.ensureManagedWorkspace(room) : null) : null);
     const ctx = checkContextSettings(input.runtimeKind, desc.label, input.contextWindow, input.autoCompact, input.contextTier, model);
     if (isChat) {
       this.validateChatConfig(input.providerId ?? null, model, effort, speed, ctx);
-    } else await this.validateModelConfig(input.runtimeKind, model, effort, workspace ?? null, speed);
-    await this.checkModeAvailable(input.runtimeKind, permissionMode, workspace ?? null);
+    } else await this.validateModelConfig(input.runtimeKind, model, effort, configDir, speed);
+    await this.checkModeAvailable(input.runtimeKind, permissionMode, configDir);
+    if (room && !workspace && needsModelProbe && usesRoomWorkspace(input.runtimeKind)) {
+      const current = this.store.getRoom(room.id);
+      const dir = current?.projectDir ?? current?.managedWorkspace;
+      if (!configDir || !dir || !sameFolder(dir, configDir)) throw new CoreError(409, N('err.folderChangedDuringSave'));
+    }
 
     // ---- synchronous from here on: allocate the handle, create the worktree, insert ----
     let handle: string;
@@ -1087,6 +1258,7 @@ export class Core {
         language: input.language ?? null,
         ...(input.runtimeKind === 'claude' ? { chrome: input.chrome === true } : {}),
         ...(isChat ? {} : { browser: input.browser === true }),
+        ...(desktopRuntime(input.runtimeKind, desc.capabilities.teamMcp) ? { desktop: input.desktop === true } : {}),
         ...(isChat ? { providerId: input.providerId ?? null, chat: input.chat ?? { ...DEFAULT_CHAT_MEMBER } } : {}),
       });
     } catch (e) {
@@ -1096,6 +1268,7 @@ export class Core {
     }
     // Chosen in the add form, after the same warning; the member is in no room yet, so there is no notice to post.
     if (fullCollab) agent = this.store.setCollabMode(agent.id, 'full', COLLAB_WARNING_VERSION);
+    if (await this.noteChosenBilling(agent.id, configDir, input.billingShown ?? null)) agent = this.store.getAgent(agent.id) ?? agent;
     const withStatus = this.withStatus(agent);
     this.bus.publish({ type: 'agent.created', agent: withStatus });
     return withStatus;
@@ -1138,6 +1311,7 @@ export class Core {
     if (!adapter || !desc?.available) return unavailable('none', runtimeUnavailable(desc?.label ?? runtimeKind));
     if (!adapter.listModels) return unavailable('none', L('{runtime} 不提供模型或 Effort 选择，只能使用默认配置', '{runtime} offers no model or effort choice; only the default configuration can be used', { runtime: desc.label }));
     try {
+      if (opts.cwd) this.checkWorkspace(opts.cwd);
       const cat = await adapter.listModels(opts);
       if (cat.available && cat.permissionModes) this.modeReports.set(`${runtimeKind}|${opts.cwd ?? ''}`, { at: Date.now(), modes: cat.permissionModes });
       return cat;
@@ -1273,9 +1447,12 @@ export class Core {
   async updateAgent(
     agentId: string,
     patch: {
+      roomId?: string;
+      roomWorkspace?: string | null;
       displayName?: string;
       model?: string | null;
       effort?: string | null;
+      billingShown?: RuntimeBilling | null;
       speed?: string | null;
       contextWindow?: number | null;
       autoCompact?: number | null;
@@ -1288,6 +1465,7 @@ export class Core {
       language?: AgentLanguage | null;
       chrome?: boolean;
       browser?: boolean;
+      desktop?: boolean;
       /** Only the settings changed; the others stay as they are. */
       chat?: Partial<ChatMemberSettings>;
     },
@@ -1339,10 +1517,24 @@ export class Core {
     );
     const permissionMode = patch.permissionMode === undefined ? cur.permissionMode : checkPermissionMode(cur.runtimeKind, patch.permissionMode);
     if (permissionMode !== cur.permissionMode) checkPermissionRisk(permissionMode, patch.acknowledgePermissionRisk);
-    if (permissionMode !== cur.permissionMode) await this.checkModeAvailable(cur.runtimeKind, permissionMode, cur.workspace);
     // Like the model: applies from the next turn (Claude Code: the idle process restarts on the same session).
     const contextChanged = contextWindow !== cur.contextWindow || autoCompact !== cur.autoCompact || contextTier !== cur.contextTier;
     const modelChanged = model !== cur.model || effort !== cur.effort || speed !== cur.speed || contextChanged;
+    const room = patch.roomId ? this.store.getRoom(patch.roomId) : undefined;
+    if (patch.roomId && (!room || !this.store.isMember(patch.roomId, agentId))) throw new CoreError(404, 'member not found');
+    const editFolder = patch.roomWorkspace !== undefined;
+    if (editFolder && !room) throw new CoreError(400, 'roomId is required for a room workspace');
+    const chosen = patch.roomWorkspace && unquotePath(patch.roomWorkspace);
+    const checkFolderConfig = editFolder && !!(model || effort || speed || permissionMode);
+    const needsCatalog = modelChanged || permissionMode !== cur.permissionMode || checkFolderConfig;
+    const validationFolder = (r: Room, create: boolean) => {
+      const dir = editFolder ? chosen || cur.workspace || r.projectDir || r.managedWorkspace : memberWorkingFolder(r, cur);
+      if (dir) return this.checkWorkspace(dir);
+      return create && (model || effort || (speed && speed !== STANDARD_SPEED)) ? this.ensureManagedWorkspace(r) : null;
+    };
+    const scoped = room && needsCatalog && usesRoomWorkspace(cur.runtimeKind);
+    const configDir = scoped ? validationFolder(room, true) : cur.workspace;
+    if (permissionMode !== cur.permissionMode || checkFolderConfig) await this.checkModeAvailable(cur.runtimeKind, permissionMode, configDir);
     if (patch.chrome !== undefined && cur.runtimeKind !== 'claude') throw new CoreError(400, L('只有 Claude Code 成员可以启用 Claude in Chrome', 'Only Claude Code members can use Claude in Chrome'));
     // A launch flag, like the model: the idle process is restarted on the same session before the next turn.
     const chromeChanged = patch.chrome !== undefined && patch.chrome !== cur.chrome;
@@ -1351,15 +1543,26 @@ export class Core {
     }
     // The idle session reopens on the same native session with or without the browser before the next turn.
     const browserChanged = patch.browser !== undefined && patch.browser !== cur.browser;
+    if (patch.desktop !== undefined && !desktopRuntime(cur.runtimeKind, !!this.registry.get(cur.runtimeKind)?.describe().capabilities.teamMcp)) {
+      throw desktopRefused(this.registry.get(cur.runtimeKind)?.describe().label ?? cur.runtimeKind);
+    }
+    // Likewise with or without desktop control.
+    const desktopChanged = patch.desktop !== undefined && patch.desktop !== cur.desktop;
     const configChanged = modelChanged || permissionMode !== cur.permissionMode || chromeChanged;
     if (patch.chat !== undefined && cur.runtimeKind !== 'chat') throw new CoreError(400, L('只有 API 成员有这些设置', 'Only API members have these settings'));
-    if (modelChanged) {
+    if (modelChanged || checkFolderConfig) {
       if (cur.runtimeKind === 'chat') {
         this.validateChatConfig(cur.providerId, model, effort, speed, { contextWindow, autoCompact });
-      } else await this.validateModelConfig(cur.runtimeKind, model, effort, cur.workspace, speed);
+      } else await this.validateModelConfig(cur.runtimeKind, model, effort, configDir, speed);
     }
     // Read again for every turn: applies from the member's next request.
     // The settings sent, over the member's (a page sends only those it changed; an older one sends them all).
+    if (scoped) {
+      const current = this.store.getRoom(room.id);
+      if (!current || !this.store.isMember(room.id, agentId)) throw new CoreError(404, 'member not found');
+      const now = validationFolder(current, false);
+      if (now !== configDir && !(now && configDir && sameFolder(now, configDir))) throw new CoreError(409, N('err.folderChangedDuringSave'));
+    }
     const chat = patch.chat === undefined ? undefined : { ...DEFAULT_CHAT_MEMBER, ...(cur.chat ?? {}), ...patch.chat };
     const chatChanged = chat !== undefined && JSON.stringify(chat) !== JSON.stringify(cur.chat);
     const nameChanged = displayName !== undefined && displayName !== cur.displayName;
@@ -1367,8 +1570,8 @@ export class Core {
     const avatarChanged = patch.avatar !== undefined && (patch.avatar || null) !== cur.avatar;
     // Like the room's language, it takes effect from the member's next turn without a new session.
     const languageChanged = patch.language !== undefined && (patch.language ?? null) !== cur.language;
-    if (!configChanged && !nameChanged && !avatarChanged && !collabChanged && !languageChanged && !chatChanged && !browserChanged) return { agent: this.withStatus(cur), applies: 'unchanged' };
-    let agent = this.store.updateAgent(agentId, {
+    if (!configChanged && !nameChanged && !avatarChanged && !collabChanged && !languageChanged && !chatChanged && !browserChanged && !desktopChanged && !editFolder) return { agent: this.withStatus(cur), applies: 'unchanged' };
+    const changes = {
       displayName,
       model,
       effort,
@@ -1381,14 +1584,23 @@ export class Core {
       ...(languageChanged ? { language: patch.language ?? null } : {}),
       ...(chromeChanged ? { chrome: patch.chrome } : {}),
       ...(browserChanged ? { browser: patch.browser } : {}),
+      ...(desktopChanged ? { desktop: patch.desktop } : {}),
       ...(chatChanged ? { chat } : {}),
+    };
+    let agent = this.store.transaction(() => {
+      const updated = this.store.updateAgent(agentId, changes);
+      if (room && patch.roomWorkspace !== undefined) this.applyMemberWorkspace(room.id, agentId, patch.roomWorkspace);
+      return updated;
     });
-    if (browserChanged && !patch.browser) this.release(agentId, null);
+    if (browserChanged && !patch.browser) this.release(agentId, null, 'browser');
+    if (desktopChanged && !patch.desktop) this.onDesktopOff?.(agentId);
+    if (model !== cur.model && (await this.noteChosenBilling(agentId, configDir, patch.billingShown ?? null))) agent = this.store.getAgent(agentId) ?? agent;
     if (collabChanged) agent = this.setCollabMode(agent, patch.collabMode!);
     let applies: UpdateAgentResponse['applies'] = 'now'; // a display name, avatar or language applies at once (language: next turn)
     const running = this.lanesOf(agentId).filter((st) => st.current || st.waiting);
-    if (browserChanged && running.length) applies = 'after_turn';
+    if ((browserChanged || desktopChanged) && running.length) applies = 'after_turn';
     if (configChanged) {
+      this.configEpoch.set(agentId, (this.configEpoch.get(agentId) ?? 0) + 1);
       const busy = running.length > 0;
       applies = busy ? 'after_turn' : 'now';
       const prefix = `${agentId}:`;
@@ -1512,7 +1724,7 @@ export class Core {
     const key = `${id.agentId}:${id.roomId}`;
     const sink = this.turnSinks.get(key);
     if (!sink || sink.signal.aborted) return { refused: 'noTurn' };
-    const roots = [room.projectDir, ...room.extraDirs, this.store.memberWorkspace(id.roomId, id.agentId) ?? agent.workspace].filter((d): d is string => !!d);
+    const roots = [room.projectDir, ...room.extraDirs, memberWorkingFolder(room, agent)].filter((d): d is string => !!d);
     const runs = this.terminalMayRun(agent, key);
     return { agent, roots, lang: this.languageOf(id.agentId, id.roomId), asks: browserApprovalMode(sink.permissionMode) !== 'full', runs, signal: sink.signal };
   }
@@ -1559,12 +1771,13 @@ export class Core {
     return { agent: this.withStatus(agent), sessions };
   }
 
-  addMember(roomId: string, agentId: string, defaultReply = false, inRoomFolder = false, worktree = false): void {
+  async addMember(roomId: string, agentId: string, defaultReply = false, inRoomFolder = false, worktree = false): Promise<void> {
     const room = this.store.getRoom(roomId);
     if (!room) throw new CoreError(404, 'room not found');
     const agent = this.store.getAgent(agentId);
     if (!agent) throw new CoreError(404, 'agent not found');
     if (agent.deletedAt) throw new CoreError(409, L('@{handle} 已删除，不能再加入群聊', '@{handle} was deleted and cannot join chats any more', { handle: agent.handle }));
+    if (this.store.isMember(roomId, agentId)) return;
     // inRoomFolder (an existing member added from the members page): one from another project works in this chat's
     // folder; its own folder inside this project, or its worktree of it, stays its own.
     const ws = agent.workspace;
@@ -1573,17 +1786,45 @@ export class Core {
     const elsewhere = inRoomFolder && !!project && !!dir && pathKey(project) !== pathKey(dir) && relativeInside(dir, project) === null;
     let folder = elsewhere && existsSync(dir!) && statSync(dir!).isDirectory() && !this.overlapsDataDir(dir!) ? dir : null;
     // worktree: in this chat the member works in its own worktree of the folder it would use here (made, or reused).
-    if (worktree && !this.store.isMember(roomId, agentId)) {
-      if (!ws) throw new CoreError(400, L('@{handle} 没有工作目录', '@{handle} has no working folder', { handle: agent.handle }));
-      const base = folder ?? ws;
+    if (worktree) {
+      const base = folder ?? ws ?? (usesRoomWorkspace(agent.runtimeKind) ? dir : null);
+      if (!base) throw new CoreError(400, L('创建 Worktree 需要一个 Git 仓库作为工作目录', 'Creating a worktree needs a Git repository as the working folder'));
       if (!isWorktreePath(base)) {
         const made = createWorktree(base, agent.handle);
-        folder = pathKey(made) === pathKey(resolve(ws)) ? null : made;
+        folder = ws && pathKey(made) === pathKey(ws) ? null : made;
       }
     }
-    if (this.store.addMember(roomId, agentId, defaultReply, folder)) {
+    let prepared: string | null = null;
+    if (needsFolderValidation(agent)) {
+      const base = folder ?? ws ?? dir ?? room.managedWorkspace;
+      if (!base && needsFolderModelProbe(agent)) prepared = this.prepareManagedWorkspace(room);
+      const cwd = base ?? prepared;
+      const originalPath = cwd && pathKey(cwd);
+      await this.validateMemberFolder(agent, cwd);
+      const latestRoom = this.store.getRoom(roomId), latestAgent = this.store.getAgent(agentId);
+      if (!latestRoom || !latestAgent || latestAgent.deletedAt) throw new CoreError(404, 'room or agent no longer available');
+      if (this.store.isMember(roomId, agentId)) return;
+      if (latestRoom.projectDir !== dir || folderConfigSnapshot([latestAgent]) !== folderConfigSnapshot([agent]) ||
+          (cwd && pathKey(this.checkWorkspace(cwd)) !== originalPath)) throw new CoreError(409, N('err.folderSettingsChanged'));
+    }
+    const added = this.store.transaction(() => {
+      if (prepared) this.store.recordManagedWorkspace(roomId, prepared);
+      return this.store.addMember(roomId, agentId, defaultReply, folder);
+    });
+    if (added) {
       this.bus.publish({ type: 'member.added', roomId, agentId });
-      if (defaultReply || folder) this.bus.publish({ type: 'room.updated', room: this.store.getRoom(roomId)! });
+      if (defaultReply || folder || prepared) this.bus.publish({ type: 'room.updated', room: this.store.getRoom(roomId)! });
+    }
+  }
+
+  private async validateMemberFolder(agent: Agent, cwd: string | null): Promise<void> {
+    try {
+      await this.validateModelConfig(agent.runtimeKind, agent.model, agent.effort, cwd, agent.speed ?? null);
+      await this.checkModeAvailable(agent.runtimeKind, agent.permissionMode ?? null, cwd);
+    } catch (err) {
+      if (!(err instanceof CoreError)) throw err;
+      throw new CoreError(err.status, L('@{handle} 在目录 {cwd} 的设置不可用：{reason}', 'Settings for @{handle} are unavailable in {cwd}: {reason}',
+        { handle: agent.handle, cwd: cwd ?? L('群工作目录', 'chat workspace'), reason: errorNotice(err) }));
     }
   }
 
@@ -1629,28 +1870,54 @@ export class Core {
    * in); what is queued for it waits for that turn.
    */
   async setMemberWorkspace(roomId: string, agentId: string, raw: string | null): Promise<Room> {
-    if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
+    await this.updateAgent(agentId, { roomId, roomWorkspace: raw });
+    await this.sessionClosing.get(`${agentId}:${roomId}`);
+    return this.store.getRoom(roomId)!;
+  }
+
+  private applyMemberWorkspace(roomId: string, agentId: string, raw: string | null): Room {
+    const room = this.store.getRoom(roomId);
+    if (!room) throw new CoreError(404, 'room not found');
     const agent = this.store.getAgent(agentId);
     if (!agent || !this.store.isMember(roomId, agentId)) throw new CoreError(404, 'member not found');
-    if (!agent.workspace) throw new CoreError(400, L('@{handle} 没有工作目录', '@{handle} has no working folder', { handle: agent.handle }));
+    if (!agent.workspace && !usesRoomWorkspace(agent.runtimeKind)) throw new CoreError(400, L('@{handle} 没有工作目录', '@{handle} has no working folder', { handle: agent.handle }));
     const input = raw === null ? '' : unquotePath(raw);
-    const ws = input ? this.checkWorkspace(input) : agent.workspace;
-    const next = pathKey(ws) === pathKey(agent.workspace) ? null : ws;
+    const ws = input ? this.checkWorkspace(input) : null;
+    const next = ws && agent.workspace && pathKey(ws) === pathKey(agent.workspace) ? null : ws;
     const cur = this.store.memberWorkspace(roomId, agentId);
     if ((next === null ? null : pathKey(next)) === (cur === null ? null : pathKey(cur))) return this.store.getRoom(roomId)!;
-    if (this.lanes.get(`${agentId}:${roomId}`)?.active) {
+    this.assertFolderIdle(roomId, agent);
+    const before = memberWorkingFolder(room, agent);
+    const updated = this.store.transaction(() => {
+      this.store.setMemberWorkspace(roomId, agentId, next);
+      const after = this.store.getRoom(roomId)!;
+      const folder = memberWorkingFolder(after, agent);
+      if (!(before && folder && sameFolder(before, folder))) this.resetFolderSession(agentId, roomId);
+      return after;
+    });
+    this.bus.publish({ type: 'room.updated', room: updated });
+    const folder = memberWorkingFolder(updated, agent);
+    if (folder) this.systemNotice(roomId, N('member.folder', { handle: agent.handle, path: folder }));
+    return updated;
+  }
+
+  private assertFolderIdle(roomId: string, agent: Agent): void {
+    if (this.lanes.get(`${agent.id}:${roomId}`)?.active) {
       throw new CoreError(
         409,
         L('@{handle} 正在这个群聊中运行或等待工作目录，请等其停止后再改工作目录。', '@{handle} is running or waiting for a working folder in this chat; change its folder once it has stopped.', { handle: agent.handle }),
       );
     }
-    this.store.setMemberWorkspace(roomId, agentId, next);
-    const session = this.resetSession(agentId, roomId);
-    const room = this.store.getRoom(roomId)!;
-    this.bus.publish({ type: 'room.updated', room });
-    this.systemNotice(roomId, N('member.folder', { handle: agent.handle, path: next ?? agent.workspace }));
-    await session?.close().catch(() => {});
-    return room;
+  }
+
+  private resetFolderSession(agentId: string, roomId: string): void {
+    const old = this.resetSession(agentId, roomId);
+    if (!old) return;
+    const key = `${agentId}:${roomId}`;
+    const closing = old.close().catch(() => {}).finally(() => {
+      if (this.sessionClosing.get(key) === closing) this.sessionClosing.delete(key);
+    });
+    this.sessionClosing.set(key, closing);
   }
 
   /**
@@ -1696,8 +1963,9 @@ export class Core {
     if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
     const agent = this.store.getAgent(agentId);
     if (!agent || !this.store.isMember(roomId, agentId)) throw new CoreError(404, 'member not found');
-    if (!agent.workspace) throw new CoreError(400, L('@{handle} 没有工作目录', '@{handle} has no working folder', { handle: agent.handle }));
-    const cur = this.store.memberWorkspace(roomId, agentId) ?? agent.workspace;
+    const room = this.store.getRoom(roomId)!;
+    const cur = memberWorkingFolder(room, agent);
+    if (!cur) throw new CoreError(400, L('@{handle} 没有工作目录', '@{handle} has no working folder', { handle: agent.handle }));
     // On while its worktree folder was deleted by hand: made again.
     const lost = on && isWorktreePath(cur) && !existsSync(cur);
     if (isWorktreePath(cur) === on && !lost) return this.store.getRoom(roomId)!;
@@ -1707,12 +1975,14 @@ export class Core {
         L('@{handle} 正在这个群聊中运行或等待工作目录，请等其停止后再改工作目录。', '@{handle} is running or waiting for a working folder in this chat; change its folder once it has stopped.', { handle: agent.handle }),
       );
     }
-    let target: string;
-    if (on) target = createWorktree(lost ? (isWorktreePath(agent.workspace) ? projectDirOf(cur) : agent.workspace) : cur, agent.handle);
+    let target: string | null;
+    if (on) target = createWorktree(lost ? (agent.workspace && !isWorktreePath(agent.workspace) ? agent.workspace : projectDirOf(cur)) : cur, agent.handle);
     else {
       const repo = projectDirOf(cur);
       const own = agent.workspace;
-      target = !isWorktreePath(own) && (pathKey(resolve(own)) === pathKey(repo) || relativeInside(repo, own) !== null) ? own : repo;
+      const base = own ?? room.projectDir ?? room.managedWorkspace;
+      const followsBase = base && !isWorktreePath(base) && (pathKey(base) === pathKey(repo) || relativeInside(repo, base) !== null);
+      target = followsBase ? own : repo;
     }
     return this.setMemberWorkspace(roomId, agentId, target);
   }
@@ -1823,18 +2093,19 @@ export class Core {
   }
 
   /**
-   * Runs `cb` whenever a member's handles in a room go away (agentId/roomId null: all of them). A promise it returns is
-   * waited for before that member's browser profile is deleted. Returns an unsubscribe.
+   * Runs `cb` whenever a member's handles in a room go away (agentId/roomId null: all of them); `why` 'browser' = only
+   * its browser was turned off. A promise it returns is waited for before that member's browser profile is deleted.
+   * Returns an unsubscribe.
    */
-  onRelease(cb: (agentId: string | null, roomId: string | null) => void | Promise<void>): () => void {
+  onRelease(cb: (agentId: string | null, roomId: string | null, why?: 'browser') => void | Promise<void>): () => void {
     this.releaseListeners.add(cb);
     return () => this.releaseListeners.delete(cb);
   }
 
-  private release(agentId: string | null, roomId: string | null) {
+  private release(agentId: string | null, roomId: string | null, why?: 'browser') {
     for (const cb of this.releaseListeners) {
       try {
-        const closing = cb(agentId, roomId);
+        const closing = cb(agentId, roomId, why);
         if (!closing) continue;
         const tracked: Promise<void> = Promise.resolve(closing)
           .catch(() => {})
@@ -1850,9 +2121,15 @@ export class Core {
    * What `@handle /` offers for one member: Harness Team's built-in commands for its runtime first, then the skills its
    * own runtime reports as installed for its workspace.
    */
-  async agentCommands(agentId: string, refresh = false): Promise<AgentCommands> {
-    const agent = this.store.getAgent(agentId);
+  async agentCommands(agentId: string, refresh = false, roomId?: string | null): Promise<AgentCommands> {
+    let agent = this.store.getAgent(agentId);
     if (!agent || agent.deletedAt) throw new CoreError(404, 'agent not found');
+    if (roomId) {
+      const room = this.store.getRoom(roomId);
+      if (!room || !this.store.isMember(roomId, agentId)) throw new CoreError(404, 'member not found');
+      // Listing skills invokes the native runtime in the same workspace as typing a skill directly.
+      if (this.registry.get(agent.runtimeKind)?.listSkills) agent = this.workingMember(agent, room);
+    }
     const commands = this.registry.get(agent.runtimeKind)?.describe().capabilities.commands ?? [];
     const r = await this.agentSkills(agent, refresh);
     return {
@@ -1874,16 +2151,16 @@ export class Core {
     } catch (e) {
       list = { skills: [], error: errorText(e) };
     }
-    const entry = { at: Date.now(), workspace: agent.workspace, value: list.skills, error: list.error, warning: list.warning ?? null };
+    const key = this.skillKey(agent);
     if (!list.error) {
-      this.skills.set(agent.id, entry);
-      this.skillFailures.delete(agent.id);
+      this.skills.set(key, list.skills);
+      this.skillFailures.delete(key);
     } else {
       // No verified list any more: an older one must not be run from (see postUserMessage).
-      this.skills.delete(agent.id);
-      this.skillFailures.set(agent.id, Date.now());
+      this.skills.delete(key);
+      this.skillFailures.set(key, Date.now());
     }
-    return entry;
+    return { at: Date.now(), value: list.skills, error: list.error, warning: list.warning ?? null };
   }
 
   /**
@@ -1893,10 +2170,12 @@ export class Core {
   async prepareMessage(roomId: string, body: string): Promise<void> {
     const c = parseSlashCommand(body.replace(/\r\n/g, '\n'));
     if (!c) return;
-    const agent = this.store.listMembers(roomId).find((a) => handleKey(a.handle) === handleKey(c.handle));
-    if (!agent) return;
-    if (this.registry.get(agent.runtimeKind)?.describe().capabilities.commands?.some((x) => x.name === c.name)) return;
-    const failed = this.skillFailures.get(agent.id);
+    const member = this.store.listMembers(roomId).find((a) => handleKey(a.handle) === handleKey(c.handle));
+    if (!member) return;
+    const adapter = this.registry.get(member.runtimeKind);
+    if (!adapter?.listSkills || adapter.describe().capabilities.commands?.some((x) => x.name === c.name)) return;
+    const agent = this.workingMember(member, this.store.getRoom(roomId)!);
+    const failed = this.skillFailures.get(this.skillKey(agent));
     if (failed !== undefined && Date.now() - failed < SKILLS_RETRY_MS) return;
     // Bounded: a slow probe must not hold the message; it keeps running and its list serves the next message.
     let timer: NodeJS.Timeout | undefined;
@@ -1925,7 +2204,8 @@ export class Core {
     steer = false,
     scheduleId?: string,
     quotedFrom: string[] = [],
-    handoff?: { meta: HandoffMeta; to: Agent; hold: boolean },
+    handoff?: { meta: HandoffMeta; to: Agent; hold: boolean; copyBoundAttachments?: boolean },
+    attachmentSources?: Record<string, string[]>,
   ): { message: Message; queued: SteerSkip[] } {
     if (!this.store.getRoom(roomId)) throw new CoreError(404, 'room not found');
     const text = body.replace(/\r\n/g, '\n');
@@ -1960,19 +2240,36 @@ export class Core {
       // or run from an older list. Refused until a listing succeeds (prepareMessage retries).
       const c = parseSlashCommand(text);
       const agent = c && this.store.listMembers(roomId).find((a) => handleKey(a.handle) === handleKey(c.handle));
-      if (agent && this.skillFailures.has(agent.id)) {
+      if (agent && this.skillFailures.has(this.skillKey(this.inRoom(agent, roomId)))) {
         throw new CoreError(409, L('无法读取 @{handle} 的 Skills，/{name} 没有发送，请稍后重试', 'Could not read the skills of @{handle}; /{name} was not sent. Try again shortly', { handle: agent.handle, name: c!.name }));
       }
+      // "/name @member" is written as a command (#24069): one its members do not have is not sent as chat instead.
+      if (group?.commandFirst) this.refuseUnknownCommand(roomId, group);
+      const first = group ? null : commandFirstName(text);
+      if (first) throw new CoreError(400, L('/{name} 后面的 @ 不是有效的成员名，没有发送', 'The @ after /{name} is not a valid member name; it was not sent', { name: first }));
     }
     // A handoff goes only to the member picked for it; @mentions in its text do not route it.
     const targets = handoff ? [handoff.to] : command ? [command.agent] : this.targetsOf(roomId, text, null);
-    // No @ at all (an @ of a non-member still wakes nobody): the room's default responders, else the quoted members, else whom the user's previous message went to.
-    if (!handoff && !command && !parseMentions(text).length) targets.push(...this.implicitTargets(roomId, quotedFrom));
+    // Only a mention resolving to a room member overrides normal user-message routing.
+    if (!handoff && !command && !targets.length) targets.push(...this.implicitTargets(roomId, quotedFrom));
     const safeBody = redactText(text.trim() ? text : '');
     const safeArgs = command ? redactText(command.args) : undefined;
     const contentRedacted = safeBody !== (text.trim() ? text : '') || (command !== null && safeArgs !== command.args);
     let message: Message;
+    const copies: string[] = [];
     try {
+      const chatSources = !handoff && !command && !scheduleId ? attachmentSources : undefined;
+      const files = handoff?.copyBoundAttachments || chatSources ? attachmentIds.map(id => {
+        const file = this.store.getAttachment(id);
+        if (!file || file.roomId !== roomId) throw new AttachmentBindError(id);
+        if (!file.messageId) return id;
+        const allowed = handoff ? this.store.isHandoffAttachment(file, handoff.meta.sourceMessageId, handoff.to.id) :
+          this.store.isSubmittedChatAttachment(file, chatSources?.[id]);
+        if (!allowed) throw new AttachmentBindError(id);
+        const copy = this.copySubmittedFile(file);
+        copies.push(copy);
+        return copy;
+      }) : attachmentIds;
       message = this.store.insertMessage({
         roomId,
         kind: 'chat',
@@ -1983,7 +2280,7 @@ export class Core {
         status: 'complete',
         mentions: targets.map((a) => a.handle),
         clientMessageId,
-        attachmentIds,
+        attachmentIds: files,
         ...(command
           ? {
               meta: {
@@ -2001,6 +2298,7 @@ export class Core {
               : {}),
       });
     } catch (err) {
+      for (const id of copies) this.deleteAttachment(id);
       if (err instanceof AttachmentBindError) throw new CoreError(409, L('附件不存在、不属于这个群聊或已经发送过', 'The attachment does not exist, belongs to another chat, or was already sent'));
       throw err;
     }
@@ -2011,12 +2309,69 @@ export class Core {
     return { message, queued };
   }
 
+  /** Submit the user's reply to the member who asked. No native approval is involved. */
+  answerMemberQuestion(id: string, input: string[]): Message {
+    const question = this.store.getMessage(id);
+    const meta = question?.meta;
+    if (!question || question.senderKind !== 'agent' || meta?.type !== 'chat' || !meta.questionnaire)
+      throw new CoreError(404, 'question not found');
+    const { questions, answers: previous } = meta.questionnaire;
+    const answers = input.map(s => s.trim());
+    if (answers.length !== questions.length || answers.some(s => !s)) throw new CoreError(400, 'answer each question');
+    if (previous) {
+      if (previous.every((s, i) => s === redactText(answers[i]!))) return question;
+      throw new CoreError(409, L('此问题已作答', 'This question has already been answered'));
+    }
+    const agent = this.store.listMembers(question.roomId).find(a => a.id === question.senderId);
+    if (!agent) throw new CoreError(409, L('提问成员已离群', 'The member who asked has left this chat'));
+    const body = answers.length === 1 ? answers[0]! : answers.map((answer, i) => (i + 1) + '. ' + answer).join('\n');
+    if (body.length > 20000) throw new CoreError(400, 'message body too long (max 20000)');
+    let delivery!: DeliveryInfo;
+    let answered!: Message;
+    const reply = this.store.insertMessage({
+      roomId: question.roomId, kind: 'chat', senderKind: 'user', senderId: 'user',
+      body, status: 'complete', mentions: [agent.handle], replyTo: id,
+      within: messageId => {
+        const created = this.store.createDelivery({ roomId: question.roomId, messageId, agentId: agent.id, origin: 'user', hop: 0, state: 'queued' });
+        if (!created) throw new Error('Could not create question reply delivery');
+        delivery = created;
+        answered = this.store.updateMessage(id, { meta: { ...meta, questionnaire: { questions, answers } } });
+      },
+    });
+    if (reply.contentRedacted) this.pendingUserInputs.set(reply.id, { roomId: reply.roomId, body });
+    this.bus.publish({ type: 'message.created', message: reply });
+    this.bus.publish({ type: 'message.updated', message: answered });
+    this.publishDelivery(delivery);
+    const lane = this.lane(agent.id, question.roomId);
+    if (!(question.replyTo && lane.turnMessages.includes(question.replyTo) && this.steerOrQueue(delivery, agent, []))) this.enqueue(delivery);
+    return answered;
+  }
+
   /** Whether some member of the room offers `/name` (a runtime command or a listed skill). */
+  /** Why a "/name @member" that is no command of those members is not sent. */
+  private refuseUnknownCommand(roomId: string, command: NonNullable<ReturnType<typeof parseAddressedSlashCommand>>): never {
+    const { name } = command;
+    const members = this.store.listMembers(roomId);
+    const missing = command.handles.find((handle) => handleKey(handle) !== ALL_HANDLE && !members.some((a) => handleKey(a.handle) === handleKey(handle)));
+    if (missing !== undefined) {
+      throw new CoreError(400, L('群里没有 @{handle}，/{name} 没有发送', 'There is no @{handle} in this chat; /{name} was not sent', { handle: missing, name }));
+    }
+    if (command.handles.length === 1 && handleKey(command.handles[0]!) !== ALL_HANDLE) {
+      const agent = members.find((a) => handleKey(a.handle) === handleKey(command.handles[0]!))!;
+      // Its skills are not known yet (still being listed): it may be one of them.
+      if (this.registry.get(agent.runtimeKind)?.listSkills && !this.skills.has(this.skillKey(this.inRoom(agent, roomId)))) {
+        throw new CoreError(409, L('还没读到 @{handle} 的 Skills，/{name} 没有发送，请稍后重试', 'The skills of @{handle} are not listed yet; /{name} was not sent. Try again shortly', { handle: agent.handle, name }));
+      }
+      throw new CoreError(400, L('@{handle} 没有 /{name} 命令，没有发送', '@{handle} has no /{name} command; it was not sent', { handle: agent.handle, name }));
+    }
+    throw new CoreError(400, L('被 @ 的成员都没有 /{name} 命令，没有发送', 'None of the mentioned members has a /{name} command; it was not sent', { name }));
+  }
+
   private isMemberCommand(roomId: string, name: string): boolean {
     return this.store.listMembers(roomId).some((a) => {
       if (this.registry.get(a.runtimeKind)?.describe().capabilities.commands?.some((x) => x.name === name)) return true;
-      const hit = this.skills.get(a.id);
-      return !!hit && hit.workspace === a.workspace && hit.value.some((x) => x.name.toLowerCase() === name);
+      const hit = this.skills.get(this.skillKey(this.inRoom(a, roomId)));
+      return !!hit && hit.some((x) => x.name.toLowerCase() === name);
     });
   }
 
@@ -2156,7 +2511,7 @@ export class Core {
     for (const st of this.lanesOf(agentId)) {
       if (roomId !== null && st.roomId !== roomId) continue;
       if (st.waiting) st.waiting.abort();
-      else if (st.current) st.current.abort();
+      else if (st.current) st.current.abort(st.codexPreparing ? STOPPED_BEFORE_SEND : undefined);
       else continue;
       requested = true;
       this.refreshSteer(st);
@@ -3045,7 +3400,7 @@ export class Core {
     review: WorkflowAttemptRecord,
     anonymous = false,
     language?: AgentLanguage,
-  ): { fixes: WorkflowAttemptRecord[]; items: string[]; adopted: number; responses: Map<number, WorkflowResponse>; raisedBy: string } | null {
+  ): { fixes: WorkflowAttemptRecord[]; items: string[]; instructions: (string | undefined)[]; adopted: number; responses: Map<number, WorkflowResponse>; raisedBy: string } | null {
     const run = this.store.getWorkflowRun(review.runId);
     const def = run?.def;
     if (!def) return null;
@@ -3062,14 +3417,14 @@ export class Core {
       }
     }
     if (!fixes.length) return null;
-    const entries: { key: string; text: string; raiser: string; tagged: boolean; adopted: boolean; answers: { f: WorkflowAttemptRecord; r?: WorkflowResponse }[] }[] = [];
+    const entries: { key: string; text: string; instruction?: string; raiser: string; tagged: boolean; adopted: boolean; answers: { f: WorkflowAttemptRecord; r?: WorkflowResponse }[] }[] = [];
     for (const f of fixes) {
       const fx = this.workflowFixItems(f);
       fx.items.forEach((text, i) => {
         const from = fx.from[i]!;
         const r = this.workflowBriefOf(f)?.responses?.find((x) => x.item === i + 1);
         let e = entries.find((x) => x.key === from.key);
-        if (!e) entries.push((e = { key: from.key, text, raiser: from.raiser, tagged: from.tagged, adopted: i >= fx.items.length - fx.adopted, answers: [] }));
+        if (!e) entries.push((e = { key: from.key, text, instruction: fx.instructionsAt.get(i), raiser: from.raiser, tagged: from.tagged, adopted: i >= fx.items.length - fx.adopted, answers: [] }));
         e.answers.push({ f, r });
       });
     }
@@ -3096,6 +3451,7 @@ export class Core {
     return {
       fixes,
       items: entries.map(tag),
+      instructions: entries.map((e) => e.instruction),
       adopted: entries.filter((e) => e.adopted).length,
       responses,
       raisedBy: raisers.map((h) => `@${h}`).join('、'),
@@ -3272,6 +3628,7 @@ export class Core {
     items: string[];
     ruled: number;
     ruledAt: number[];
+    instructionsAt: Map<number, string>;
     adopted: number;
     /** Per item: where it came from (the same for the same item in another fix), who raised it, and whether its words say so. */
     from: { key: string; raiser: string; tagged: boolean }[];
@@ -3294,6 +3651,7 @@ export class Core {
     const merged: string[] = [];
     const mergedFrom: { key: string; raiser: string; tagged: boolean }[] = [];
     const mergedRuled: number[] = [];
+    const instructionsAt = new Map<number, string>();
     for (const r of joined) {
       const several = joined.length > 1;
       const tag = (t: string) => (several ? `${t}（＠${this.handleOf(r.agentId)}）` : t);
@@ -3306,12 +3664,19 @@ export class Core {
       for (const n of r.ruling ?? []) {
         const t = r.disputes?.find((d) => d.item === n)?.text;
         if (!t) continue;
-        mergedRuled.push(findings.length + merged.length);
+        const index = findings.length + merged.length;
+        mergedRuled.push(index);
+        const instruction = r.rulingInstructions?.[n];
+        if (instruction) instructionsAt.set(index, instruction);
         merged.push(tag(t));
         mergedFrom.push({ key: `${r.id}:d${n}`, raiser, tagged: several });
       }
     }
     const ruledAt = [...mergedRuled, ...ruled.map((_, i) => findings.length + merged.length + i)];
+    ruledNo.forEach((n, i) => {
+      const instruction = src?.rulingInstructions?.[n];
+      if (instruction) instructionsAt.set(findings.length + merged.length + i, instruction);
+    });
     const srcBy = src ? this.handleOf(src.agentId) : '';
     const origins = [
       ...findings.map((_, i) => ({ key: `${src!.id}:f${i}`, raiser: srcBy, tagged: false })),
@@ -3319,7 +3684,7 @@ export class Core {
       ...ruledNo.map((n) => ({ key: `${src!.id}:d${n}`, raiser: srcBy, tagged: false })),
       ...adoptedAt.map((i) => ({ key: `${by!.id}:s${i}`, raiser: this.handleOf(by!.agentId), tagged: false })),
     ];
-    return { items: [...findings, ...merged, ...ruled, ...adopted], ruled: ruledAt.length, ruledAt, adopted: adopted.length, from: origins };
+    return { items: [...findings, ...merged, ...ruled, ...adopted], ruled: ruledAt.length, ruledAt, instructionsAt, adopted: adopted.length, from: origins };
   }
 
   /**
@@ -3356,7 +3721,8 @@ export class Core {
       const r = fixed.responses.get(u.item);
       const text = fixed.items[u.item - 1];
       if (!text || !r || r.stance === 'fixed') continue;
-      out.push({ item: u.item, text, stance: r.stance, fixer: r.note, reviewer: u.reason });
+      const instruction = fixed.instructions[u.item - 1];
+      out.push({ item: u.item, text, stance: r.stance, fixer: r.note, reviewer: u.reason, ...(instruction && { instruction }) });
     }
     return out;
   }
@@ -3702,7 +4068,7 @@ export class Core {
         ? {
             reviewer: raisedLabel,
             adopted: fixedBy.adopted > 0 && fixedBy.adopted === fixedBy.items.length,
-            items: fixedBy.items.map((text, i) => ({ text, response: fixedBy.responses.get(i + 1) ?? null })),
+            items: fixedBy.items.map((text, i) => ({ text, instruction: fixedBy.instructions[i], response: fixedBy.responses.get(i + 1) ?? null })),
           }
         : null;
     // The step after this one: in a branch that ends here, the one after its parallel step (a review after parallel
@@ -3735,6 +4101,7 @@ export class Core {
               items: fixItems.items,
               ruled: fixItems.ruled,
               ruledAt: fixItems.ruledAt,
+              instructionsAt: fixItems.instructionsAt,
             }
           : null,
       checklist,
@@ -3928,16 +4295,25 @@ export class Core {
     }
     if (reason === 'dispute') {
       if (req.action !== 'accept' || step.kind !== 'review' || !att.disputes?.length || att.ruling) throw stale();
-      // The user's ruling, given for every disputed item: the ones to have fixed go to the fix with the review's own
-      // findings; the rest are dropped.
-      if (!req.fix || req.fix.some((n) => !att.disputes!.some((d) => d.item === n))) {
-        throw new CoreError(400, L('请对每一条分歧选择按审计修或不修', 'Choose for each disputed item whether to fix it'));
+      const selected = new Set(req.fix ?? []);
+      const disputed = new Set(att.disputes.map((d) => d.item));
+      const rulingInstructions: Record<number, string> = {};
+      const instructions = req.instructions ?? [];
+      if ((!req.fix && !instructions.length) || [...selected].some((n) => !disputed.has(n))) {
+        throw new CoreError(400, L('请逐条裁决分歧', 'Decide each disputed item'));
       }
-      const ruling = [...new Set(req.fix)].sort((x, y) => x - y);
+      for (const { item, text } of instructions) {
+        if (!disputed.has(item) || selected.has(item) || !text.trim()) {
+          throw new CoreError(400, L('请为有分歧的条目填写一条处理意见', 'Enter one instruction for each disputed item you choose to handle yourself'));
+        }
+        selected.add(item);
+        rulingInstructions[item] = redactText(text.trim());
+      }
+      const ruling = [...selected].sort((x, y) => x - y);
       const fix = this.workflowNeedsFix({ ...att, ruling });
       this.workflowGo(runId, att, fix ? (step.onNeedsFix ?? null) : (step.onPass ?? null), fix, {
         first: () => {
-          this.store.updateWorkflowAttempt(att.id, { ruling });
+          this.store.updateWorkflowAttempt(att.id, { ruling, ...(instructions.length && { rulingInstructions }) });
           this.setWorkflowLine(runId, line.branch, { hold: null });
         },
       });
@@ -4325,6 +4701,8 @@ export class Core {
   private memberDir(agent: Agent, roomId: string): string | null {
     const a = this.inRoom(agent, roomId);
     if (a.workspace) return a.workspace;
+    // Handoff previews and the folder lock may precede the first turn that creates the directory.
+    if (usesRoomWorkspace(a.runtimeKind) && this.managedWorkspacesDir) return join(this.managedWorkspacesDir, roomId);
     return a.runtimeKind === 'chat' ? (this.store.getRoom(roomId)?.projectDir ?? null) : null;
   }
 
@@ -4422,7 +4800,9 @@ export class Core {
       state: confirm ? 'confirm' : busy ? 'waiting' : 'sent',
       package: confirm ? null : pkg,
     };
-    const { message } = this.sendUserMessage(roomId, text, clientMessageId, attachmentIds, false, undefined, [], { meta, to, hold: busy || confirm });
+    const { message } = this.sendUserMessage(roomId, text, clientMessageId, attachmentIds, false, undefined, [], {
+      meta, to, hold: busy || confirm, copyBoundAttachments: req.copyBoundAttachments,
+    });
     if (busy && message.meta?.type === 'handoff' && message.meta.state === 'waiting') {
       if (whenBusy === 'stop') this.interruptAgent(src.from.id, roomId);
       if (!this.turnRunningIn(src.from.id, roomId)) void this.releaseHandoffs(src.from.id, roomId);
@@ -4489,6 +4869,40 @@ export class Core {
     return (await this.sendHeldHandoff(messageId)) ?? this.store.getMessage(messageId)!;
   }
 
+  private recoveryTargets(deliveries: DeliveryInfo[]): Record<string, ResumeTarget> {
+    const targets: Record<string, ResumeTarget> = {};
+    for (const d of deliveries) {
+      const saved = this.store.turnContext(d.id);
+      if (saved) targets[d.agentId] = { workspace: saved.workspace, nativeSessionId: saved.nativeSessionId };
+    }
+    return targets;
+  }
+
+  private recoveryMatches(agent: Agent, roomId: string, target: ResumeTarget): boolean {
+    const cwd = this.memberDir(agent, roomId);
+    if (cwd !== target.workspace && !(cwd && target.workspace && sameFolder(cwd, target.workspace))) return false;
+    if (!target.nativeSessionId) return true;
+    const binding = this.store.getBinding(agent.id, roomId);
+    return binding?.nativeSessionId === target.nativeSessionId && binding.status !== 'closed';
+  }
+
+  /** Before v51, a reply could record its cwd even though its recovery card did not. Use only that turn's evidence. */
+  private legacyRecoveryTarget(msg: Message, resume: ResumeChoice, agent: Agent): ResumeTarget | undefined {
+    const ds = resume.retryDeliveryIds?.length
+      ? resume.retryDeliveryIds.map(id => this.store.getDelivery(id))
+      : msg.replyTo ? [...this.store.messageDeliveries(msg.replyTo), ...this.store.deliveriesAnsweredBy(msg.replyTo)] : [];
+    const binding = this.store.listBindings(agent.id).find(b => b.roomId === msg.roomId);
+    for (const d of ds) {
+      if (!d || d.agentId !== agent.id || d.roomId !== msg.roomId || !d.replyMessageId) continue;
+      const meta = this.store.getMessage(d.replyMessageId)?.meta;
+      const workspace = meta && 'cwd' in meta && typeof meta.cwd === 'string' ? meta.cwd : null;
+      if (!workspace) continue;
+      const boundAtTurn = binding?.status === 'active' && d.finishedAt && binding.updatedAt <= d.finishedAt &&
+        binding.workspace && sameFolder(workspace, binding.workspace);
+      if (boundAtTurn || resume.retryDeliveryIds?.length) return { workspace, nativeSessionId: boundAtTurn ? binding!.nativeSessionId : null };
+    }
+  }
+
   /**
    * "Continue" on a turn cut off when the app quit or stopped: a message from the user asking the members to check
    * the working folder and go on. Their sessions are resumed, so they still have the work they were doing.
@@ -4503,9 +4917,57 @@ export class Core {
       .map((id) => this.store.getAgent(id))
       .filter((a): a is Agent => !!a && !a.deletedAt && this.store.isMember(msg.roomId, a.id));
     if (!agents.length) throw new CoreError(409, N('err.resumeMembersGone'));
+    const targets = { ...resume.targets };
+    for (const agent of agents) {
+      const target = targets[agent.id] ?? (usesRoomWorkspace(agent.runtimeKind) ? this.legacyRecoveryTarget(msg, resume, agent) : undefined);
+      // Older native cards without an execution context cannot establish where the work belongs.
+      if (target ? !this.recoveryMatches(agent, msg.roomId, target) : usesRoomWorkspace(agent.runtimeKind)) {
+        throw new CoreError(409, N('resume.contextChanged'));
+      }
+      if (target) targets[agent.id] = target;
+    }
+    if (resume.retryDeliveryIds?.length && msg.meta?.type === 'notice') {
+      const meta = msg.meta;
+      const ids = resume.retryDeliveryIds;
+      for (const id of ids) {
+        const d = this.store.getDelivery(id);
+        if (!d || d.roomId !== msg.roomId || !agents.some(a => a.id === d.agentId) || d.state !== 'interrupted') {
+          throw new CoreError(409, N('err.sessionChoiceDone'));
+        }
+        const source = this.store.getMessage(d.messageId);
+        if (!source || source.meta?.type === 'withdrawn' || this.workflowStepBehind(source.id)) {
+          throw new CoreError(409, N('err.sessionChoiceDone'));
+        }
+        if (source.senderKind === 'user' && (source.contentRedacted || source.redactionUncertain) && !this.pendingUserInputs.has(source.id)) {
+          throw new CoreError(409, L('原文已遮盖或不可用，请重新发送原消息。', 'The original text is redacted or unavailable. Please resend the message.'));
+        }
+      }
+      const { queued, updated } = this.store.transaction(() => {
+        const queued = ids.map(id => {
+          const d = this.store.retryUnsentDelivery(id);
+          const target = targets[d.agentId];
+          if (target) this.store.recordTurnContext(d.id, target, true);
+          return d;
+        });
+        const updated = this.store.updateMessage(msg.id, { meta: { ...meta, resume: { ...resume, state: 'sent' } } });
+        return { queued, updated };
+      });
+      this.bus.publish({ type: 'message.updated', message: updated });
+      for (const d of queued) {
+        this.publishDelivery(d);
+        this.enqueue(d);
+      }
+      return updated;
+    }
     const prompt = renderNotice(N('resume.prompt'), this.languageOf(agents[0]!.id, msg.roomId));
-    this.sendUserMessage(msg.roomId, `${agents.map((a) => `@${a.handle}`).join(' ')} ${prompt}`, `resume:${msg.id}`);
-    return this.settleResume(msg, { state: 'sent' });
+    return this.store.transaction(() => {
+      const { message } = this.sendUserMessage(msg.roomId, `${agents.map((a) => `@${a.handle}`).join(' ')} ${prompt}`, `resume:${msg.id}`);
+      for (const d of this.store.messageDeliveries(message.id)) {
+        const target = targets[d.agentId];
+        if (target) this.store.recordTurnContext(d.id, target, true);
+      }
+      return this.settleResume(msg, { state: 'sent' });
+    });
   }
 
   /** Dismiss the recovery prompt without changing the stopped delivery or sending a new turn. */
@@ -4530,30 +4992,76 @@ export class Core {
     return updated;
   }
 
-  /**
-   * A turn that was running when the app quit: once it has stopped, the chat says so with "continue" (`auto`: the user
-   * chose to continue when quitting, sent at the next start). What is still open of a turn that did not stop in time
-   * is closed here, so the next start does not report it again as "outcome unknown".
-   */
-  private quitNotice(cut: { agentId: string; roomId: string; replyTo: string | null; workflow: boolean }, auto: boolean): void {
+  /** A runtime may have recorded its own exit before Core could snapshot the lanes for graceful shutdown. */
+  private recoverSystemEnd(end: SystemEnd, resumable: Set<string>): void {
+    const turns = new Map<string, { roomId: string; agentId: string; replyTo: string; deliveries: DeliveryInfo[] }>();
+    for (const d of this.store.cutBySystemEnd(end.queryAt, end.confirmedAt)) {
+      if (d.errorNotice && 'code' in d.errorNotice && d.errorNotice.code === 'turn.stoppedBeforeSend') continue;
+      // Batched and steered deliveries share a reply slot; its parent is the original turn's source.
+      const replyTo = (d.replyMessageId && this.store.getMessage(d.replyMessageId)?.replyTo) || d.messageId;
+      if (this.workflowStepBehind(replyTo)) continue;
+      const key = `${d.agentId}\u0000${replyTo}`;
+      const turn = turns.get(key);
+      if (turn) turn.deliveries.push(d);
+      else turns.set(key, { roomId: d.roomId, agentId: d.agentId, replyTo, deliveries: [d] });
+    }
+    for (const turn of turns.values()) {
+      const member = `${turn.roomId}\u0000${turn.agentId}`;
+      const unsent = turn.deliveries.every(d => d.errorNotice && 'code' in d.errorNotice && d.errorNotice.params?.beforeSend === 1);
+      const retryDeliveryIds = unsent ? turn.deliveries.map(d => d.id) : undefined;
+      const sources = new Set([turn.replyTo, ...turn.deliveries.map(d => d.messageId)]);
+      const existing = [...sources].map(id => this.store.resumeFor(turn.roomId, turn.agentId, id, end.queryAt)).find(Boolean);
+      if (existing || (!unsent && resumable.has(member))) {
+        for (const d of turn.deliveries) if (d.state === 'failed') this.store.updateDelivery(d.id, { state: 'interrupted' });
+        if (retryDeliveryIds && existing?.meta?.type === 'notice' && existing.meta.resume &&
+            ['pending','auto'].includes(existing.meta.resume.state)) {
+          const notice = N('resume.unsent', { handle: '@' + this.handleOf(turn.agentId) });
+          this.store.updateMessage(existing.id, { body: zhText(notice),
+            meta: { ...existing.meta, notice, resume: { ...existing.meta.resume, retryDeliveryIds } } });
+        }
+      } else {
+        this.quitNotice({ ...turn, workflow: false }, false, turn.deliveries, unsent);
+        resumable.add(member);
+      }
+    }
+  }
+
+  private quitNotice(
+    cut: { agentId: string; roomId: string; replyTo: string | null; workflow: boolean; stoppedBeforeSend?: boolean },
+    auto: boolean,
+    ended: DeliveryInfo[],
+    retryOriginals: boolean,
+  ): void {
     const agent = this.store.getAgent(cut.agentId);
     if (!agent || agent.deletedAt || !this.store.getRoom(cut.roomId)) return;
-    const notice = N('resume.quit', { handle: `@${agent.handle}` });
+    const notice = cut.stoppedBeforeSend ? STOPPED_BEFORE_SEND : N(retryOriginals ? 'resume.unsent' : 'resume.quit', { handle: `@${agent.handle}` });
+    // A workflow step resumes from the workflow card. An explicit stop takes precedence over the quit choice.
+    const resume: ResumeChoice | undefined = cut.workflow || cut.stoppedBeforeSend ? undefined : {
+      agentIds: [agent.id],
+      state: auto ? 'auto' : 'pending',
+      targets: this.recoveryTargets([...ended, ...(cut.replyTo ? this.store.messageDeliveries(cut.replyTo).filter(d => d.agentId === agent.id) : [])]),
+      ...(retryOriginals && { retryDeliveryIds: ended.map(d => d.id) }),
+    };
     const open = this.store.openTurn(agent.id, cut.roomId);
-    for (const d of open.deliveries) this.store.updateDelivery(d.id, { state: 'interrupted', error: notice, stamp: 'finished' });
-    for (const m of open.messages) {
-      this.store.updateMessage(m.id, m.meta?.type === 'approval' && m.meta.state === 'pending' ? { status: 'complete', meta: { ...m.meta, state: 'cancelled' } } : { status: 'interrupted' });
-    }
     this.store.insertMessage({
       roomId: cut.roomId,
       kind: 'system',
       senderKind: 'system',
       senderId: 'system',
       body: zhText(notice),
-      // A workflow step's turn is taken up again from the run's card (it holds there), not by a message outside the run.
-      meta: cut.workflow ? { type: 'notice', notice } : { type: 'notice', notice, resume: { agentIds: [agent.id], state: auto ? 'auto' : 'pending' } },
+      meta: { type: 'notice', notice, ...(resume && { resume }) },
       status: 'complete',
       replyTo: cut.replyTo,
+      within: () => {
+        for (const d of open.deliveries) this.store.updateDelivery(d.id, { state: 'interrupted', error: notice, stamp: 'finished' });
+        for (const m of open.messages) {
+          this.store.updateMessage(m.id, m.meta?.type === 'approval' && m.meta.state === 'pending' ? { status: 'complete', meta: { ...m.meta, state: 'cancelled' } } : { status: 'interrupted' });
+        }
+        for (const d of ended) {
+          if (d.state === 'queued') this.store.updateDelivery(d.id, { state: 'interrupted', error: notice, stamp: 'finished' });
+          if (d.state === 'failed') this.store.updateDelivery(d.id, { state: 'interrupted' });
+        }
+      },
     });
   }
 
@@ -4843,7 +5351,8 @@ export class Core {
       runtime: agent.runtimeKind,
       via: 'team_mcp',
       intent: args.intent ?? 'chat',
-      billing: this.ownBilling(agent),
+      // Sent during a turn: that turn's billing, not settings changed for the next one.
+      billing: (inTurn ? this.turnBilling.get(`${id.agentId}:${id.roomId}`) : undefined) ?? this.ownBilling(agent),
       ...(st.live ? { cwd: st.live.cwd } : {}),
     };
     const message = this.store.insertMessage({
@@ -5131,6 +5640,9 @@ export class Core {
       .map((st) => ({
         agentId: st.agentId,
         roomId: st.roomId,
+        messageIds: st.turnMessages,
+        beforeSend: st.codexPreparing,
+        stoppedBeforeSend: st.current?.signal.reason === STOPPED_BEFORE_SEND,
         replyTo: st.turnMessages[0] ?? null,
         workflow: st.turnMessages.some((messageId) => this.workflowStepOf({ messageId }) !== null),
       }));
@@ -5148,7 +5660,14 @@ export class Core {
     await Promise.all(this.sessionClosing.values());
     // A turn that had not stopped ends with its closed session.
     if (cut.length) await Promise.race([this.whenRunningDone(), new Promise((r) => setTimeout(r, 1000))]);
-    for (const c of cut) this.quitNotice(c, opts.resume === true);
+    for (const c of cut) {
+      const deliveries = c.messageIds.flatMap(id => this.store.messageDeliveries(id).filter(d => d.agentId === c.agentId));
+      // The native turn can report completion while shutdown is waiting. Its batch shares that outcome.
+      if (deliveries.some(d => d.state === 'completed')) continue;
+      const unsent = c.beforeSend ? deliveries.filter(d => d.state === 'interrupted' || d.state === 'dispatched' ||
+        (d.state === 'queued' && !this.workflowPaused(d))) : [];
+      this.quitNotice(c, opts.resume === true, unsent, unsent.length > 0);
+    }
     this.pendingUserInputs.clear();
     this.teamTokens.clear();
     this.teamTokenByKey.clear();
@@ -5168,13 +5687,13 @@ export class Core {
     if (!agent) return null;
     const spec = this.registry.get(agent.runtimeKind)?.describe().capabilities.commands?.find((x) => x.name === c.name);
     if (spec) return { agent, spec, args: c.args };
-    const hit = this.skills.get(agent.id);
-    const s = hit && hit.workspace === agent.workspace ? hit.value.find((x) => x.name.toLowerCase() === c.name) : undefined;
+    const hit = this.skills.get(this.skillKey(this.inRoom(agent, roomId)));
+    const s = hit?.find((x) => x.name.toLowerCase() === c.name);
     return s ? { agent, spec: { name: s.name, description: s.description, args: s.args ?? null, action: 'skill', source: s.source }, args: c.args } : null;
   }
 
-  private skillPath(agentId: string, name: string): string | null {
-    return this.skills.get(agentId)?.value.find((s) => s.name === name)?.path ?? null;
+  private skillKey(agent: Agent): string {
+    return `${agent.id}\0${agent.workspace ?? ''}`;
   }
 
   private isCommand(d: DeliveryInfo): boolean {
@@ -5334,6 +5853,8 @@ export class Core {
     const st = this.lane(agent.id, d.roomId);
     // Idle here, or waiting for its folder, or being stopped: the message goes with the turn that starts next.
     if (!st.current || st.current.signal.aborted) return false;
+    const target = this.store.turnContext(d.id);
+    if (target?.retry && !this.recoveryMatches(agent, d.roomId, target)) return false;
     // The runtime is letting its running turns end (Codex released for its app's update): nothing is added to them.
     if (this.runtimeHeld(agent.id)) return false;
     // A read-only review takes no other request (its read-only mode is for the review only).
@@ -5435,12 +5956,15 @@ export class Core {
         // A shared working directory is used by one agent at a time (no concurrent edits of the same files), unless
         // the chat lets its members share it at once: then nobody waits and each turn is told who else works there.
         const folder = this.workspaceKey(this.store.getAgent(agentId), roomId);
-        const key = folder && !this.store.getRoom(roomId)?.parallelInFolder ? folder : null;
-        if (key && !(await this.acquireWorkspace(st, key))) {
+        const wanted = folder && !this.store.getRoom(roomId)?.parallelInFolder ? folder : null;
+        const got = wanted ? await this.acquireWorkspace(st, wanted) : 'free';
+        if (!got) {
           st.active = false;
           void this.releaseHandoffs(agentId, roomId);
           continue;
         }
+        // The folder this turn holds (null: none, also when the chat started sharing it while this lane waited).
+        const key = got === 'held' ? wanted : null;
         try {
           // The runtime started holding turns back while this lane waited for its folder: the messages stay queued.
           if (this.runtimeHeld(agentId)) break;
@@ -5480,6 +6004,7 @@ export class Core {
           } finally {
             finishDelivery?.();
             st.current = null;
+            st.codexPreparing = false;
             st.live = null;
             this.refreshSteer(st);
             st.turnFolder = null;
@@ -5521,9 +6046,18 @@ export class Core {
   }
 
   private async runBatch(agentId: string, roomId: string, batch: DeliveryInfo[], signal: AbortSignal): Promise<void> {
-    let agent = this.inRoom(this.store.getAgent(agentId), roomId);
+    const member = this.store.getAgent(agentId);
     const room = this.store.getRoom(roomId);
-    if (!agent || !room) throw new Error('delivery references missing agent or room');
+    if (!member || !room) throw new Error('delivery references missing agent or room');
+    let agent = member;
+    batch = batch.filter(d => {
+      const target = this.store.turnContext(d.id);
+      if (!target?.retry || this.recoveryMatches(member, roomId, target)) return true;
+      const reason = N('resume.contextChanged');
+      this.publishDelivery(this.store.updateDelivery(d.id, { state:'failed', error:reason, stamp:'finished' }));
+      this.systemNotice(roomId, reason, d.messageId);
+      return false;
+    });
     const withoutMissingOriginals = (list: DeliveryInfo[]) => list.filter((d) => {
       const m = this.store.getMessage(d.messageId);
       if (!m || m.senderKind !== 'user' || (!m.contentRedacted && !m.redactionUncertain) || this.pendingUserInputs.has(m.id)) return true;
@@ -5538,6 +6072,7 @@ export class Core {
     });
     batch = withoutMissingOriginals(batch);
     if (!batch.length) return;
+    agent = this.workingMember(member, room);
     const sourcesOf = (list: DeliveryInfo[]) =>
       list
         .map((d) => this.store.getMessage(d.messageId))
@@ -5602,10 +6137,21 @@ export class Core {
       })();
     };
     let session: AgentSession;
+    const lane = this.lane(agent.id, room.id);
+    lane.codexPreparing = runtime === 'codex';
+    const bound = this.store.getBinding(agent.id, roomId);
+    const target: ResumeTarget = { workspace: this.memberDir(agent, roomId), nativeSessionId:
+      bound?.status === 'active' && (!usesRoomWorkspace(runtime) || (bound.workspace && agent.workspace && sameFolder(bound.workspace, agent.workspace))) ? bound.nativeSessionId : null };
+    // A parked retry may be picked up again after a session choice. Keep its original guard until open succeeds.
+    for (const d of batch) if (!this.store.turnContext(d.id)?.retry) this.store.recordTurnContext(d.id, target);
+    const preparingAt = new Date().toISOString();
     try {
+      // The settings this batch runs on (a billing report from it counts only while they are the member's).
+      this.turnEpoch.set(`${agent.id}:${room.id}`, this.configEpoch.get(agent.id) ?? 0);
       session = await this.sessionFor(agent, room.id, blind);
+      for (const d of batch) this.store.recordTurnContext(d.id, { ...target, nativeSessionId: session.nativeSessionId });
     } catch (err) {
-      if (err instanceof SessionChoicePending) {
+      if (err instanceof SessionChoicePending && signal.reason !== STOPPED_BEFORE_SEND) {
         // Kept `queued`; sent once the user chose what to do with the lost session (or after a restart).
         const key = `${agent.id}:${room.id}`;
         this.parked.set(key, [...(this.parked.get(key) ?? []), ...batch]);
@@ -5614,6 +6160,10 @@ export class Core {
       // Only what is still waiting for this turn fails: a step cancelled meanwhile stays as it is, a paused one queued.
       batch = batch.map((d) => this.store.getDelivery(d.id)).filter((d): d is DeliveryInfo => d?.state === 'queued' && !this.workflowPaused(d));
       if (!batch.length) return;
+      if (signal.reason === STOPPED_BEFORE_SEND) {
+        setBatch({ state: 'interrupted', error: STOPPED_BEFORE_SEND, stamp: 'finished' });
+        return;
+      }
       const startFailed = L('无法启动运行时会话：{error}', 'Could not start the runtime session: {error}', { error: errorNotice(err) });
       const failed = this.store.insertMessage({
         roomId: room.id,
@@ -5626,7 +6176,10 @@ export class Core {
         replyTo: source.id,
       });
       this.bus.publish({ type: 'message.created', message: failed });
-      setBatch({ state: 'failed', replyMessageId: failed.id, error: errorText(err), stamp: 'finished' });
+      const error = err instanceof RpcProcessExit
+        ? N('turn.runtimeProcessExit', { reason: err.message, exitCode: err.exitCode, beforeSend: 1, preparingAt })
+        : errorText(err);
+      setBatch({ state: 'failed', replyMessageId: failed.id, error, stamp: 'finished' });
       return;
     }
 
@@ -5643,6 +6196,10 @@ export class Core {
     agent = this.inRoom(this.store.getAgent(agentId), roomId) ?? agent;
     sources = sourcesOf(batch);
     if (!sources.length) return dropBlind(session);
+    if (lane.codexPreparing && signal.aborted) {
+      setBatch({ state: 'interrupted', error: signal.reason === STOPPED_BEFORE_SEND ? STOPPED_BEFORE_SEND : null, stamp: 'finished' });
+      return dropBlind(session);
+    }
     source = sources.at(-1)!;
 
     // A slash command runs natively on its own: no envelope, no images, the read cursors stay where they are. A skill
@@ -5787,7 +6344,7 @@ export class Core {
       const key = itemId ?? '_';
       let t = texts.get(key);
       if (!t) {
-        const meta: MessageMeta = { type: 'chat', runtime, nativeTurnId, nativeItemId: itemId, phase: phase ?? null, billing: this.ownBilling(agent), cwd: turnDir };
+        const meta: MessageMeta = { type: 'chat', runtime, nativeTurnId, nativeItemId: itemId, phase: phase ?? null, billing: this.turnBilling.get(sinkKey) ?? this.ownBilling(agent), cwd: turnDir };
         t = { id: claim('chat', meta, '', 'streaming'), stream: new StreamRedactor() };
         texts.set(key, t);
       }
@@ -5838,7 +6395,10 @@ export class Core {
           // Authoritative final text of one native message.
           const t = textFor(ev.itemId, ev.phase);
           dirty.delete(t.id);
-          update(t.id, { body: t.stream.replaceAll(ev.text), contentRedacted: t.stream.redacted, status: 'complete' });
+          const meta = ev.questions?.length ? this.store.getMessage(t.id)?.meta : null;
+          update(t.id, { body: t.stream.replaceAll(ev.text), contentRedacted: t.stream.redacted, status: 'complete',
+            ...(meta?.type === 'chat' && !meta.questionnaire && { meta: { ...meta, questionnaire: { questions: ev.questions! } } }),
+          });
           return;
         }
         case 'activity': {
@@ -5877,8 +6437,8 @@ export class Core {
             detail: ev.detail ?? null,
             state: 'pending',
             options: answerable ? options : [],
-            // A web page request or browser action has nothing to do with the project folder.
-            workspace: ev.nativeMethod.startsWith('ht/browser_')
+            // A web page request, a browser action or an app on the desktop has nothing to do with the project folder.
+            workspace: ev.nativeMethod.startsWith('ht/browser_') || ev.nativeMethod.startsWith('ht/desktop_')
               ? null
               : (agent.workspace ?? (agent.runtimeKind === 'chat' && ev.nativeMethod !== 'chat/fetch_url' && !ev.nativeMethod.startsWith('chat/browser_') ? (room.projectDir ?? null) : null)),
             ...(ev.label ? { label: ev.label } : {}),
@@ -5940,26 +6500,28 @@ export class Core {
     let result: TurnResult;
     const replyRef = { replyMessageId: () => slot.id, status: 'running' };
     this.lastReply.set(`${agent.id}:${room.id}`, replyRef);
-    const lane = this.lane(agent.id, room.id);
     lane.live = live;
     this.refreshSteer(lane);
     const sinkKey = `${agent.id}:${room.id}`;
-    this.turnSinks.set(sinkKey, { emit: onEvent, signal, permissionMode });
+    this.turnSinks.set(sinkKey, { emit: onEvent, signal, permissionMode, readOnly: !!review });
+    this.turnBilling.delete(sinkKey);
     try {
       // The agent's saved model/effort at turn start: adapters apply it natively before the turn, never mid-turn. A
       // native command that takes no settings leaves them pending for the next turn.
       const takesConfig = !(bare && adapter.describe().capabilities.commandsSkipConfig);
       if (takesConfig && this.configPending.delete(agent.id)) this.publishAgent(agent.id);
-      result = review && !permissionMode
+      // A runtime without a read-only mode runs the review on its read tools (pi, readOnlyReview); any other fails it.
+      result = review && !permissionMode && readOnlyReason(agent)
         ? { status: 'failed', error: L('@{handle} 的运行时无法保证只读，复核没有开始', 'The runtime of @{handle} cannot guarantee read-only; the review did not start', { handle: agent.handle }) }
         : await session.runTurn(
         {
           text: bare ? `/${command!.name}${command!.args ? ` ${command!.args}` : ''}` : text,
           messageId: source.id,
-          config: { model: agent.model, effort: agent.effort, permissionMode, ...(agent.chrome ? { chrome: true } : {}), ...(agent.speed ? { speed: agent.speed } : {}), ...(agent.contextWindow ? { contextWindow: agent.contextWindow } : {}), ...(agent.autoCompact ? { autoCompact: agent.autoCompact } : {}) },
+          ...(runtime === 'codex' && { onDispatch: () => { lane.codexPreparing = false; } }),
+          config: { model: agent.model, effort: agent.effort, permissionMode, ...(review ? { readOnlyReview: true } : {}), ...(agent.chrome ? { chrome: true } : {}), ...(agent.speed ? { speed: agent.speed } : {}), ...(agent.contextWindow ? { contextWindow: agent.contextWindow } : {}), ...(agent.autoCompact ? { autoCompact: agent.autoCompact } : {}) },
           ...(attachments.length ? { attachments } : {}),
           ...(command
-            ? { command: { name: command.name, args: command.args, ...(command.skill ? { skill: { path: this.skillPath(agent.id, command.name) } } : {}) } }
+            ? { command: { name: command.name, args: command.args, ...(command.skill ? { skill: { path: this.skills.get(this.skillKey(agent))?.find(s => s.name === command.name)?.path ?? null } } : {}) } }
             : {}),
         },
         onEvent,
@@ -5967,6 +6529,13 @@ export class Core {
       );
     } catch (err) {
       result = { status: 'failed', error: errorText(err) };
+    }
+    // Shutdown's deadline can expire while Codex is still validating settings. Closing its connection afterwards
+    // must not overwrite the interrupted originals already recorded with their recovery card.
+    if (result.status === 'failed' && lane.codexPreparing) {
+      if (signal.reason === STOPPED_BEFORE_SEND || (!this.started && batch.every(d => this.store.getDelivery(d.id)?.state === 'interrupted'))) {
+        result = { status: 'interrupted' };
+      }
     }
     this.turnSinks.delete(sinkKey);
     this.onBrowserTurnEnd?.(signal);
@@ -6011,7 +6580,7 @@ export class Core {
       this.quotaNotice(room.id, agent, quotaReached.notice, quotaReached.resetsAt, sources.map((m) => m.id), source.id, turnDir, slotFilled ? undefined : slot.id);
     } else if (!slotFilled) {
       const n = result.status === 'failed' ? failedText : result.status === 'completed' ? done : null;
-      update(slot.id, n ? { body: zhText(n), status: finalStatus, meta: { type: 'notice', notice: n, billing: this.ownBilling(agent) } } : { body: '', status: finalStatus });
+      update(slot.id, n ? { body: zhText(n), status: finalStatus, meta: { type: 'notice', notice: n, billing: this.turnBilling.get(sinkKey) ?? this.ownBilling(agent) } } : { body: '', status: finalStatus });
     } else if (result.status === 'failed') {
       notice(failedText);
     } else if (command && result.status === 'completed' && !texts.size) {
@@ -6021,7 +6590,10 @@ export class Core {
     lane.live = null;
     this.refreshSteer(lane);
     live.ended = { state: result.status, error: result.error ? zhOf(result.error) : null };
-    setBatch({ state: result.status, error: result.error ? zhOf(result.error) : null, stamp: 'finished' });
+    const deliveryError = result.runtimeExited && result.error
+      ? N('turn.runtimeProcessExit', { reason: result.error, exitCode: result.runtimeExited.code, beforeSend: result.runtimeExited.beforeSend ? 1 : 0, preparingAt })
+      : signal.reason === STOPPED_BEFORE_SEND && result.status === 'interrupted' ? STOPPED_BEFORE_SEND : zhOf(result.error) || null;
+    setBatch({ state: result.status, error: deliveryError, stamp: 'finished' });
     this.recordUsage(room, agent, slot.id, result);
     if (blind) dropBlind(session);
     else {
@@ -6041,6 +6613,7 @@ export class Core {
       for (const id of turnMessages) {
         const m = this.store.getMessage(id);
         if (!m || m.kind !== 'chat' || m.status !== 'complete' || !m.body.trim()) continue;
+        if (m.meta?.type === 'chat' && m.meta.questionnaire) continue; // A question addresses the user.
         const all = this.targetsOf(room.id, m.body, agent.id);
         if (all.length) update(m.id, { mentions: all.map((a) => a.handle) });
         // Agents already woken via send_message in this turn see this reply as context on their next turn instead.
@@ -6089,13 +6662,10 @@ export class Core {
   }
 
   private workspaceKey(member: Agent | undefined, roomId: string): string | null {
-    const agent = this.inRoom(member, roomId);
-    if (agent?.workspace) return pathKey(agent.workspace);
-    if (agent && chatMayWrite(agent)) {
-      const dir = this.store.getRoom(roomId)?.projectDir;
-      return dir ? pathKey(dir) : null;
-    }
-    return null;
+    if (!member) return null;
+    const dir = member.runtimeKind === 'chat' && !chatMayWrite(member)
+      ? this.inRoom(member, roomId).workspace : this.memberDir(member, roomId);
+    return dir ? pathKey(dir) : null;
   }
 
   /**
@@ -6122,23 +6692,23 @@ export class Core {
    * Resolves false if the user cancelled the wait (interrupt); the lane's queued deliveries are then marked
    * interrupted without being dispatched.
    */
-  private async acquireWorkspace(st: MemberLane, key: string): Promise<boolean> {
+  private async acquireWorkspace(st: MemberLane, key: string): Promise<'held' | 'free' | false> {
     const { agentId, roomId } = st;
     const laneKey = `${agentId}:${roomId}`;
     const lock = this.workspaceLocks.get(key);
     if (!lock) {
       this.workspaceLocks.set(key, { holder: laneKey, holderAgent: agentId, waiters: [] });
-      return true;
+      return 'held';
     }
-    if (lock.holder === laneKey) return true;
+    if (lock.holder === laneKey) return 'held';
     const ac = new AbortController();
     st.waiting = ac;
     this.setStatus(st, 'waiting');
     const me = this.inRoom(this.store.getAgent(agentId), roomId);
     const holder = this.store.getAgent(lock.holderAgent);
     this.systemNotice(roomId, N('workspace.wait', { me: me?.handle ?? agentId, holder: holder?.handle ?? lock.holderAgent, path: me?.workspace ?? key }));
-    const ok = await new Promise<boolean>((resolveWait) => {
-      const waiter = { lane: laneKey, agentId, grant: resolveWait };
+    const ok = await new Promise<'held' | 'free' | false>((resolveWait) => {
+      const waiter = { lane: laneKey, agentId, roomId, grant: resolveWait };
       lock.waiters.push(waiter);
       ac.signal.addEventListener(
         'abort',
@@ -6152,10 +6722,10 @@ export class Core {
     });
     st.waiting = null;
     if (!this.started) {
-      if (ok) this.releaseWorkspace(st, key);
+      if (ok === 'held') this.releaseWorkspace(st, key);
       return false; // shutting down: deliveries stay queued in the store
     }
-    if (ok) return true;
+    if (ok) return ok;
     if (st.quietCancel) {
       // Its queued work was taken back meanwhile (a workflow step cancelled or given to another member).
       st.quietCancel = false;
@@ -6204,7 +6774,17 @@ export class Core {
     }
     lock.holder = next.lane;
     lock.holderAgent = next.agentId;
-    next.grant(true);
+    next.grant('held');
+  }
+
+  /** The chat now lets its members share a folder: its lanes waiting for one go on without it. */
+  private freeFolderWaiters(roomId: string): void {
+    for (const lock of this.workspaceLocks.values()) {
+      for (const w of lock.waiters.filter((x) => x.roomId === roomId)) {
+        lock.waiters.splice(lock.waiters.indexOf(w), 1);
+        w.grant('free');
+      }
+    }
   }
 
   private markSessionUsed(agentId: string, roomId: string) {
@@ -6273,6 +6853,7 @@ export class Core {
     const wasAvailable = adapter.describe().available;
     const chat = agent.runtimeKind === 'chat';
     const browserOn = !chat && !!agent.browser && !!this.browserBaseUrl && caps.teamMcp;
+    const desktopOn = !!agent.desktop && !!this.desktopBaseUrl && desktopRuntime(agent.runtimeKind, caps.teamMcp);
     const contextKey = contextKeyOf(agent);
     const extraDirs = this.extraDirsFor(agent, roomId);
     const dirsKey = JSON.stringify(extraDirs);
@@ -6283,8 +6864,9 @@ export class Core {
     if (cached) {
       // Turned on or off (or context settings that are set when the session opens, or the chat's other folders,
       // changed) since it opened: reopened on the same native session (where the runtime can resume one).
-      const same = (this.sessionBrowser.get(cached) ?? false) === browserOn && (this.sessionContext.get(cached) ?? '') === contextKey &&
-        (this.sessionDirs.get(cached) ?? '[]') === dirsKey;
+      const same = (this.sessionBrowser.get(cached) ?? false) === browserOn && (this.sessionDesktop.get(cached) ?? false) === desktopOn &&
+        (this.sessionContext.get(cached) ?? '') === contextKey &&
+        (this.sessionDirs.get(cached) ?? '[]') === dirsKey && cached.alive?.() !== false;
       if (same || !caps.resume) {
         this.markSessionUsed(agent.id, roomId);
         return cached;
@@ -6295,7 +6877,12 @@ export class Core {
     }
     // Closed for being idle a moment ago: the runtime lets go of it before it is resumed.
     await this.sessionClosing.get(key);
-    const binding = this.store.getBinding(agent.id, roomId);
+    let binding = this.store.getBinding(agent.id, roomId);
+    if (!blind && binding && binding.status !== 'closed' && usesRoomWorkspace(agent.runtimeKind) &&
+        !(binding.workspace && agent.workspace && sameFolder(binding.workspace, agent.workspace))) {
+      this.resetSession(agent.id, roomId);
+      binding = this.store.getBinding(agent.id, roomId);
+    }
     if (agent.providerId && !chat) throw this.legacyProviderError(agent);
     // Chat members call the Team tools in-process: no token or URL.
     const teamMcp = chat
@@ -6304,6 +6891,7 @@ export class Core {
         ? { serverName: TEAM_MCP_SERVER, url: this.teamBaseUrl + this.issueTeamToken(agent.id, roomId) }
         : undefined;
     const browserMcp = browserOn ? { serverName: BROWSER_MCP_SERVER, url: this.browserBaseUrl + this.issueTeamToken(agent.id, roomId) } : undefined;
+    const desktopMcp = desktopOn ? { serverName: DESKTOP_MCP_SERVER, url: this.desktopBaseUrl + this.issueTeamToken(agent.id, roomId) } : undefined;
     // Fixed rules go in once per native session where the runtime has an official option for it. A resumed session
     // keeps what it was started with: only one started with exactly this text gets it again (Claude Code records the
     // system prompt on the first request anyway); older sessions keep receiving the rules in every turn.
@@ -6315,7 +6903,13 @@ export class Core {
       const a = this.store.getAgent(agent.id);
       return a ? this.ownBilling(a) : null;
     };
-    const onBilling = (b: RuntimeBilling) => this.noteBilling(agent.id, b);
+    const onBilling = (b: RuntimeBilling, model?: string | null) => {
+      this.turnBilling.set(key, b);
+      // A report for a model (pi) from a turn dispatched before the member's settings last changed (here or in another
+      // chat, an explicit model or "follow"): that turn's own billing only, not what this member is told now.
+      if (model !== undefined && this.turnEpoch.get(key) !== (this.configEpoch.get(agent.id) ?? 0)) return;
+      this.noteBilling(agent.id, b);
+    };
     // Saved at once (before the runtime's options are changed); a throw stops that change.
     const onAdapterState = (nativeSessionId: string, state: string | null) => {
       if (!this.store.setBindingAdapterState(agent.id, roomId, nativeSessionId, state)) throw new Error(`no binding for session ${nativeSessionId}`);
@@ -6328,7 +6922,7 @@ export class Core {
         agent,
         roomId,
         teamMcp,
-        ...(browserMcp ? { browserMcp } : {}),
+        ...(browserMcp ? { browserMcp } : {}), ...(desktopMcp ? { desktopMcp } : {}),
         instructions,
         readableDirs,
         ...(extraDirs.length ? { extraDirs } : {}),
@@ -6362,7 +6956,7 @@ export class Core {
           resumeNativeSessionId: binding.nativeSessionId,
           adapterState: binding.adapterState,
           teamMcp,
-          ...(browserMcp ? { browserMcp } : {}),
+          ...(browserMcp ? { browserMcp } : {}), ...(desktopMcp ? { desktopMcp } : {}),
           instructions: same ? instructions : undefined,
           readableDirs,
           ...(extraDirs.length ? { extraDirs } : {}),
@@ -6398,7 +6992,7 @@ export class Core {
         throw new SessionChoicePending();
       }
     } else {
-      session = await adapter.openSession({ agent, roomId, teamMcp, ...(browserMcp ? { browserMcp } : {}), instructions, readableDirs, ...(extraDirs.length ? { extraDirs } : {}), ...(retiredDirs.length ? { retiredDirs } : {}), language, billing, onBilling, onAdapterState, onLateUsage, onContext });
+      session = await adapter.openSession({ agent, roomId, teamMcp, ...(browserMcp ? { browserMcp } : {}), ...(desktopMcp ? { desktopMcp } : {}), instructions, readableDirs, ...(extraDirs.length ? { extraDirs } : {}), ...(retiredDirs.length ? { retiredDirs } : {}), language, billing, onBilling, onAdapterState, onLateUsage, onContext });
     }
     // The runtime found its login again while opening (Claude Code logged in since detection): shown as available.
     if (!wasAvailable && adapter.describe().available) {
@@ -6413,6 +7007,7 @@ export class Core {
       runtimeKind: agent.runtimeKind,
       nativeSessionId: session.nativeSessionId,
       instructionsVersion: sessionVersion,
+      workspace: agent.workspace && realPath(agent.workspace),
     });
     this.saveAdapterState(agent.id, roomId, session);
     if (version !== null && sessionVersion === version) this.standing.set(session, version);
@@ -6428,6 +7023,7 @@ export class Core {
       if (!repeat) for (const w of [session.permission.mismatch, session.permission.risky]) if (w) this.systemNotice(roomId, N('turn.mismatch', { text: w }));
     }
     this.sessionBrowser.set(session, browserOn);
+    this.sessionDesktop.set(session, desktopOn);
     this.sessionContext.set(session, contextKey);
     this.sessionDirs.set(session, dirsKey);
     if (extraDirs.length) this.store.addGivenDirs(roomId, agent.id, extraDirs);
@@ -6482,7 +7078,7 @@ export class Core {
    * folder relative upload paths start in, its language, and its permission mode's kind: `full` (no approvals),
    * `auto` (the runtime's own reviewer decides) or `ask`.
    */
-  browserTarget(id: TeamIdentity): { agent: Agent; workDir: string | null; lang: AgentLanguage; mode: BrowserApprovalMode; signal: AbortSignal } | { refused: 'gone' | 'off' | 'noTurn' } {
+  browserTarget(id: TeamIdentity): { agent: Agent; workDir: string | null; lang: AgentLanguage; mode: BrowserApprovalMode; readOnly: boolean; signal: AbortSignal } | { refused: 'gone' | 'off' | 'noTurn' } {
     const agent = this.store.getAgent(id.agentId);
     if (!agent || agent.deletedAt || !this.store.getRoom(id.roomId) || !this.store.isMember(id.roomId, id.agentId)) return { refused: 'gone' };
     if (!agent.browser) return { refused: 'off' };
@@ -6491,11 +7087,29 @@ export class Core {
     const mode = sink.permissionMode;
     return {
       agent,
-      workDir: this.store.memberWorkspace(id.roomId, id.agentId) ?? agent.workspace,
+      workDir: this.inRoom(agent, id.roomId).workspace,
       lang: this.languageOf(id.agentId, id.roomId),
       mode: browserApprovalMode(mode),
+      // A read-only review: what would be asked fails instead (#21558).
+      readOnly: sink.readOnly,
       signal: sink.signal,
     };
+  }
+
+  /** What a desktop control call of a runtime member needs (refusal when it may not operate apps now). */
+  desktopTarget(id: TeamIdentity): { agent: Agent; lang: AgentLanguage; readOnly: boolean; signal: AbortSignal } | { refused: 'gone' | 'off' | 'noTurn' } {
+    const agent = this.store.getAgent(id.agentId);
+    if (!agent || agent.deletedAt || !this.store.getRoom(id.roomId) || !this.store.isMember(id.roomId, id.agentId)) return { refused: 'gone' };
+    if (!agent.desktop) return { refused: 'off' };
+    const sink = this.turnSinks.get(`${id.agentId}:${id.roomId}`);
+    if (!sink || sink.signal.aborted) return { refused: 'noTurn' };
+    return { agent, lang: this.languageOf(id.agentId, id.roomId), readOnly: sink.readOnly, signal: sink.signal };
+  }
+
+  /** Whether `turn` is still the turn the member (`agentId:roomId`) runs. */
+  turnRunning(member: string, turn: AbortSignal): boolean {
+    const sink = this.turnSinks.get(member);
+    return !!sink && sink.signal === turn && !turn.aborted;
   }
 
   private saveAdapterState(agentId: string, roomId: string, session: AgentSession) {
@@ -6825,6 +7439,18 @@ function checkContextSettings(
   return { contextWindow, autoCompact, contextTier };
 }
 
+/**
+ * Runtimes desktop control is offered to: Team MCP runtimes but API members. Codex too: its CLI alone has no computer
+ * use of its own (#25802).
+ */
+function desktopRuntime(kind: RuntimeKind, teamMcp: boolean): boolean {
+  return teamMcp && kind !== 'chat';
+}
+
+function desktopRefused(runtime: string): CoreError {
+  return new CoreError(400, L('{runtime} 成员不能使用 Harness Team 的电脑操作', '{runtime} members cannot use Harness Team’s desktop control', { runtime }));
+}
+
 /** A runtime that cannot be used right now (with its own reason when it gave one). */
 function browserRefused(runtime: string): CoreError {
   return new CoreError(400, L('{runtime} 成员不能使用 Harness Team 的浏览器', '{runtime} members cannot use the Harness Team browser', { runtime }));
@@ -6964,6 +7590,18 @@ export function capActivityDetail(detail: string | null | undefined): string | n
 
 /** A folder inside a member worktree made by Harness Team (`<repo>.ht-worktrees/<handle>`). */
 const isWorktreePath = (p: string) => pathKey(projectDirOf(p)) !== pathKey(resolve(p));
+
+function needsFolderValidation(a: Agent): boolean {
+  return usesRoomWorkspace(a.runtimeKind) && !!(a.model || a.effort || a.speed || a.permissionMode);
+}
+
+function needsFolderModelProbe(a: Agent): boolean {
+  return !!(a.model || a.effort || (a.speed && a.speed !== STANDARD_SPEED));
+}
+
+function folderConfigSnapshot(members: Agent[]): string {
+  return JSON.stringify([...members].sort((a, b) => a.id.localeCompare(b.id)).map(a => [a.id, a.model, a.effort, a.speed, a.permissionMode]));
+}
 
 /**
  * Creates `<repo-parent>/<repo-name>.ht-worktrees/<handle>` as a Git worktree on a new branch `ht/<handle>` from the

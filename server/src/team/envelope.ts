@@ -15,6 +15,7 @@ import type { Agent, AgentLanguage, AttachmentInfo, Message, Room } from '../../
 export const TEAM_MCP_SERVER = 'harness_team';
 /** MCP server name of Harness Team's browser for runtime members (Agent.browser). */
 export const BROWSER_MCP_SERVER = 'harness_browser';
+export const DESKTOP_MCP_SERVER = 'harness_desktop';
 
 interface Texts {
   trigger: string;
@@ -234,7 +235,7 @@ export function instructionsVersion(text: string): string {
 const TRIGGER_MAX = 12_000;
 const CONTEXT_MAX = 1_500;
 
-const RUNTIME_LABEL: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', dsh: 'DeepSeek Harness', opencode: 'OpenCode', cursor: 'Cursor', grok: 'Grok', kimi: 'Kimi Code', copilot: 'GitHub Copilot', codebuddy: 'CodeBuddy Code', chat: 'API', mock: 'Mock' };
+const RUNTIME_LABEL: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', dsh: 'DeepSeek Harness', opencode: 'OpenCode', cursor: 'Cursor', grok: 'Grok', kimi: 'Kimi Code', copilot: 'GitHub Copilot', codebuddy: 'CodeBuddy Code', pi: 'pi', chat: 'API', mock: 'Mock' };
 
 /** A member working in the same folder: the seqs of the messages its turn handles, or null when in another chat. */
 export interface FolderPeer {

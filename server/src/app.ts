@@ -1,13 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { closeSync, createReadStream, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { errorNotice, L, NoticeError, type NoticeText, zhText } from '../../shared/notices.ts';
-import { AGENT_AVATAR_MAX, AGENT_AVATAR_RE, ATTACHMENT_LIMITS, SIDEBAR_ORDER_LIMITS, CHAT_API_FORMATS, CHAT_MODEL_FIELD_NAMES, DEFAULT_CHAT_MEMBER, IMAGE_MIME_TYPES, USAGE_GROUPS } from '../../shared/protocol.ts';
+import { AGENT_AVATAR_MAX, AGENT_AVATAR_RE, ATTACHMENT_LIMITS, SIDEBAR_ORDER_LIMITS, CHAT_API_FORMATS, CHAT_MODEL_FIELD_NAMES, DEFAULT_CHAT_MEMBER, IMAGE_MIME_TYPES, USAGE_GROUPS, WORKFLOW_RULING_TEXT_MAX } from '../../shared/protocol.ts';
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
-import type { BrowserSettingsResponse, HandoffPreview, KimiWebbridgeResponse, KimiWebbridgeState, OlderMessages, PostMessageResponse, SaveWorkflowTemplateRequest, ServerEvent, UiPrefsSnapshot, VoiceState, WorkflowStartRequest, WorkflowTemplateList } from '../../shared/protocol.ts';
+import type { BrowserSettingsResponse, DesktopSettingsResponse, HandoffPreview, KimiWebbridgeResponse, KimiWebbridgeState, OlderMessages, PostMessageResponse, SaveWorkflowTemplateRequest, ServerEvent, UiPrefsSnapshot, VoiceState, WorkflowStartRequest, WorkflowTemplateList } from '../../shared/protocol.ts';
 import { AntigravityAdapter, type AntigravityAdapterOptions } from './adapters/antigravity/adapter.ts';
 import { DshAdapter, type DshAdapterOptions } from './adapters/dsh/adapter.ts';
 import { OpenCodeAdapter, type OpenCodeAdapterOptions } from './adapters/opencode/adapter.ts';
@@ -16,10 +16,12 @@ import { GrokAdapter, type GrokAdapterOptions } from './adapters/grok/adapter.ts
 import { KimiAdapter, type KimiAdapterOptions, kimiWebbridgeState } from './adapters/kimi/adapter.ts';
 import { CopilotAdapter, type CopilotAdapterOptions } from './adapters/copilot/adapter.ts';
 import { CodeBuddyAdapter } from './adapters/codebuddy/adapter.ts';
+import { PiAdapter, type PiAdapterOptions } from './adapters/pi/adapter.ts';
 import type { AcpAdapterOptions } from './adapters/acp/adapter.ts';
 import { ClaudeAdapter, type ClaudeAdapterOptions } from './adapters/claude/adapter.ts';
 import { CodexAdapter, type CodexAdapterOptions, readHold } from './adapters/codex/adapter.ts';
 import { codexHome } from './adapters/codex/desktop-update.ts';
+import { clearSystemEnd, readSystemEnds } from '../../shared/system-end.ts';
 import { MockAdapter } from './adapters/mock.ts';
 import { AdapterRegistry } from './adapters/registry.ts';
 import { Core, CoreError } from './core.ts';
@@ -40,12 +42,15 @@ import {
 import { Store } from './store.ts';
 import type { DetectedRuntimes } from './harnesses.ts';
 import { claudeProjectsDir, claudeRecentWorkspaces, DirListError, listDirectories, recentWorkspaces } from './workspaces.ts';
-import { realPath, relativeInside } from './path-key.ts';
+import { pathsOverlap, realPath, relativeInside } from './path-key.ts';
 import { TEAM_MCP_PATH, createTeamMcpHandler, runTeamTool, teamToolsFor } from './team/mcp.ts';
 import { runTerminalTool } from './team/terminal-tools.ts';
 import { ShareError, Shares, SHARE_KEY_CHARS, SHARE_MAX_BYTES } from './shares.ts';
 import { BROWSER_MCP_PATH, createBrowserMcpHandler } from './team/browser-mcp.ts';
-import { commandEnv } from './adapters/chat/coding-tools.ts';
+import { DESKTOP_MCP_PATH, createDesktopMcpHandler } from './team/desktop-mcp.ts';
+import { DesktopService } from './desktop/service.ts';
+import { DesktopSettingsFile } from './desktop/settings.ts';
+import { commandEnv, killTree } from './adapters/chat/coding-tools.ts';
 import { isSecretName } from './adapters/chat/project-tools.ts';
 import { ChatAdapter, type ChatHost } from './adapters/chat/adapter.ts';
 import { mergeUiPrefs, parseUiPrefs, UiPrefsFile } from './ui-prefs.ts';
@@ -74,6 +79,7 @@ export interface AppOptions {
   /** OS appearance as reported by the desktop shell (not by paired devices). */
   systemTheme?: UiPrefsSnapshot['systemTheme'];
   dataDir: string;
+  managedWorkspacesDir?: string;
   /** Directory with the built web UI (production). */
   webDistDir?: string;
   /** Use Vite dev middleware instead of the built UI. */
@@ -115,8 +121,17 @@ export interface AppOptions {
   copilot?: CopilotAdapterOptions | null;
   /** Register Tencent?s official CodeBuddy Code ACP server. */
   codebuddy?: AcpAdapterOptions | null;
+  /** Register the pi coding agent through its own RPC mode (`pi --mode rpc`). Omitted = unavailable. */
+  pi?: PiAdapterOptions | null;
+  /**
+   * Harness Team's desktop control (members operate Windows apps through Cua Driver). Default: the driver found on this
+   * computer. Tests: a fake driver started as `command ...argsPrefix mcp`. false = not offered.
+   */
+  desktop?: { command: string; argsPrefix?: string[] } | false;
+  /** The desktop shell: whether desktop control steps are under way (it offers its stop key while they are). */
+  onDesktopBusy?: (busy: boolean) => void;
   /** Why a real runtime has no adapter at start (shown on its card in the add-member form). */
-  missingRuntimes?: { codex?: NoticeText; claude?: NoticeText; antigravity?: NoticeText; dsh?: NoticeText; opencode?: NoticeText; cursor?: NoticeText; grok?: NoticeText; kimi?: NoticeText; copilot?: NoticeText; codebuddy?: NoticeText };
+  missingRuntimes?: { codex?: NoticeText; claude?: NoticeText; antigravity?: NoticeText; dsh?: NoticeText; opencode?: NoticeText; cursor?: NoticeText; grok?: NoticeText; kimi?: NoticeText; copilot?: NoticeText; codebuddy?: NoticeText; pi?: NoticeText };
   /** Detects the CLIs again (POST /api/runtimes/detect), so installing or logging in needs no restart. */
   detectRuntimes?: () => Promise<DetectedRuntimes>;
   /** Tests only: how npm's newest version of a CLI is read (default: registry.npmjs.org). */
@@ -152,6 +167,8 @@ export interface RunningApp {
   /** The voice input component now. */
   readonly voice: VoiceState;
   setSystemTheme(theme: NonNullable<UiPrefsSnapshot['systemTheme']>): void;
+  /** The desktop shell's stop key: every desktop control step under way ends now. */
+  stopDesktop(): number;
   /** `resume`: continue the running turns at the next start (the user chose that when quitting). */
   close(opts?: { resume?: boolean }): Promise<void>;
 }
@@ -175,7 +192,7 @@ const CreateRoom = z.object({
   agentLanguage: AgentLanguageSchema.optional(),
   parallelInFolder: z.boolean().optional(),
 });
-const RuntimeKindSchema = z.enum(['mock', 'codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy', 'chat']);
+const RuntimeKindSchema = z.enum(['mock', 'codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy', 'pi', 'chat']);
 /** Any mode a runtime offers (PERMISSION_MODES); the Core checks it belongs to the member's runtime. */
 const PermissionModeSchema = z.enum([
   'manual',
@@ -199,6 +216,7 @@ const PermissionModeSchema = z.enum([
   'autopilot',
 ]);
 const CreateAgent = z.object({
+  roomId: z.string().min(1).max(100).optional(),
   handle: z.string().max(100).nullable().optional(),
   displayName: z.string().max(200),
   runtimeKind: RuntimeKindSchema,
@@ -206,6 +224,7 @@ const CreateAgent = z.object({
   worktree: z.boolean().optional(),
   model: z.string().max(200).nullable().optional(),
   effort: z.string().max(40).nullable().optional(),
+  billingShown: z.enum(['subscription', 'metered_api']).nullable().optional(),
   speed: z.string().max(40).nullable().optional(),
   contextWindow: z.number().nullable().optional(),
   autoCompact: z.number().nullable().optional(),
@@ -217,15 +236,19 @@ const CreateAgent = z.object({
   language: AgentLanguageSchema.nullable().optional(),
   chrome: z.boolean().optional(),
   browser: z.boolean().optional(),
+  desktop: z.boolean().optional(),
   providerId: z.string().max(100).nullable().optional(),
   chat: z.lazy(() => NewChatMemberSchema).optional(),
 });
 /** Only display name / model / effort / speed / context settings / permission mode / avatar / language / Claude in Chrome are editable. Strict: handle, runtime or workspace in the body is refused. */
 const UpdateAgent = z
   .object({
+    roomId: z.string().min(1).max(100).optional(),
+    roomWorkspace: z.string().max(1000).nullable().optional(),
     displayName: z.string().max(200).optional(),
     model: z.string().max(200).nullable().optional(),
     effort: z.string().max(40).nullable().optional(),
+    billingShown: z.enum(['subscription', 'metered_api']).nullable().optional(),
     speed: z.string().max(40).nullable().optional(),
     contextWindow: z.number().nullable().optional(),
     autoCompact: z.number().nullable().optional(),
@@ -238,9 +261,14 @@ const UpdateAgent = z
     language: AgentLanguageSchema.nullable().optional(),
     chrome: z.boolean().optional(),
     browser: z.boolean().optional(),
+    desktop: z.boolean().optional(),
     // Only the settings changed (merged over the member's): another window's change to another one stays.
     chat: z.lazy(() => ChatMemberPatchSchema).optional(),
   })
+  .strict();
+/** One switch of the desktop control settings changed (merged over what is saved). */
+const DesktopSettingsSchema = z
+  .object({ change: z.object({ allowForeground: z.boolean().optional(), guardFullscreen: z.boolean().optional(), removeAlwaysApp: z.string().min(1).max(4000).optional() }).strict() })
   .strict();
 const BrowserModeSchema = z.enum(['embedded', 'external']);
 const BrowserSettingsSchema = z.union([z.object({ mode: BrowserModeSchema }).strict(), z.object({
@@ -332,6 +360,7 @@ const PostMessage = z.object({
   body: z.string(),
   clientMessageId: z.string(),
   attachmentIds: z.array(z.string().max(100)).max(ATTACHMENT_LIMITS.perMessage).optional(),
+  attachmentSources: z.record(z.string().max(100), z.array(z.string().min(1).max(100))).optional(),
   steer: z.boolean().optional(),
   quotedFrom: z.array(z.string().max(100)).max(50).optional(),
   handoff: z
@@ -342,6 +371,7 @@ const PostMessage = z.object({
       whenBusy: z.enum(['wait', 'stop']).optional(),
       readOnly: z.boolean().optional(),
       snapshot: z.string().max(100).optional(),
+      copyBoundAttachments: z.boolean().optional(),
     })
     .optional(),
   // The template is checked by the Core (workflow.ts checkDef).
@@ -373,6 +403,10 @@ const WorkflowActionBody = z.object({
   verdict: z.enum(['pass', 'needs_fix']).optional(),
   suggestions: z.array(z.number().int().min(0).max(19)).max(20).optional(),
   fix: z.array(z.number().int().min(1).max(400)).max(400).optional(),
+  instructions: z.array(z.object({
+    item: z.number().int().min(1).max(400),
+    text: z.string().trim().min(1).max(WORKFLOW_RULING_TEXT_MAX),
+  })).max(400).optional(),
   turns: z.number().int().min(1).max(50).optional(),
   expectedTurnsAllowed: z.number().int().min(0).max(10_000).optional(),
   unlimited: z.boolean().optional(),
@@ -485,6 +519,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   if (opts.kimi) registry.register(new KimiAdapter(opts.kimi));
   if (opts.copilot) registry.register(new CopilotAdapter(opts.copilot));
   if (opts.codebuddy) registry.register(new CodeBuddyAdapter(opts.codebuddy));
+  if (opts.pi) registry.register(new PiAdapter(opts.pi));
   const chatProviders = new ChatProviders(db, new KeyFiles(opts.dataDir, opts.secrets ?? null));
   let chatHost: ChatHost | null = null;
   registry.register(
@@ -515,10 +550,11 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       ...(embedded && { embedded, mode: external ? 'external' as const : 'embedded' as const }),
       unavailable: browserUnavailable(embedded),
       profiles: profiles.map((p) => ({ ...p, token: extensionTokens.has(p.browser, p.dir) })),
-      tokenStore: !embedded && extensionTokens.available,
+      // Also with the Windows embedded browser: a token saved for a profile serves its "local browser" connection.
+      tokenStore: extensionTokens.available,
     };
   };
-  for (const kind of ['codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy'] as const) {
+  for (const kind of ['codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy', 'pi'] as const) {
     const why = opts.missingRuntimes?.[kind];
     if (why && !registry.get(kind)) registry.setMissing(kind, why);
   }
@@ -534,6 +570,34 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   registry.updateOf = (kind) => cliUpdates.update(kind);
   // Codex's desktop update changed, or messages it held back may go out again.
   let coreRef: Core | null = null;
+  // Harness Team's desktop control: one driver for all members, started on the first call (Agent.desktop).
+  const desktopSettings = new DesktopSettingsFile(opts.dataDir);
+  const desktopOpt = opts.desktop;
+  const desktop =
+    desktopOpt === false
+      ? null
+      : new DesktopService({
+          settings: desktopSettings,
+          home: join(opts.dataDir, 'desktop', 'cua'),
+          recordingsDir: join(opts.dataDir, 'desktop', 'recordings'),
+          // The children's environment, plus where the user put the driver (HT_* settings are not passed on to children).
+          env: () => ({ ...commandEnv(process.env, chatProviders.keyEnvNames()), ...(process.env.HT_CUA_DRIVER_PATH ? { HT_CUA_DRIVER_PATH: process.env.HT_CUA_DRIVER_PATH } : {}) }),
+          // This Core, and what started it (the desktop app's main process owns its windows).
+          ownPids: () => new Set([process.pid, process.ppid]),
+          turnRunning: (member, turn) => coreRef?.turnRunning(member, turn) ?? false,
+          killTree,
+          onBusy: (busy) => {
+            bus.publish({ type: 'desktop.busy', busy });
+            opts.onDesktopBusy?.(busy);
+          },
+          ...(desktopOpt
+            ? { detect: async () => ({ launch: { command: desktopOpt.command, argsPrefix: desktopOpt.argsPrefix ?? [], path: desktopOpt.command, version: 'test' }, problem: null }) }
+            : {}),
+        });
+  const desktopSettingsResponse = async (refresh = false): Promise<DesktopSettingsResponse> => ({
+    settings: desktopSettings.get(),
+    ...(desktop ? await desktop.status(refresh) : { driver: null, unavailable: L('电脑操作未启用', 'Desktop control is not enabled') }),
+  });
   registry.onStateChange = () => {
     bus.publish({ type: 'runtimes.updated', runtimes: registry.describeAll() });
     coreRef?.resumeQueues();
@@ -546,6 +610,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   try {
     core = new Core(store, bus, registry, {
       protectedDirs: [opts.dataDir],
+      managedWorkspacesDir: opts.managedWorkspacesDir ?? resolve(opts.dataDir) + '-workspaces',
       attachmentsDir: join(opts.dataDir, 'attachments'),
       browserDir: join(opts.dataDir, 'browser'),
       chatModels: chatProviders,
@@ -553,6 +618,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       relayDelivery: () => teamSettings.get().relayDelivery,
       onBrowserTurnEnd: (signal) => opts.embeddedBrowser?.release(signal),
       onBrowserRoomDeleted: (roomId) => opts.embeddedBrowser?.removeRoom(roomId),
+      onDesktopOff: (agentId) => desktop?.release(agentId, null),
       ...(opts.busyRetryMs ? { busyRetryMs: opts.busyRetryMs } : {}),
     });
     const c = core;
@@ -572,7 +638,10 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       },
     };
     c.terminals = terminals;
-    core.recover();
+    const systemEnds = readSystemEnds(opts.dataDir);
+    // Recovery cards and terminal delivery states must survive even a second shutdown during startup.
+    store.transaction(() => core.recover(systemEnds));
+    for (const end of systemEnds) clearSystemEnd(opts.dataDir, end);
   } catch (e) {
     for (const a of registry.all()) await a.dispose?.().catch(() => {});
     db.close();
@@ -652,6 +721,13 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       registry.setMissing('codebuddy', null);
     } else if (cb instanceof CodeBuddyAdapter) cb.update({ problem: found.codebuddy.missing });
     else registry.setMissing('codebuddy', found.codebuddy.missing);
+    const pa = registry.get('pi');
+    if (found.pi.options) {
+      if (pa instanceof PiAdapter) pa.update(found.pi.options);
+      else registry.register(new PiAdapter(found.pi.options));
+      registry.setMissing('pi', null);
+    } else if (pa instanceof PiAdapter) pa.update({ problem: found.pi.missing });
+    else registry.setMissing('pi', found.pi.missing);
     cliUpdates.setLaunch('codex', launchOf(found.codex.options));
     cliUpdates.setLaunch('claude', launchOf(found.claude.options));
     core.runtimesChanged();
@@ -678,6 +754,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     bus,
     local: () => ({ url: localUrl, token }),
     serverVersion: SERVER_VERSION,
+    desktopBusy: () => desktop?.isBusy ?? false,
   });
   const shares = new Shares(opts.dataDir, { site: () => remote.shareSite(), sign: (m) => remote.signShare(m) });
 
@@ -703,6 +780,11 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     extensionTokens,
     embeddedBrowser: opts.embeddedBrowser,
   });
+  const desktopMcp = desktop
+    ? createDesktopMcpHandler({ core, service: desktop, serverVersion: SERVER_VERSION, allowedHosts: () => policy.allowedHosts, auditLog: opts.teamMcpAuditLog })
+    : null;
+  // A member that left the chat (or a deleted chat) keeps nothing it was allowed; turning off its browser only is not that.
+  const desktopReleased = desktop ? core.onRelease((agentId, roomId, why) => (why === 'browser' ? undefined : desktop.release(agentId, roomId))) : () => {};
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 64 * 1024,
@@ -757,6 +839,10 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     if (url.pathname.startsWith(BROWSER_MCP_PATH)) {
       // Same token as Team MCP; only answered while the member's browser is on and it runs a turn there.
       return browserMcp.handle(req, res, url.pathname.slice(BROWSER_MCP_PATH.length));
+    }
+    if (desktopMcp && url.pathname.startsWith(DESKTOP_MCP_PATH)) {
+      // Same token as Team MCP; only answered while the member's desktop control is on and it runs a turn there.
+      return desktopMcp.handle(req, res, url.pathname.slice(DESKTOP_MCP_PATH.length));
     }
 
     if (url.pathname.startsWith('/api/')) {
@@ -851,7 +937,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     if (a === 'rooms' && b && c === 'settings' && !d && method === 'POST') {
       const body = UpdateRoom.parse(await readJson(req));
-      return sendJson(res, 200, { room: core.updateRoom(b, body) });
+      return sendJson(res, 200, { room: await core.updateRoom(b, body) });
     }
     if (a === 'rooms' && b && c === 'schedules') {
       if (!d && method === 'POST') return sendJson(res, 201, { schedule: core.createSchedule(b, CreateSchedule.parse(await readJson(req))) });
@@ -864,7 +950,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     }
     if (a === 'rooms' && b && c === 'members' && !d && method === 'POST') {
       const body = AddMember.parse(await readJson(req));
-      core.addMember(b, body.agentId, body.defaultReply === true, body.inRoomFolder === true, body.worktree === true);
+      await core.addMember(b, body.agentId, body.defaultReply === true, body.inRoomFolder === true, body.worktree === true);
       return sendJson(res, 200, { ok: true });
     }
     if (a === 'rooms' && b && c === 'members' && d === 'order' && parts.length === 4 && method === 'PUT') {
@@ -912,7 +998,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
           return sendJson(res, 201, { message } satisfies PostMessageResponse);
         }
         await core.prepareMessage(b, body.body);
-        const sent = core.sendUserMessage(b, body.body, body.clientMessageId, body.attachmentIds ?? [], body.steer ?? false, undefined, body.quotedFrom ?? []);
+        const sent = core.sendUserMessage(b, body.body, body.clientMessageId, body.attachmentIds ?? [], body.steer ?? false,
+          undefined, body.quotedFrom ?? [], undefined, body.attachmentSources);
         return sendJson(res, 201, { message: sent.message, ...(body.steer ? { queued: sent.queued } : {}) } satisfies PostMessageResponse);
       }
     }
@@ -930,20 +1017,24 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       const bytes = await readRaw(req, Math.max(ATTACHMENT_LIMITS.imageBytes, ATTACHMENT_LIMITS.fileBytes));
       return sendJson(res, 201, { attachment: core.uploadAttachment(b, name, bytes) });
     }
-    if (a === 'rooms' && b && c === 'attachments' && d && e === 'draft' && parts.length === 5 && method === 'HEAD') {
+    if (a === 'rooms' && b && c === 'attachments' && d && e === 'draft' && parts.length === 5 && (method === 'HEAD' || method === 'GET')) {
       res.setHeader('Cache-Control', 'no-store');
       const { path, info } = core.attachmentFile(d);
-      if (info.roomId !== b || !existsSync(path)) throw new HttpError(404, 'attachment not found');
+      if (info.roomId !== b) throw new HttpError(404, 'attachment not found');
+      if (method === 'GET') return sendJson(res, 200, { unboundSince: info.messageId === null ? info.createdAt : null });
+      if (!existsSync(path)) throw new HttpError(404, 'attachment not found');
       const clientMessageId = url.searchParams.get('clientMessageId');
-      // A lost response can be retried with the same files. A different message needs its own upload.
-      if (info.messageId !== null && (!clientMessageId || store.findByClientMessageId(b, clientMessageId)?.id !== info.messageId)) {
+      if (info.messageId !== null && (!clientMessageId || store.findByClientMessageId(b, clientMessageId)?.id !== info.messageId) &&
+          !store.isHandoffAttachment(info, url.searchParams.get('handoffSource'), url.searchParams.get('handoffTarget')) &&
+          !store.isSubmittedChatAttachment(info, url.searchParams.getAll('copyFrom'))) {
         throw new HttpError(409, 'attachment already sent');
       }
       res.statusCode = 204;
       return res.end();
     }
     if (a === 'attachments' && b && !c && method === 'DELETE') {
-      core.deleteAttachment(b);
+      const { unboundSince } = z.object({ unboundSince:z.string().max(64).nullable().optional() }).parse(await readJson(req));
+      core.deleteAttachment(b, unboundSince);
       return sendJson(res, 200, { ok: true });
     }
     if (a === 'attachments' && b && c === 'raw' && !d && (method === 'GET' || method === 'HEAD')) {
@@ -967,9 +1058,12 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       // they are, text as plain text.
       const rooms = core.listRooms();
       const f = workspaceFile(url.searchParams.get('path'), [
-        ...rooms.flatMap((r) => [r.projectDir, ...(r.extraDirs ?? []), ...Object.values(r.memberWorkspaces ?? {})]),
+        ...rooms.flatMap((r) => [r.projectDir, core.managedFileRoot(r), ...(r.extraDirs ?? []), ...Object.values(r.memberWorkspaces ?? {})]),
         ...core.listAgents().map((m) => m.workspace),
-      ]);
+      ], real => {
+        const row = store.db.prepare('SELECT real_root FROM historical_file_links WHERE real_file=? LIMIT 1').get(real);
+        return typeof row?.real_root === 'string' && !pathsOverlap(opts.dataDir, row.real_root) ? row.real_root : null;
+      });
       res.statusCode = 200;
       res.setHeader('Content-Type', f.type);
       res.setHeader('Content-Length', String(f.size));
@@ -1063,7 +1157,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       return sendJson(res, 200, { ok: true });
     }
     if (a === 'agents' && b && c === 'commands' && !d && method === 'GET') {
-      return sendJson(res, 200, await core.agentCommands(b, url.searchParams.get('refresh') === '1'));
+      return sendJson(res, 200, await core.agentCommands(b, url.searchParams.get('refresh') === '1', url.searchParams.get('roomId')));
     }
     if (a === 'agents' && b && !c && method === 'PATCH') {
       const raw = await readJson(req);
@@ -1208,6 +1302,17 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
         return sendJson(res, 200, { settings: next });
       }
     }
+    if (a === 'desktop' && b === 'stop' && !c && method === 'POST') {
+      // The user's Stop: every desktop step under way ends now (#25930).
+      return sendJson(res, 200, { stopped: desktop?.stopAll() ?? 0 });
+    }
+    if (a === 'desktop-settings' && !b) {
+      if (method === 'GET') return sendJson(res, 200, await desktopSettingsResponse(url.searchParams.get('refresh') === '1'));
+      if (method === 'PUT') {
+        desktopSettings.set(DesktopSettingsSchema.parse(await readJson(req)).change);
+        return sendJson(res, 200, await desktopSettingsResponse());
+      }
+    }
     if (a === 'browser-settings' && !b) {
       if (method === 'GET') return sendJson(res, 200, browserSettingsResponse());
       if (method === 'PUT') {
@@ -1322,6 +1427,10 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
         throw e;
       }
     }
+    if (a === 'messages' && b && c === 'answer' && parts.length === 3 && method === 'POST') {
+      const { answers } = z.object({ answers: z.array(z.string().min(1).max(20000)).min(1) }).parse(await readJson(req));
+      return sendJson(res, 200, { message: core.answerMemberQuestion(b, answers) });
+    }
     if (a === 'messages' && b && c === 'withdraw' && !d && method === 'POST') {
       // The local user takes back a queued message of theirs (cookie-authenticated user API only).
       return sendJson(res, 200, core.withdrawMessage(b));
@@ -1394,7 +1503,7 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       return sendJson(res, 200, { def: core.checkWorkflowTemplate(body.def) });
     }
     if (a === 'workflows' && b && c === 'actions' && !d && method === 'POST') {
-      const body = WorkflowActionBody.parse(await readJson(req));
+      const body = WorkflowActionBody.parse(await readJson(req, WORKFLOW_BODY_MAX));
       return sendJson(res, 200, { run: core.workflowAction(b, body) });
     }
     if (a === 'handoff' && b === 'preview' && !c && method === 'POST') {
@@ -1488,7 +1597,8 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     const send = (ev: ServerEvent) => {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(ev));
     };
-    send({ type: 'hello', serverVersion: SERVER_VERSION, eventSeq: bus.currentSeq });
+    // With what a page cannot learn from later events alone: whether members operate this computer now.
+    send({ type: 'hello', serverVersion: SERVER_VERSION, eventSeq: bus.currentSeq, desktopBusy: desktop?.isBusy ?? false });
     const unsubscribe = bus.subscribe(send);
     // Client -> server traffic is not used yet; commands go through the HTTP API.
     ws.on('message', () => {});
@@ -1519,7 +1629,11 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
   updateLockUrl(lock, url);
   voice.start();
   cliUpdates.start();
-  core.start(opts.teamMcp === false ? null : `${url}${TEAM_MCP_PATH}`, opts.teamMcp === false ? null : `${url}${BROWSER_MCP_PATH}`);
+  core.start(
+    opts.teamMcp === false ? null : `${url}${TEAM_MCP_PATH}`,
+    opts.teamMcp === false ? null : `${url}${BROWSER_MCP_PATH}`,
+    opts.teamMcp === false || !desktopMcp ? null : `${url}${DESKTOP_MCP_PATH}`,
+  );
 
   return {
     url,
@@ -1532,6 +1646,9 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
     get voice() {
       return voice.state();
     },
+    stopDesktop() {
+      return desktop?.stopAll() ?? 0;
+    },
     setSystemTheme(theme) {
       if (theme === systemTheme) return;
       systemTheme = theme;
@@ -1541,10 +1658,11 @@ export async function startApp(opts: AppOptions): Promise<RunningApp> {
       cliUpdates.stop();
       remote.close();
       shares.close();
-      await terminals.closeAll();
-      await voice.close();
-      await core.shutdown(opts);
+      // Snapshot active lanes immediately, before closing peripherals gives native processes time to exit.
+      await Promise.all([core.shutdown(opts), terminals.closeAll(), voice.close()]);
       await browserMcp.close();
+      desktopReleased();
+      await desktop?.close();
       for (const a of registry.all()) await a.dispose?.().catch(() => {});
       for (const client of wss.clients) client.terminate();
       wss.close();
@@ -1624,7 +1742,7 @@ const INLINE_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'ima
  * is served as: an image or PDF by its extension, otherwise plain text unless its first bytes look binary. Never HTML or
  * SVG, so nothing in a workspace runs as a page.
  */
-export function workspaceFile(path: string | null, roots: (string | null | undefined)[]): { path: string; size: number; type: string } {
+export function workspaceFile(path: string | null, roots: (string | null | undefined)[], historicalRoot?: (real: string) => string | null): { path: string; size: number; type: string } {
   if (!path || !isAbsolute(path)) throw new HttpError(400, 'path must be absolute');
   let real: string;
   let st;
@@ -1643,6 +1761,11 @@ export function workspaceFile(path: string | null, roots: (string | null | undef
       return [];
     }
   });
+  if (!rels.length && historicalRoot) {
+    const root = historicalRoot(real);
+    const rel = root && relativeInside(root, real);
+    if (rel) rels.push(rel);
+  }
   if (!rels.length) throw new HttpError(403, L('只能打开群聊或成员文件夹里的文件', 'Only files in a chat’s or member’s folder can be opened'));
   // What the model tools never read is not opened here either: files that usually hold secrets, and git's own folder.
   if (rels.some((rel) => rel.split('/').some((part) => isSecretName(part) || part.toLowerCase() === '.git')))

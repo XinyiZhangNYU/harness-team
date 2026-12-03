@@ -648,9 +648,10 @@ export interface StepPackageInput {
     ruled: number;
     /** The places (from 0) of the points the user ruled to fix; absent: the last `ruled` before the adopted ones. */
     ruledAt?: number[];
+    instructionsAt?: ReadonlyMap<number, string>;
   } | null;
   /** Review steps after a fix: what that fix was to handle, with how the fixer answered each item. */
-  checklist: { reviewer: string; adopted: boolean; items: { text: string; response: WorkflowResponse | null }[] } | null;
+  checklist: { reviewer: string; adopted: boolean; items: { text: string; instruction?: string; response: WorkflowResponse | null }[] } | null;
   /** The previous step's turn as a handoff package (without its own instruction and task). */
   previous: string | null;
   /** Review steps: the brief the previous task step left (a blind review gets the scope, the checks and the design). */
@@ -682,6 +683,10 @@ export function buildStepPackage(p: StepPackageInput): string {
   out.push('', zh ? `任务（#${p.taskSeq}，用户）：` : `Task (#${p.taskSeq}, from the user):`, quote(quiet(clip(task, TASK_MAX))));
   if (p.attachments.length) out.push(zh ? '  附件：' : '  Attachments:', ...p.attachments.slice(0, 10).map((f) => `  - ${clip(f, 300)}`));
   const one = (s: string) => quiet(s.replace(/\s*\n\s*/g, ' '));
+  const instructionLines = (text: string) => [
+    zh ? '   用户裁决（按以下意见处理）：' : '   User ruling (follow these instructions):',
+    ...text.split('\n').map((line) => `   > ${line}`),
+  ];
   /**
    * Numbered lines, every item in full (`extra`: lines under an item): they are what the step is to handle or check,
    * and their number is what responses, upheld points and rulings refer to. Their count and length are capped when stored.
@@ -703,7 +708,9 @@ export function buildStepPackage(p: StepPackageInput): string {
           '',
           p.fix.decided === 'pass'
             ? zh
-              ? '用户在工作流卡片上决定：算通过；有分歧的条目中，下面这些按审计修'
+              ? p.fix.instructionsAt?.size
+                ? '用户在工作流卡片上决定：算通过；下面的分歧按逐条裁决处理'
+                : '用户在工作流卡片上决定：算通过；有分歧的条目中，下面这些按审计修'
               : 'The user decided on the workflow card: passed; of the disputed points, the ones below are to be fixed'
             : zh
               ? '用户在工作流卡片上决定：需要修复'
@@ -714,9 +721,11 @@ export function buildStepPackage(p: StepPackageInput): string {
       if (r?.summary) out.push(quote(quiet(r.summary)));
       const ruledAt = new Set(p.fix.ruledAt ?? Array.from({ length: p.fix.ruled }, (_, k) => plain - p.fix!.ruled + k));
       if (plain) {
-        list(zh ? `要处理的问题（${who}）：` : `To handle (${who}):`, p.fix.items.slice(0, plain), (i) =>
-          ruledAt.has(i) ? [zh ? '   （有分歧，用户在卡片上裁决按审计修）' : '   (disputed; the user ruled on the card to fix it)'] : [],
-        );
+        list(zh ? `要处理的问题（${who}）：` : `To handle (${who}):`, p.fix.items.slice(0, plain), (i) => {
+          const instruction = p.fix!.instructionsAt?.get(i);
+          if (instruction) return instructionLines(instruction);
+          return ruledAt.has(i) ? [zh ? '   （有分歧，用户在卡片上裁决按审计修）' : '   (disputed; the user ruled on the card to fix it)'] : [];
+        });
       }
     }
     if (p.fix.adopted) {
@@ -766,10 +775,11 @@ export function buildStepPackage(p: StepPackageInput): string {
           : `What this fix was to handle (${who}):`,
       p.checklist.items.map((x) => x.text),
       (i) => {
-        const r = p.checklist!.items[i]!.response;
-        if (!r) return [zh ? '   修复者：没有回应' : '   Fixer: no answer'];
+        const { instruction, response: r } = p.checklist!.items[i]!;
+        const lines = instruction ? instructionLines(instruction) : [];
+        if (!r) return [...lines, zh ? '   修复者：没有回应' : '   Fixer: no answer'];
         if (r.stance !== 'fixed') contested = true;
-        return [`   ${zh ? '修复者：' : 'Fixer: '}${stance(r.stance)}${r.note ? ` — ${one(r.note)}` : ''}`];
+        return [...lines, `   ${zh ? '修复者：' : 'Fixer: '}${stance(r.stance)}${r.note ? ` — ${one(r.note)}` : ''}`];
       },
     );
   }

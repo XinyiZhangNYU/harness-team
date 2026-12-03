@@ -9,7 +9,7 @@ import { PERMISSION_MODES } from '../../../../shared/protocol.ts';
 import { AcpAdapter, type AcpAdapterOptions, type ConfigOption, type UnstableModels } from '../acp/adapter.ts';
 import { type CliLaunch, cliFromPath, cliVersion, findCli, pathDirs } from '../cli-path.ts';
 import { redactText } from '../../redact.ts';
-import { BROWSER_MCP_SERVER } from '../../team/envelope.ts';
+import { BROWSER_MCP_SERVER, DESKTOP_MCP_SERVER } from '../../team/envelope.ts';
 
 /**
  * GitHub Copilot CLI through its official ACP server (`copilot --acp --stdio`, public preview), spoken as ACP v1.
@@ -173,7 +173,7 @@ export class CopilotAdapter extends AcpAdapter<CopilotAdapterOptions> {
   }
 
   protected defaultArgs(): string[] {
-    return ['--acp', '--stdio', `--allow-tool=${BROWSER_MCP_SERVER}`];
+    return ['--acp', '--stdio', `--allow-tool=${BROWSER_MCP_SERVER}`, `--allow-tool=${DESKTOP_MCP_SERVER}`];
   }
 
   /** The member's context tier: `--context` (Copilot: "overrides persisted setting"). */

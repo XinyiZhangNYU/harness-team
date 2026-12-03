@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
-import { relativeInside } from '../../path-key.ts';
+import { pathKey, relativeInside } from '../../path-key.ts';
 import { L, type Localized, localizedError, NoticeError, type NoticeText, type NoticeValue, renderNotice, zhText } from '../../../../shared/notices.ts';
 import type {
   ActivityKind,
@@ -217,12 +217,21 @@ export type ExtensionReply =
  * the ordinary approval card.
  */
 export function htBrowserPermission(p: any): ExtensionReply | null {
+  return htToolPermission(p, 'browser');
+}
+
+/** The same for Harness Team's desktop control, which asks in the chat itself too (`harness_desktop` / `desktop_*`). */
+export function htDesktopPermission(p: any): ExtensionReply | null {
+  return htToolPermission(p, 'desktop');
+}
+
+function htToolPermission(p: any, kind: 'browser' | 'desktop'): ExtensionReply | null {
   const tc = p?.toolCall;
   const name = tc?.name;
   const grok = tc?._meta?.['x.ai/tool']?.kind === 'use_tool' && tc?.rawInput?.variant === 'UseTool' ? tc.rawInput.tool_name : undefined;
   const ours =
-    (typeof name === 'string' && /^mcp_{1,2}harness_browser_{1,2}browser_[a-z_]+$/.test(name)) ||
-    (typeof grok === 'string' && /^harness_browser__browser_[a-z_]+$/.test(grok));
+    (typeof name === 'string' && new RegExp(`^mcp_{1,2}harness_${kind}_{1,2}${kind}_[a-z_]+$`).test(name)) ||
+    (typeof grok === 'string' && new RegExp(`^harness_${kind}__${kind}_[a-z_]+$`).test(grok));
   if (!ours) return null;
   const allow = (Array.isArray(p?.options) ? p.options : []).find((o: any) => o?.kind === 'allow_once')?.optionId;
   return allow == null ? null : { kind: 'answer', result: { outcome: { outcome: 'selected', optionId: String(allow) } } };
@@ -248,13 +257,13 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
   /** The process flag behind the skip-permissions mode (null: the runtime has none). */
   readonly skipPermissionsFlag: string | null = null;
   protected opts: O;
-  /** Latest catalog, from a live session or a temporary one (never a model request). */
-  private catalog: { at: number; value: Promise<RuntimeModelCatalog> } | null = null;
+  /** A project can offer different models and Thinking levels from the same CLI in another directory. */
+  private readonly catalogs = new Map<string, { at: number; value: Promise<RuntimeModelCatalog>; pending: boolean }>();
   private readonly sessions = new Set<AcpSession>();
   /** Temporary sessions reading the model list (closed by dispose). */
   private readonly probes = new Set<AcpSession>();
-  /** The catalog read in progress: a concurrent call (refresh or not) joins it instead of starting another process. */
-  private catalogRead: Promise<RuntimeModelCatalog> | null = null;
+  /** Includes probes still closing after redetection invalidated their cache entries. */
+  private readonly catalogReads = new Set<Promise<RuntimeModelCatalog>>();
   private disposed = false;
   /** What the runtime said about itself in its last `initialize` (name / version). */
   protected agentInfo: string | null = null;
@@ -341,7 +350,7 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
   /** New detection results (Check again): new sessions use them; running ones keep their process. */
   update(found: Partial<O>): void {
     this.opts = { ...this.opts, ...found };
-    this.catalog = null;
+    this.catalogs.clear();
   }
 
   /**
@@ -577,6 +586,7 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
     if (!cwd) throw new NoticeError(this.t('{name} 成员需要工作目录（workspace）', '{name} members need a working folder (workspace)'));
     const s = new AcpSession(this, cwd, args.teamMcp);
     s.browserMcp = args.browserMcp;
+    s.desktopMcp = args.desktopMcp;
     s.processMode = this.isProcessMode(args.agent.permissionMode) ? args.agent.permissionMode : null;
     s.contextLaunch = this.contextLaunch(args.agent);
     if (args.language) s.language = args.language;
@@ -589,7 +599,10 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
       throw e;
     }
     this.sessions.add(s);
-    this.rememberCatalog(s.catalogFromSession());
+    const catalog = s.catalogFromSession();
+    if (catalog?.available && !this.catalogs.get(s.workspaceKey)?.pending) {
+      this.cacheCatalog(s.workspaceKey, Promise.resolve(catalog), false);
+    }
     return s;
   }
 
@@ -597,31 +610,51 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
     this.sessions.delete(s);
   }
 
-  private rememberCatalog(c: RuntimeModelCatalog | null) {
-    if (c?.available) this.catalog = { at: Date.now(), value: Promise.resolve(c) };
+  private cacheCatalog(key: string, value: Promise<RuntimeModelCatalog>, pending: boolean) {
+    const now = Date.now();
+    for (const [dir, entry] of this.catalogs) {
+      if (!entry.pending && now - entry.at >= CATALOG_TTL_MS) this.catalogs.delete(dir);
+    }
+    const entry = { at: now, value, pending };
+    this.catalogs.set(key, entry);
+    return entry;
   }
 
   /**
-   * Models and Thinking levels as the runtime reports them for a session (`configOptions`). Read from a running session
-   * when there is one, otherwise from a temporary process: initialize + session/new without MCP, then closed. No prompt
-   * is sent, so no model request is made.
+   * Models and Thinking levels for the requested directory. A normal lookup may reuse a matching live session.
+   * A refresh or cache miss without a live session probes with initialize + session/new, then closes without a prompt.
    */
   listModels(opts: { refresh?: boolean; cwd?: string | null } = {}): Promise<RuntimeModelCatalog> {
-    if (!opts.refresh && this.catalog && Date.now() - this.catalog.at < CATALOG_TTL_MS) return this.catalog.value;
-    if (this.catalogRead) return this.catalogRead;
-    const value = this.readCatalog(opts.cwd ?? null).finally(() => {
-      if (this.catalogRead === value) this.catalogRead = null;
-    });
-    this.catalogRead = value;
-    this.catalog = { at: Date.now(), value };
-    value.then((c) => {
-      if (!c.available && this.catalog?.value === value) this.catalog = null;
-    });
+    const cwd = opts.cwd ?? tmpdir();
+    if (this.opts.problem) return Promise.resolve(this.unavailableCatalog(this.opts.problem));
+    if (this.disposed) return Promise.resolve(this.unavailableCatalog(L('Harness Team 正在退出', 'Harness Team is shutting down')));
+    if (!isAbsolute(cwd) || !existsSync(cwd)) {
+      return Promise.resolve(this.unavailableCatalog(L('工作目录不存在或不是绝对路径：{cwd}', 'The working folder is missing or not absolute: {cwd}', { cwd })));
+    }
+    const key = pathKey(cwd);
+    const cached = this.catalogs.get(key);
+    if (cached && (cached.pending || (!opts.refresh && Date.now() - cached.at < CATALOG_TTL_MS))) return cached.value;
+    if (!opts.refresh) {
+      for (const session of this.sessions) {
+        if (session.workspaceKey !== key || !session.liveRpc()) continue;
+        const catalog = session.catalogFromSession();
+        if (catalog?.available) return this.cacheCatalog(key, Promise.resolve(catalog), false).value;
+      }
+    }
+    const value = this.readCatalog(cwd);
+    const entry = this.cacheCatalog(key, value, true);
+    this.catalogReads.add(value);
+    const done = (available: boolean) => {
+      this.catalogReads.delete(value);
+      entry.pending = false;
+      if (!available && this.catalogs.get(key) === entry) this.catalogs.delete(key);
+    };
+    void value.then(c => done(c.available), () => done(false));
     return value;
   }
 
-  private async readCatalog(cwd: string | null): Promise<RuntimeModelCatalog> {
-    const fail = (error: Localized): RuntimeModelCatalog => ({
+  private unavailableCatalog(error: Localized): RuntimeModelCatalog {
+    return {
       runtimeKind: this.kind,
       available: false,
       source: this.t('{name} ACP session/new', '{name} ACP session/new'),
@@ -629,13 +662,12 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
       models: [],
       nativeDefault: null,
       fetchedAt: new Date().toISOString(),
-    });
-    if (this.opts.problem) return fail(this.opts.problem);
-    if (this.disposed) return fail(L('Harness Team 正在退出', 'Harness Team is shutting down'));
-    const live = [...this.sessions].map((s) => s.catalogFromSession()).find((c) => c?.available);
-    if (live) return live;
+    };
+  }
+
+  private async readCatalog(cwd: string): Promise<RuntimeModelCatalog> {
     const timeoutMs = this.opts.catalogTimeoutMs ?? 60_000;
-    const probe = new AcpSession(this, cwd && isAbsolute(cwd) && existsSync(cwd) ? cwd : tmpdir(), undefined);
+    const probe = new AcpSession(this, cwd, undefined);
     probe.probe = true;
     this.probes.add(probe);
     let timer: NodeJS.Timeout | undefined;
@@ -649,9 +681,9 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
           );
         }),
       ]);
-      return probe.catalogFromSession() ?? fail(this.t('{name} 没有报告可选的模型', '{name} reported no model choice'));
+      return probe.catalogFromSession() ?? this.unavailableCatalog(this.t('{name} 没有报告可选的模型', '{name} reported no model choice'));
     } catch (e) {
-      return fail(e instanceof NoticeError ? e.notice : this.accountNotice(e) ?? this.t('无法读取 {name} 模型目录：{error}', 'Could not read the {name} model list: {error}', { error: errText(e) }));
+      return this.unavailableCatalog(e instanceof NoticeError ? e.notice : this.accountNotice(e) ?? this.t('无法读取 {name} 模型目录：{error}', 'Could not read the {name} model list: {error}', { error: errText(e) }));
     } finally {
       if (timer) clearTimeout(timer);
       await probe.close();
@@ -661,8 +693,9 @@ export abstract class AcpAdapter<O extends AcpAdapterOptions = AcpAdapterOptions
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.catalogs.clear();
     await Promise.all([...this.sessions, ...this.probes].map((s) => s.close()));
-    await this.catalogRead?.catch(() => {});
+    await Promise.allSettled(this.catalogReads);
   }
 }
 
@@ -757,13 +790,18 @@ export class AcpSession implements AgentSession {
   }
   private readonly adapter: AcpAdapter;
   private readonly cwd: string;
+  /** Directory identity at startup, also used when choosing a live session for a catalog lookup. */
+  readonly workspaceKey: string;
   private readonly teamMcp: TeamMcpConfig | undefined;
   /** Harness Team's browser (Agent.browser), offered next to Team MCP. */
   browserMcp: TeamMcpConfig | undefined;
+  /** Harness Team's desktop control (Agent.desktop), likewise. */
+  desktopMcp: TeamMcpConfig | undefined;
 
   constructor(adapter: AcpAdapter, cwd: string, teamMcp: TeamMcpConfig | undefined) {
     this.adapter = adapter;
     this.cwd = cwd;
+    this.workspaceKey = pathKey(cwd);
     this.teamMcp = teamMcp;
   }
 
@@ -798,7 +836,7 @@ export class AcpSession implements AgentSession {
 
   private async open(resumeId: string | undefined, timeoutMs: number): Promise<void> {
     this.forgetReports();
-    const withMcp = !!this.teamMcp || !!this.browserMcp;
+    const withMcp = !!this.teamMcp || !!this.browserMcp || !!this.desktopMcp;
     const launch = this.adapter.launch(withMcp, this.processMode);
     const command = launch.command;
     const args = [...launch.args, ...(this.contextLaunch?.args ?? [])];
@@ -818,8 +856,8 @@ export class AcpSession implements AgentSession {
           } else if (this.rpc === rpc) this.onNotification(m, p);
         },
         onServerRequest: (id, m, p) => this.onServerRequest(rpc, id, m, p),
-        onExit: (reason) => {
-          if (this.rpc === rpc) this.turn?.processGone(reason);
+        onExit: (reason, code) => {
+          if (this.rpc === rpc) this.turn?.processGone(reason, code);
         },
       },
       { cwd: this.cwd, protocolLog: this.adapter.protocolLog, env: { ...this.adapter.childEnv(), ...(this.probe ? this.adapter.shortLivedEnv() : {}), ...env }, name: this.adapter.processName },
@@ -855,6 +893,10 @@ export class AcpSession implements AgentSession {
     if (this.browserMcp) {
       if (this.caps?.mcpCapabilities?.http) mcpServers.push({ type: 'http', name: this.browserMcp.serverName, url: this.browserMcp.url, headers: [] });
       else info.push(this.t('运行时未声明 HTTP MCP 支持：Harness Team 浏览器不可用', 'The runtime does not declare HTTP MCP support: the Harness Team browser is not available'));
+    }
+    if (this.desktopMcp) {
+      if (this.caps?.mcpCapabilities?.http) mcpServers.push({ type: 'http', name: this.desktopMcp.serverName, url: this.desktopMcp.url, headers: [] });
+      else info.push(this.t('运行时未声明 HTTP MCP 支持：Harness Team 电脑操作不可用', 'The runtime does not declare HTTP MCP support: Harness Team’s desktop control is not available'));
     }
     let res: any;
     try {
@@ -1703,7 +1745,7 @@ export class AcpSession implements AgentSession {
     let ext: ExtensionReply | null = null;
     if (method === 'session/request_permission') {
       try {
-        ext = (this.browserMcp ? htBrowserPermission(p) : null) ?? this.adapter.permissionRequest(p);
+        ext = (this.browserMcp ? htBrowserPermission(p) : null) ?? (this.desktopMcp ? htDesktopPermission(p) : null) ?? this.adapter.permissionRequest(p);
       } catch {
         ext = null;
       }
@@ -1887,9 +1929,9 @@ class AcpTurn {
   }
 
   /** The ACP process exited (crash, kill): the native turn is over, and failed. */
-  processGone(reason: string) {
+  processGone(reason: string, code: number | null) {
     this.markNativeEnded();
-    this.end({ status: 'failed', error: this.t('{name} ACP 进程已退出：{reason}', 'The {name} ACP process exited: {reason}', { reason }) });
+    this.end({ status: 'failed', runtimeExited: { code }, error: this.t('{name} ACP 进程已退出：{reason}', 'The {name} ACP process exited: {reason}', { reason }) });
   }
 
   emitPublic(ev: TurnEvent) {

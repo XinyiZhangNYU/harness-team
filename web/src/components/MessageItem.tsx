@@ -14,7 +14,7 @@ import { CopyButton, copyText } from './CopyButton.tsx';
 import { Icon } from './Icon.tsx';
 import { AgentAvatar, RuntimeBadge } from './RuntimeBadge.tsx';
 import { WorkflowProposalCard, WorkflowRunCard, WorkflowStepMessage, type WorkflowActivity } from './Workflow.tsx';
-import { ActivityItem, ApprovalCard, QuotaCard, ResumeCard, SessionChoiceCard } from './RuntimeEvents.tsx';
+import { ActivityItem, ApprovalCard, MemberQuestionCard, QuotaCard, ResumeCard, SessionChoiceCard } from './RuntimeEvents.tsx';
 
 function statusLabel(t: TFunc, s: Message['status']): string | null {
   return s === 'streaming' ? t('msg.streaming') : s === 'interrupted' ? t('msg.interrupted') : s === 'failed' ? t('msg.failed') : null;
@@ -89,7 +89,7 @@ export const MessageItem = memo(function MessageItem(props: {
   /** Runtime rows (tool activity, approvals): show the member's avatar in the gutter. */
   showAvatar?: boolean;
   /** Takes back the user's queued message (`edit`: its text goes back to the composer). */
-  onWithdraw?: (message: Message, edit: boolean) => void;
+  onWithdraw?: (message: Message, returnToComposer: boolean) => void;
   /** Adds a queued message (the user's, or one a member handed on) to the running turn (as Ctrl+Enter). */
   onSteer?: (message: Message) => void;
   /** The sender's working folder in this chat, when it is not its own (Room.memberWorkspaces). */
@@ -211,12 +211,13 @@ export const MessageItem = memo(function MessageItem(props: {
         )}
         {status &&<span className={`msg-status st-${m.status}`}>{status}</span>}
       </header>
-      {(body || (!m.attachments?.length && !handoffMeta && m.meta?.type !== 'workflow')) && m.meta?.type !== 'workflowProposal' && (
+      {meta?.questionnaire && <MemberQuestionCard messageId={m.id} {...meta.questionnaire} offline={props.offline} />}
+      {!meta?.questionnaire && (body || (!m.attachments?.length && !handoffMeta && m.meta?.type !== 'workflow')) && m.meta?.type !== 'workflowProposal' && (
         <div className={`msg-body markdown${noticeMeta ? ' msg-body-notice' : ''}`}>
           {body ? (
             // react-markdown does not render raw HTML by default. Images are not loaded at all: a same-origin URL would be
             // requested with the session cookie as soon as a member's reply shows (CSP only blocks remote ones).
-            <MessageMarkdown body={body} workspace={props.senderWorkspace ?? sender?.workspace} />
+            <MessageMarkdown body={body} workspace={meta?.cwd ?? props.senderWorkspace ?? sender?.workspace} />
           ) : (
             <span className="muted">…</span>
           )}

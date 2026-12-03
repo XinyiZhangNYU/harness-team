@@ -1,0 +1,58 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'" />
+    <style>
+      :root {
+        --accent: #4f46e5;
+        --accent-text: #ffffff;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+        user-select: none;
+      }
+      .frame {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        box-shadow:
+          inset 0 0 0 2px color-mix(in srgb, var(--accent) 85%, transparent),
+          inset 0 0 26px 6px color-mix(in srgb, var(--accent) 45%, transparent);
+      }
+      .pill {
+        position: fixed;
+        top: 68px;
+        left: 50%;
+        transform: translateX(-50%);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 20px;
+        border-radius: 14px;
+        background: var(--accent);
+        color: var(--accent-text);
+        font-size: 15px;
+        line-height: 20px;
+        white-space: nowrap;
+        cursor: pointer;
+        box-shadow: 0 0 22px 2px color-mix(in srgb, var(--accent) 55%, transparent);
+      }
+      .pill .dot {
+        opacity: 0.8;
+      }
+      .pill .key {
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="frame"></div>
+    <div class="pill"><span class="what"></span><span class="dot">•</span><span class="key"></span></div>
+  </body>
+</html>

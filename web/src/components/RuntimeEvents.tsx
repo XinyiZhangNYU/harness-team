@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { ActivityKind, AgentWithStatus, ApprovalAnswers, ApprovalAnswerValue, ApprovalDecision, ApprovalField, ApprovalForm, Message, SessionChoiceOption } from '../../../shared/protocol.ts';
+import type { ActivityKind, AgentWithStatus, ApprovalAnswers, ApprovalAnswerValue, ApprovalDecision, ApprovalField, ApprovalForm, MemberQuestion, Message, SessionChoiceOption } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
 import { fromLocalInput, toLocalInput } from '../date-time.ts';
 import { readableCommand } from '../format.ts';
@@ -192,7 +192,21 @@ const SESSION_HELP = {
   browser: 'approval.help_allow_session_browser',
 } as const;
 
+/**
+ * Harness Team's desktop control asks per app: "allow" covers this turn, the others this app (not a foreground step's
+ * card). What reaches beyond one window (the whole screen, the clipboard, …: `ht/desktop_cap_*`) is remembered the same
+ * way, for that capability.
+ */
+const desktopApp = (meta: ApprovalMeta | null) =>
+  !!meta?.nativeMethod.startsWith('ht/desktop_') && meta.nativeMethod !== 'ht/desktop_foreground' && !meta.nativeMethod.startsWith('ht/desktop_cap_');
+const desktopCapability = (meta: ApprovalMeta | null) => !!meta?.nativeMethod.startsWith('ht/desktop_cap_');
+const DESKTOP_LABEL = { allow: 'approval.allow_turn', allow_session: 'approval.allow_session_app', allow_always: 'approval.allow_always_app' } as const;
+const DESKTOP_HELP = { allow: 'approval.help_allow_turn', allow_session: 'approval.help_allow_session_app', allow_always: 'approval.help_allow_always_app' } as const;
+const CAPABILITY_LABEL = { allow: 'approval.allow_turn', allow_session: 'approval.allow_session', allow_always: 'approval.allow_always' } as const;
+
 function decisionLabel(t: TFunc, d: ApprovalDecision, meta: ApprovalMeta | null): string {
+  if (desktopApp(meta) && (d === 'allow' || d === 'allow_session' || d === 'allow_always')) return t(DESKTOP_LABEL[d]);
+  if (desktopCapability(meta) && (d === 'allow' || d === 'allow_session' || d === 'allow_always')) return t(CAPABILITY_LABEL[d]);
   if (d === 'allow' && meta?.form) return t(meta.form.url ? 'approval.urlDone' : meta.form.fields.length ? 'approval.submit' : 'approval.allow');
   if (d === 'allow_prefix') return t('approval.allow_prefix', { prefix: meta?.prefix ?? '' });
   if (d === 'allow_session' && meta?.scope) return t('approval.allow_session_scope', { scope: meta.scope });
@@ -203,6 +217,7 @@ function decisionLabel(t: TFunc, d: ApprovalDecision, meta: ApprovalMeta | null)
 }
 
 function decisionHelp(t: TFunc, d: ApprovalDecision, meta: ApprovalMeta | null): string {
+  if (desktopApp(meta) && (d === 'allow' || d === 'allow_session' || d === 'allow_always')) return t(DESKTOP_HELP[d]);
   const target = chatTarget(meta);
   if (d === 'allow_session' && target) return t(SESSION_HELP[target]);
   return t(`approval.help_${d}`);
@@ -358,6 +373,44 @@ function initialAnswers(form: ApprovalForm): ApprovalAnswers {
 }
 
 const INPUT_TYPE = { email: 'email', uri: 'url', date: 'date', 'date-time': 'datetime-local' } as const;
+
+/** A nonblocking member question. Submit an ordinary reply directly to its author. */
+export function MemberQuestionCard({ messageId, questions, answers, offline }: { messageId: string; questions: MemberQuestion[]; answers?: string[]; offline?: boolean }) {
+  const t = useT();
+  const [values, setValues] = useState<ApprovalAnswers>({});
+  const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState<string[]>();
+  const [error, setError] = useState('');
+  const submitted = answers ?? sent;
+  const fields: ApprovalField[] = questions.map(({title, options}, i) => options?.length
+    ? { kind: 'choice', id: String(i), label: title, required: true, other: true, multiple: false, options: options.map((label, j) => ({ value: String(j), label })) }
+    : { kind: 'text', id: String(i), label: title, required: true, secret: false });
+  const valueFor = (f: ApprovalField) => values[f.id] ?? (f.kind === 'choice' ? { selected: ['0'] } : '');
+  const reply = fields.map(f => {
+    const v = valueFor(f);
+    if (typeof v === 'string') return v.trim();
+    if (f.kind === 'choice' && typeof v === 'object') return (v.other ?? f.options.find(o => o.value === v.selected[0])?.label ?? '').trim();
+    return '';
+  });
+  async function submit() {
+    setBusy(true);
+    setError('');
+    try {
+      const { message } = await api.answerMemberQuestion(messageId, reply);
+      if (message.meta?.type === 'chat') setSent(message.meta.questionnaire?.answers);
+    } catch (e) { setError(errorText(e)); }
+    finally { setBusy(false); }
+  }
+  return <div className="approval member-question" role="group" aria-label={t('question.title')}>
+    <strong>{t('question.title')}</strong>
+    {submitted ? questions.map((q, i) => <div key={i} className="approval-field"><span>{q.title}</span><strong>{submitted[i]}</strong></div>) : <>
+      <div className="approval-form">{fields.map(f => <FormField key={f.id} field={f} value={valueFor(f)} disabled={busy || !!offline}
+        onChange={v => setValues(prev => ({ ...prev, [f.id]: v }))} />)}</div>
+      <button type="button" disabled={offline || busy || reply.some(s => !s)} onClick={() => void submit()}>{t('question.reply')}</button>
+    </>}
+    {error && <div role="alert" className="error-text">{error}</div>}
+  </div>;
+}
 
 /** One field of a native form (questions from Codex / Claude Code, or an MCP server's form). */
 function FormField({ field: f, value, disabled, onChange }: { field: ApprovalField; value: ApprovalAnswerValue | undefined; disabled: boolean; onChange: (v: ApprovalAnswerValue) => void }) {

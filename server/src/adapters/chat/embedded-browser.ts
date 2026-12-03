@@ -49,8 +49,17 @@ export class EmbeddedBrowserBridge {
     await this.request({ action: 'network-policy', blockPrivate }, AbortSignal.timeout(15_000));
   }
 
-  prepare(target: EmbeddedBrowserTarget, name: BrowserToolName, args: Record<string, unknown>, signal: AbortSignal) {
-    return this.request<{ url: string | null; revision: string | null }>({ action: 'prepare', target, name, args }, signal);
+  /**
+   * readOnly (a read-only turn's read; host: the site this member was last shown): no tab is opened, and a tab that
+   * shows another site once it is free is not taken. `refused` says which, and nothing was taken or loaded.
+   */
+  prepare(target: EmbeddedBrowserTarget, name: BrowserToolName, args: Record<string, unknown>, signal: AbortSignal, readOnly?: { host: string | null }) {
+    return this.request<{ url: string | null; revision: string | null; refused?: 'empty' | 'shared' }>({ action: 'prepare', target, name, args, ...(readOnly ? { readOnly } : {}) }, signal);
+  }
+
+  /** The tab a read would use, without taking, opening or loading one; null: the chat has none open. */
+  peek(target: EmbeddedBrowserTarget, signal: AbortSignal) {
+    return this.request<{ url: string | null; held: boolean } | null>({ action: 'peek', target }, signal);
   }
 
   page(target: EmbeddedBrowserTarget, signal: AbortSignal) {

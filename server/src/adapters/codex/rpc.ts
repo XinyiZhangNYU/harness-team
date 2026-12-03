@@ -19,11 +19,21 @@ export class RpcError extends Error {
   }
 }
 
+/** An OS process exit, never an error code or message supplied by an RPC peer. */
+export class RpcProcessExit extends RpcError {
+  readonly exitCode: number | null;
+  constructor(message: string, exitCode: number | null) {
+    super(message);
+    this.name = 'RpcProcessExit';
+    this.exitCode = exitCode;
+  }
+}
+
 export interface RpcHandlers {
   onNotification(method: string, params: any): void;
   /** Server -> client request. The handler must eventually call respond()/respondError() for `id`. */
   onServerRequest(id: RpcId, method: string, params: any): void;
-  onExit(reason: string): void;
+  onExit(reason: string, exitCode: number | null): void;
 }
 
 export interface JsonRpcProcessOptions {
@@ -45,6 +55,7 @@ export class JsonRpcProcess {
   private readonly pending = new Map<RpcId, { resolve: (v: any) => void; reject: (e: Error) => void; timer?: NodeJS.Timeout }>();
   private stderrTail = '';
   private exited = false;
+  exitError: RpcProcessExit | null = null;
 
   private readonly command: string;
   private readonly args: string[];
@@ -83,23 +94,24 @@ export class JsonRpcProcess {
       this.log('stderr', d);
     });
     createInterface({ input: child.stdout }).on('line', (line) => this.onLine(line));
-    const onGone = (reason: string) => {
+    const onGone = (reason: string, code?: number | null) => {
       if (this.exited) return;
       this.exited = true;
-      const err = new RpcError(`${reason}${this.stderrTail ? `: ${this.stderrTail.trim().slice(-500)}` : ''}`);
+      const message = `${reason}${this.stderrTail ? `: ${this.stderrTail.trim().slice(-500)}` : ''}`;
+      const err = code === undefined ? new RpcError(message) : (this.exitError = new RpcProcessExit(message, code));
       for (const [, p] of this.pending) {
         if (p.timer) clearTimeout(p.timer);
         p.reject(err);
       }
       this.pending.clear();
-      this.handlers.onExit(err.message);
+      this.handlers.onExit(err.message, code ?? null);
     };
     child.on('error', (e) => onGone(`failed to start ${this.command}: ${e.message}`));
-    child.on('exit', (code, signal) => onGone(`${this.opts.name ?? 'app-server'} exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`));
+    child.on('exit', (code, signal) => onGone(`${this.opts.name ?? 'app-server'} exited (code ${code ?? 'null'}${signal ? `, ${signal}` : ''})`, code));
   }
 
   request<T = any>(method: string, params: unknown, timeoutMs = 60_000): Promise<T> {
-    if (!this.running) return Promise.reject(new RpcError(`${this.opts.name ?? 'app-server'} is not running`));
+    if (!this.running) return Promise.reject(this.exitError ?? new RpcError(`${this.opts.name ?? 'app-server'} is not running`));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {

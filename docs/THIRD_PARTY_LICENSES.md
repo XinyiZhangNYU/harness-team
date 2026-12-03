@@ -24,6 +24,7 @@
 | electron-builder | 26.18.0 | MIT | 开发 |
 | js-yaml | 4.3.2 | MIT | 开发 |
 | jsqr | 1.4.0 | Apache-2.0 | 开发 |
+| mdast-util-from-markdown | 2.1.0 | MIT | 运行时 |
 | node-pty | 1.1.0 | MIT | 运行时 |
 | react | 19.3.1 | MIT | 开发 |
 | react-dom | 19.3.1 | MIT | 开发 |
@@ -40,8 +41,8 @@
 
 ## 已安装包汇总（含传递依赖）
 
-- 运行时：16 个 —— MIT ×10，Apache-2.0 ×5，BSD-3-Clause ×1
-- 开发：423 个 —— MIT ×344，ISC ×37，Apache-2.0 ×11，BSD-3-Clause ×10，BlueOak-1.0.0 ×8，BSD-2-Clause ×5，MPL-2.0 ×2，Python-2.0 ×1，WTFPL OR ISC ×1，WTFPL ×1，0BSD ×1，(MIT OR CC0-1.0) ×1，(WTFPL OR MIT) ×1
+- 运行时：51 个 —— MIT ×45，Apache-2.0 ×5，BSD-3-Clause ×1
+- 开发：388 个 —— MIT ×309，ISC ×37，Apache-2.0 ×11，BSD-3-Clause ×10，BlueOak-1.0.0 ×8，BSD-2-Clause ×5，MPL-2.0 ×2，Python-2.0 ×1，WTFPL OR ISC ×1，WTFPL ×1，0BSD ×1，(MIT OR CC0-1.0) ×1，(WTFPL OR MIT) ×1
 - 锁文件中另有 50 个未安装的可选平台包（其他操作系统/CPU 的原生二进制），未计入。
 
 ## 需要关注的许可证
@@ -101,7 +102,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | @szmarczak/http-timer | 4.0.6 | MIT | 开发 |
 | @types/cacheable-request | 6.0.3 | MIT | 开发 |
 | @types/chai | 5.2.3 | MIT | 开发 |
-| @types/debug | 4.1.13 | MIT | 开发 |
+| @types/debug | 4.1.13 | MIT | 运行时 |
 | @types/deep-eql | 4.0.2 | MIT | 开发 |
 | @types/estree | 1.0.10 | MIT | 开发 |
 | @types/estree-jsx | 1.0.5 | MIT | 开发 |
@@ -110,13 +111,13 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | @types/http-cache-semantics | 4.2.0 | MIT | 开发 |
 | @types/js-yaml | 4.0.9 | MIT | 开发 |
 | @types/keyv | 3.1.4 | MIT | 开发 |
-| @types/mdast | 4.0.4 | MIT | 开发 |
-| @types/ms | 2.1.0 | MIT | 开发 |
+| @types/mdast | 4.0.4 | MIT | 运行时 |
+| @types/ms | 2.1.0 | MIT | 运行时 |
 | @types/node | 24.19.2 | MIT | 开发 |
 | @types/react | 19.3.0 | MIT | 开发 |
 | @types/react-dom | 19.3.0 | MIT | 开发 |
 | @types/responselike | 1.0.3 | MIT | 开发 |
-| @types/unist | 3.0.3 | MIT | 开发 |
+| @types/unist | 3.0.3 | MIT | 运行时 |
 | @types/unist | 2.0.11 | MIT | 开发 |
 | @types/ws | 8.18.2 | MIT | 开发 |
 | @typescript/typescript-win32-x64 | 7.0.2 | Apache-2.0 | 开发 |
@@ -169,7 +170,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | ccount | 2.0.1 | MIT | 开发 |
 | chai | 6.3.0 | MIT | 开发 |
 | chalk | 4.1.2 | MIT | 开发 |
-| character-entities | 2.0.2 | MIT | 开发 |
+| character-entities | 2.0.2 | MIT | 运行时 |
 | character-entities-html4 | 2.1.0 | MIT | 开发 |
 | character-entities-legacy | 3.0.0 | MIT | 开发 |
 | character-reference-invalid | 2.0.1 | MIT | 开发 |
@@ -191,17 +192,17 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | cross-dirname | 0.1.0 | MIT | 开发 |
 | cross-spawn | 7.0.6 | MIT | 开发 |
 | csstype | 3.2.3 | MIT | 开发 |
-| debug | 4.4.3 | MIT | 开发 |
-| decode-named-character-reference | 1.3.0 | MIT | 开发 |
+| debug | 4.4.3 | MIT | 运行时 |
+| decode-named-character-reference | 1.3.0 | MIT | 运行时 |
 | decompress-response | 6.0.0 | MIT | 开发 |
 | defer-to-connect | 2.0.1 | MIT | 开发 |
 | define-data-property | 1.1.4 | MIT | 开发 |
 | define-properties | 1.2.1 | MIT | 开发 |
 | delayed-stream | 1.0.0 | MIT | 开发 |
-| dequal | 2.0.3 | MIT | 开发 |
+| dequal | 2.0.3 | MIT | 运行时 |
 | detect-libc | 2.1.2 | Apache-2.0 | 开发 |
 | detect-node | 2.1.0 | MIT | 开发 |
-| devlop | 1.1.0 | MIT | 开发 |
+| devlop | 1.1.0 | MIT | 运行时 |
 | dir-compare | 4.2.0 | MIT | 开发 |
 | dmg-builder | 26.18.0 | MIT | 开发 |
 | dotenv | 16.6.1 | BSD-2-Clause | 开发 |
@@ -312,7 +313,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | matcher | 3.0.0 | MIT | 开发 |
 | math-intrinsics | 1.1.0 | MIT | 开发 |
 | mdast-util-find-and-replace | 3.0.4 | MIT | 开发 |
-| mdast-util-from-markdown | 2.1.0 | MIT | 开发 |
+| mdast-util-from-markdown | 2.1.0 | MIT | 运行时 |
 | mdast-util-gfm | 3.1.0 | MIT | 开发 |
 | mdast-util-gfm-autolink-literal | 2.0.1 | MIT | 开发 |
 | mdast-util-gfm-footnote | 2.1.0 | MIT | 开发 |
@@ -325,9 +326,9 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | mdast-util-phrasing | 4.1.0 | MIT | 开发 |
 | mdast-util-to-hast | 13.2.1 | MIT | 开发 |
 | mdast-util-to-markdown | 2.2.2 | MIT | 开发 |
-| mdast-util-to-string | 4.0.0 | MIT | 开发 |
-| micromark | 4.0.3 | MIT | 开发 |
-| micromark-core-commonmark | 2.0.4 | MIT | 开发 |
+| mdast-util-to-string | 4.0.0 | MIT | 运行时 |
+| micromark | 4.0.3 | MIT | 运行时 |
+| micromark-core-commonmark | 2.0.4 | MIT | 运行时 |
 | micromark-extension-gfm | 3.0.0 | MIT | 开发 |
 | micromark-extension-gfm-autolink-literal | 2.1.0 | MIT | 开发 |
 | micromark-extension-gfm-footnote | 2.1.0 | MIT | 开发 |
@@ -335,26 +336,26 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | micromark-extension-gfm-table | 2.1.2 | MIT | 开发 |
 | micromark-extension-gfm-tagfilter | 2.0.0 | MIT | 开发 |
 | micromark-extension-gfm-task-list-item | 2.1.0 | MIT | 开发 |
-| micromark-factory-destination | 2.0.1 | MIT | 开发 |
-| micromark-factory-label | 2.0.1 | MIT | 开发 |
-| micromark-factory-space | 2.1.0 | MIT | 开发 |
-| micromark-factory-title | 2.0.1 | MIT | 开发 |
-| micromark-factory-whitespace | 2.0.1 | MIT | 开发 |
-| micromark-util-character | 2.1.1 | MIT | 开发 |
-| micromark-util-chunked | 2.0.1 | MIT | 开发 |
-| micromark-util-classify-character | 2.0.1 | MIT | 开发 |
-| micromark-util-combine-extensions | 2.0.1 | MIT | 开发 |
-| micromark-util-decode-numeric-character-reference | 2.0.2 | MIT | 开发 |
-| micromark-util-decode-string | 2.0.1 | MIT | 开发 |
-| micromark-util-edit-map | 1.0.0 | MIT | 开发 |
-| micromark-util-encode | 2.0.1 | MIT | 开发 |
-| micromark-util-html-tag-name | 2.0.1 | MIT | 开发 |
-| micromark-util-normalize-identifier | 2.0.1 | MIT | 开发 |
-| micromark-util-resolve-all | 2.0.1 | MIT | 开发 |
-| micromark-util-sanitize-uri | 2.0.1 | MIT | 开发 |
-| micromark-util-subtokenize | 2.1.0 | MIT | 开发 |
-| micromark-util-symbol | 2.0.1 | MIT | 开发 |
-| micromark-util-types | 2.0.3 | MIT | 开发 |
+| micromark-factory-destination | 2.0.1 | MIT | 运行时 |
+| micromark-factory-label | 2.0.1 | MIT | 运行时 |
+| micromark-factory-space | 2.1.0 | MIT | 运行时 |
+| micromark-factory-title | 2.0.1 | MIT | 运行时 |
+| micromark-factory-whitespace | 2.0.1 | MIT | 运行时 |
+| micromark-util-character | 2.1.1 | MIT | 运行时 |
+| micromark-util-chunked | 2.0.1 | MIT | 运行时 |
+| micromark-util-classify-character | 2.0.1 | MIT | 运行时 |
+| micromark-util-combine-extensions | 2.0.1 | MIT | 运行时 |
+| micromark-util-decode-numeric-character-reference | 2.0.2 | MIT | 运行时 |
+| micromark-util-decode-string | 2.0.1 | MIT | 运行时 |
+| micromark-util-edit-map | 1.0.0 | MIT | 运行时 |
+| micromark-util-encode | 2.0.1 | MIT | 运行时 |
+| micromark-util-html-tag-name | 2.0.1 | MIT | 运行时 |
+| micromark-util-normalize-identifier | 2.0.1 | MIT | 运行时 |
+| micromark-util-resolve-all | 2.0.1 | MIT | 运行时 |
+| micromark-util-sanitize-uri | 2.0.1 | MIT | 运行时 |
+| micromark-util-subtokenize | 2.1.0 | MIT | 运行时 |
+| micromark-util-symbol | 2.0.1 | MIT | 运行时 |
+| micromark-util-types | 2.0.3 | MIT | 运行时 |
 | mime | 2.6.0 | MIT | 开发 |
 | mime-db | 1.52.0 | MIT | 开发 |
 | mime-types | 2.1.35 | MIT | 开发 |
@@ -370,7 +371,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | minipass | 7.1.3 | BlueOak-1.0.0 | 开发 |
 | minizlib | 3.1.0 | MIT | 开发 |
 | mkdirp | 0.5.6 | MIT | 开发 |
-| ms | 2.1.3 | MIT | 开发 |
+| ms | 2.1.3 | MIT | 运行时 |
 | nanoid | 3.3.20 | MIT | 开发 |
 | node-abi | 4.40.0 | MIT | 开发 |
 | node-addon-api | 7.1.1 | MIT | 运行时 |
@@ -477,7 +478,7 @@ MPL-2.0 为文件级弱 copyleft：若将来修改并分发这些包本身，需
 | unified | 11.0.5 | MIT | 开发 |
 | unist-util-is | 6.0.1 | MIT | 开发 |
 | unist-util-position | 5.0.0 | MIT | 开发 |
-| unist-util-stringify-position | 4.0.0 | MIT | 开发 |
+| unist-util-stringify-position | 4.0.0 | MIT | 运行时 |
 | unist-util-visit | 5.2.0 | MIT | 开发 |
 | unist-util-visit-parents | 6.1.0 | MIT | 开发 |
 | universalify | 0.1.2 | MIT | 开发 |

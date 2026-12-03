@@ -1114,7 +1114,7 @@ export function useChatModel(providerId: string, model: string): ChatModel | nul
   return data?.providers.find((p) => p.id === providerId)?.models.find((m) => m.id === model) ?? null;
 }
 
-export function ChatSettingsFields(props: { value: ChatMemberSettings; model: ChatModel | null; onChange: (v: ChatMemberSettings) => void }) {
+export function ChatToolFields(props: { value: ChatMemberSettings; model: ChatModel | null; onChange: (v: ChatMemberSettings) => void }) {
   const t = useT();
   const v = props.value;
   const webOff = !!props.model && !props.model.webSearch;
@@ -1123,56 +1123,61 @@ export function ChatSettingsFields(props: { value: ChatMemberSettings; model: Ch
   const browserOff = fetchOff || !!browserWhy;
   const browserTitle = fetchOff ? t('cp.webFetchUnsupported') : browserWhy === 'no_browser' ? t('cp.browserNoBrowser') : browserWhy === 'package' ? t('cp.browserNoPackage') : undefined;
   return (
-    <>
-      <div className="check-grid">
+    <div className="check-grid">
+      <label className="check">
+        <input type="checkbox" checked={v.projectTools} onChange={(e) => props.onChange({ ...v, projectTools: e.target.checked })} />
+        <span>{t('cp.projectTools')}</span>
+      </label>
+      <label className={`check${webOff ? ' disabled' : ''}`} title={webOff ? t('cp.webSearchUnsupported') : undefined}>
+        <input type="checkbox" checked={v.webSearch && !webOff} disabled={webOff} onChange={(e) => props.onChange({ ...v, webSearch: e.target.checked })} />
+        <span>{t('cp.webSearch')}</span>
+      </label>
+      <label className={`check${fetchOff ? ' disabled' : ''}`} title={fetchOff ? t('cp.webFetchUnsupported') : undefined}>
+        <input type="checkbox" checked={!!v.webFetch && !fetchOff} disabled={fetchOff} onChange={(e) => props.onChange({ ...v, webFetch: e.target.checked })} />
+        <span>{t('cp.webFetch')}</span>
+      </label>
+      <label className={`check${browserOff ? ' disabled' : ''}`} title={browserTitle}>
+        <input type="checkbox" checked={!!v.browser && !browserOff} disabled={browserOff} onChange={(e) => props.onChange({ ...v, browser: e.target.checked })} />
+        <span>{t('cp.browser')}</span>
+      </label>
+      {!!props.model?.proMapping && (
         <label className="check">
-          <input type="checkbox" checked={v.projectTools} onChange={(e) => props.onChange({ ...v, projectTools: e.target.checked })} />
-          <span>{t('cp.projectTools')}</span>
+          <input type="checkbox" checked={v.pro} onChange={(e) => props.onChange({ ...v, pro: e.target.checked })} />
+          <span>{t('cp.pro')}</span>
         </label>
-        <label className={`check${webOff ? ' disabled' : ''}`} title={webOff ? t('cp.webSearchUnsupported') : undefined}>
-          <input type="checkbox" checked={v.webSearch && !webOff} disabled={webOff} onChange={(e) => props.onChange({ ...v, webSearch: e.target.checked })} />
-          <span>{t('cp.webSearch')}</span>
+      )}
+    </div>
+  );
+}
+
+export function ChatLimitFields(props: { value: ChatMemberSettings; onChange: (v: ChatMemberSettings) => void }) {
+  const t = useT();
+  const v = props.value;
+  return (
+    <div className="field-row">
+      <div className="field">
+        <label className="field-label" htmlFor="chat-daily">
+          {t('cp.dailyTokenLimit')}
         </label>
-        <label className={`check${fetchOff ? ' disabled' : ''}`} title={fetchOff ? t('cp.webFetchUnsupported') : undefined}>
-          <input type="checkbox" checked={!!v.webFetch && !fetchOff} disabled={fetchOff} onChange={(e) => props.onChange({ ...v, webFetch: e.target.checked })} />
-          <span>{t('cp.webFetch')}</span>
-        </label>
-        <label className={`check${browserOff ? ' disabled' : ''}`} title={browserTitle}>
-          <input type="checkbox" checked={!!v.browser && !browserOff} disabled={browserOff} onChange={(e) => props.onChange({ ...v, browser: e.target.checked })} />
-          <span>{t('cp.browser')}</span>
-        </label>
-        {!!props.model?.proMapping && (
-          <label className="check">
-            <input type="checkbox" checked={v.pro} onChange={(e) => props.onChange({ ...v, pro: e.target.checked })} />
-            <span>{t('cp.pro')}</span>
-          </label>
-        )}
+        <input
+          id="chat-daily"
+          inputMode="numeric"
+          value={String(v.dailyTokenLimit)}
+          onChange={(e) => props.onChange({ ...v, dailyTokenLimit: Math.min(1_000_000_000, Math.max(0, Math.floor(Number(e.target.value.replace(/[,_\s]/g, '')) || 0))) })}
+        />
       </div>
-      <div className="field-row">
-        <div className="field">
-          <label className="field-label" htmlFor="chat-daily">
-            {t('cp.dailyTokenLimit')}
-          </label>
-          <input
-            id="chat-daily"
-            inputMode="numeric"
-            value={String(v.dailyTokenLimit)}
-            onChange={(e) => props.onChange({ ...v, dailyTokenLimit: Math.min(1_000_000_000, Math.max(0, Math.floor(Number(e.target.value.replace(/[,_\s]/g, '')) || 0))) })}
-          />
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor="chat-rounds">
-            {t('cp.maxToolRounds')}
-          </label>
-          <input
-            id="chat-rounds"
-            inputMode="numeric"
-            value={String(v.maxToolRounds)}
-            onChange={(e) => props.onChange({ ...v, maxToolRounds: Math.min(200, Math.max(0, Math.floor(Number(e.target.value) || 0))) })}
-          />
-        </div>
+      <div className="field">
+        <label className="field-label" htmlFor="chat-rounds">
+          {t('cp.maxToolRounds')}
+        </label>
+        <input
+          id="chat-rounds"
+          inputMode="numeric"
+          value={String(v.maxToolRounds)}
+          onChange={(e) => props.onChange({ ...v, maxToolRounds: Math.min(200, Math.max(0, Math.floor(Number(e.target.value) || 0))) })}
+        />
       </div>
-    </>
+    </div>
   );
 }
 

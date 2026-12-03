@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { ALL_HANDLE, commonRuntimeCommands, independentReviewRoles, type AgentCommands, type AgentWithStatus, handleKey, parseAddressedSlashCommand, type HandoffRequest, type Message, type PostMessageResponse, type RuntimeCommand, type RuntimeDescriptor, type SteerSkip, type WorkflowStartRequest, type WorkflowTemplate, type WorkflowTemplateList } from '../../../shared/protocol.ts';
+import { ALL_HANDLE, commandFirstName, commonRuntimeCommands, independentReviewRoles, type AgentCommands, type AgentWithStatus, handleKey, parseAddressedSlashCommand, type HandoffRequest, type Message, type PostMessageResponse, type RuntimeCommand, type RuntimeDescriptor, type SteerSkip, type WorkflowStartRequest, type WorkflowTemplate, type WorkflowTemplateList } from '../../../shared/protocol.ts';
 import { api, ApiError, newClientMessageId } from '../api.ts';
-import { registerQueuedCopyEditor } from '../queued-copies.ts';
+import { forgetSubmittedDraft, noteSubmittedFileRemoval, pendingSubmissionId, registerQueuedCopyEditor, watchQueuedSend, watchReloadedSend } from '../queued-copies.ts';
 import { beginProposalStart, proposalDraftForEdit, proposalStarts, settleProposalStart, subscribeStarts, type StartOutcome } from '../proposal-starts.ts';
-import { ADD_QUOTE_EVENT, type AddQuote, BROWSER_NOTE_EVENT, BROWSER_NOTES_CHANGED_EVENT, type BrowserNote, type BrowserNotesChanged, browserNoteFile, clearSentDraft, completeMention, draftValue, historyStep, loadComposerDraft, matchCommands, mentionQuery, menuKey, onFirstLine, onLastLine, proposalDraftScope, type Quote, saveDraft, storedDraft, trailingFlow, withQuotes, workflowCommandTask, type WorkflowDraft } from '../composer-logic.ts';
-import { ATTACH_FILES_EVENT, useAttachmentDrafts } from '../attachments.ts';
+import { ADD_QUOTE_EVENT, type AddQuote, BARE_COMMAND, bareCommand, BROWSER_NOTE_EVENT, BROWSER_NOTES_CHANGED_EVENT, type BrowserNote, type BrowserNotesChanged, browserNoteFile, clearSentDraft, commandQuery, completeMention, draftValue, handoffSubmissionId, savedHandoffSubmissionId, historyStep, implicitCommandQuery, loadComposerDraft, matchCommands, preferredCommandIndex, mentionQuery, menuKey, onFirstLine, onLastLine, pastRecipients, proposalDraftScope, type Quote, saveDraft, storedDraft, trailingFlow, withQuotes, workflowCommandTask, type WorkflowDraft } from '../composer-logic.ts';
+import { ATTACH_FILES_EVENT, useAttachmentDrafts, type DraftAttachment } from '../attachments.ts';
 import { DraftStrip } from './Attachments.tsx';
 import { VoiceButton } from './VoiceButton.tsx';
 import { composerShown, composerShowsOf, registerTranscriptSink, returnFiles, stillWanted, stopDictation, takeReturnedFiles, transcriptSink as shownSink, withdrawFile, workflowKey, type SentParts, type TranscriptSink } from '../voice-input.ts';
@@ -18,26 +18,6 @@ import { EDIT_WORKFLOW_PROPOSAL_EVENT, type EditWorkflowProposal, WorkflowDraftB
 import { workflowInheritedBindings } from '../workflow-template.ts';
 import { workflowSteps } from '../workflow-template.ts';
 
-/** `end`: where the typed command word ends when the caret is inside it (a pick replaces the whole word). */
-type CommandQuery = { handle?: string; handles?: string[]; start: number; end?: number; query: string; implicit?: boolean };
-
-/** The leading mentions select whose commands are offered. */
-function commandQuery(text: string, caret: number): CommandQuery | null {
-  const m = /^(\s*(?:@[^\s@]+\s+)+)\/([\w:-]*)$/.exec(text.slice(0, caret));
-  if (!m) return null;
-  const handles = m[1]!.trim().split(/\s+/).map((handle) => handle.slice(1));
-  return { handle: handles.length === 1 ? handles[0] : undefined, handles, start: m[1]!.length, query: m[2]!.toLowerCase() };
-}
-
-/** "/partial" with no member before it: the commands of the member an unaddressed message goes to. */
-function implicitCommandQuery(text: string, caret: number, handle?: string): CommandQuery | null {
-  const m = /^(\s*)\/([\w:-]*)$/.exec(text.slice(0, caret));
-  return m ? { handle, start: m[1]!.length, query: m[2]!.toLowerCase(), implicit: true } : null;
-}
-
-/** A "/name" with no member mentioned before it (commands always go to one member). */
-const BARE_COMMAND = /^\s*\/[A-Za-z][\w:-]*(\s|$)/;
-
 /**
  * Chrome on Android offers a sound recorder, and asks for the microphone first, whenever a file input accepts audio
  * (no accept list counts as accepting everything). There it lists every other kind instead: videos still come from
@@ -50,8 +30,7 @@ type Suggestion = Pick<AgentWithStatus, 'id' | 'handle' | 'displayName'> & { isM
 type ComposerCommand = Omit<RuntimeCommand, 'action'> & { action: RuntimeCommand['action'] | 'workflow' };
 
 /**
- * Per member whose runtime lists skills: its commands and skills as last listed (shared by every room's composer;
- * refreshed after 5 minutes, and the next time the list opens when the last listing failed).
+ * Commands and skills are specific to the member's effective folder in this room. Refresh after five minutes or a failure.
  */
 const commandCache = new Map<string, { at: number; data: AgentCommands | null; loading: boolean; error: unknown }>();
 const COMMANDS_TTL_MS = 5 * 60_000;
@@ -59,15 +38,15 @@ const COMMANDS_TTL_MS = 5 * 60_000;
 const commandListeners = new Set<() => void>();
 const commandsChanged = () => commandListeners.forEach((f) => f());
 
-function loadCommands(agentId: string, refresh = false) {
-  const hit = commandCache.get(agentId);
+function loadCommands(agentId: string, roomId: string, key: string, refresh = false) {
+  const hit = commandCache.get(key);
   if (hit?.loading) return;
-  commandCache.set(agentId, { at: Date.now(), data: hit?.data ?? null, loading: true, error: null });
+  commandCache.set(key, { at: Date.now(), data: hit?.data ?? null, loading: true, error: null });
   commandsChanged();
   api
-    .agentCommands(agentId, refresh)
-    .then((data) => commandCache.set(agentId, { at: Date.now(), data, loading: false, error: null }))
-    .catch((error) => commandCache.set(agentId, { at: Date.now(), data: hit?.data ?? null, loading: false, error }))
+    .agentCommands(agentId, refresh, roomId)
+    .then((data) => commandCache.set(key, { at: Date.now(), data, loading: false, error: null }))
+    .catch((error) => commandCache.set(key, { at: Date.now(), data: hit?.data ?? null, loading: false, error }))
     .finally(commandsChanged);
 }
 
@@ -77,6 +56,8 @@ const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(naviga
 
 const roomQuotes = new Map<string, Quote[]>();
 const roomHandoffs = new Map<string, HandoffDraft>();
+// A matching text value can also be a draft that the user edited after sending, including in a later mount.
+const draftEdits = new Map<string, number>();
 
 const handoffAddress = (draft: HandoffDraft) => `@${draft.toHandle} `;
 function withoutHandoffAddress(text: string, draft: HandoffDraft | undefined): string {
@@ -84,6 +65,16 @@ function withoutHandoffAddress(text: string, draft: HandoffDraft | undefined): s
   const address = handoffAddress(draft);
   if (text === address.trimEnd()) return '';
   return text.startsWith(address) ? text.slice(address.length) : text;
+}
+
+function draftContent(files: DraftAttachment[], quotes: Quote[], handoff?: HandoffDraft) {
+  const kept = files.filter(file => file.state !== 'removing');
+  return {
+    attachments: kept.map(file => file.info ?? null),
+    returnedFiles: kept.flatMap(file => file.withdrawn && file.info ? [file.info] : []),
+    quotes,
+    handoff: handoff?.restored ? handoff : undefined,
+  };
 }
 
 interface ComposerProps {
@@ -99,7 +90,7 @@ interface ComposerProps {
   defaultMemberId?: string | null;
   /** Opens a member's settings (where /model and /effort are changed). */
   onOpenMember?: (agentId: string) => void;
-  onSend: (body: string, clientMessageId: string, attachmentIds: string[], steer: boolean, quotedFrom: string[], handoff?: HandoffRequest, workflow?: WorkflowStartRequest) => Promise<PostMessageResponse>;
+  onSend: (body: string, clientMessageId: string, attachmentIds: string[], steer: boolean, quotedFrom: string[], handoff?: HandoffRequest, workflow?: WorkflowStartRequest, attachmentSources?: Record<string, string[]>) => Promise<PostMessageResponse>;
   onMessageSent?: (message: Message) => void;
   lastUserSeq?: number;
   workflowTemplatesRevision?: number;
@@ -180,9 +171,12 @@ function RoomComposer(props: ComposerProps & {
   const lz = useLocalized();
   const fileRef = useRef<HTMLInputElement>(null);
   const [initialDraft] = useState(() => props.initial ?? loadComposerDraft(props.draftId));
-  const [handoff, setHandoff] = useState(() => initialDraft.workflow === undefined ? roomHandoffs.get(props.draftId) : undefined);
+  const [handoff, setHandoff] = useState(() => initialDraft.workflow === undefined ? initialDraft.handoff ?? roomHandoffs.get(props.draftId) : undefined);
   const [workflow, setWorkflow] = useState(initialDraft.workflow);
-  const atts = useAttachmentDrafts(props.roomId, t, props.onError, workflow !== undefined, initialDraft.attachments, initialDraft.workflow?.clientMessageId);
+  const [initialMessageId] = useState(() => initialDraft.workflow?.clientMessageId ?? savedHandoffSubmissionId(initialDraft));
+  const savedFileOwner = workflow !== undefined ? 'workflow' : handoff?.restored ? 'handoff' : undefined;
+  const atts = useAttachmentDrafts(props.roomId, t, props.onError, savedFileOwner, initialDraft.attachments ?? initialDraft.returnedFiles,
+    initialMessageId, initialDraft.returnedFiles, handoff?.restored ? handoff.input : undefined);
   const addAttachments = atts.add;
   useEffect(() => {
     if (!props.active) return;
@@ -210,13 +204,16 @@ function RoomComposer(props: ComposerProps & {
   const [text, setText] = useState(() => (handoff ? handoffAddress(handoff) : '') + initialDraft.text);
   const { preview, error: previewError, refresh: refreshPreview } = useHandoffPreview(handoff?.input, !!props.offline);
   const [handoffConflict, setHandoffConflict] = useState<ApiError | null>(null);
+  const [withdrawnHandoffId, setWithdrawnHandoffId] = useState<string>();
   const [caret, setCaret] = useState(0);
   const [sending, setSending] = useState(false);
-  const [highlight, setHighlight] = useState(0);
+  const [highlight, setHighlight] = useState<number | null>(null);
   // Esc hides the pop-up list for the text and caret it was pressed at.
   const [dismissed, setDismissed] = useState<string | null>(null);
   // ↑ / ↓ through what was sent: the entry shown (null = the draft), and the draft kept while browsing.
   const [browse, setBrowse] = useState<number | null>(null);
+  const browseNow = useRef<number | null>(null);
+  browseNow.current = browse;
   /** Voice input is putting words into the text box (read-only until it ends; see the transcript sink below). */
   const [dictating, setDictating] = useState(false);
   const draft = useRef('');
@@ -338,24 +335,59 @@ function RoomComposer(props: ComposerProps & {
     };
   }, [props.active, props.steerSkipsRef]);
   const adoptAttachments = atts.adopt;
+  const currentFiles = atts.currentDrafts;
+  /** Track what this window last wrote so an empty composer cannot clear another window's newer draft. */
+  const ownDraft = useRef<string | null | undefined>(undefined);
+  const persistDraft = useCallback((typed: string, flow: WorkflowDraft | null | undefined, content: ReturnType<typeof draftContent>) => {
+    if (ownDraft.current === undefined) ownDraft.current = storedDraft(props.draftId);
+    const publish = draftValue(typed, flow, content) !== null || storedDraft(props.draftId) === ownDraft.current;
+    ownDraft.current = saveDraft(props.draftId, typed, flow, content, publish);
+  }, [props.draftId]);
+  const [withdrawalNeedsSpace, setWithdrawalNeedsSpace] = useState(false);
+  const [waitingHandoff, setWaitingHandoff] = useState(false);
+  const [dictatedTick, setDictatedTick] = useState(0);
   useLayoutEffect(() => {
-    if (!props.active || props.onCloseProposal || workflow !== undefined || handoff) return;
-    return registerQueuedCopyEditor(props.roomId, ({ body, attachments }) => {
-      const cur = textNow.current;
-      const next = cur.trim() ? `${body}\n${cur}` : body;
+    setWithdrawalNeedsSpace(false);
+    setWaitingHandoff(false);
+    if (!props.active || props.onCloseProposal || workflow !== undefined || handoff || sending || dictating || sendWhenDictated.current) return;
+    return registerQueuedCopyEditor(props.roomId, ({ body, attachments, handoff: restored }) => {
+      if (handoffNow.current || workflowNow.current !== undefined) return false;
+      const cur = browseNow.current !== null ? draft.current : textNow.current;
+      if (restored && (cur || quotesNow.current.length || currentFiles().some(d => !attachments.some(f => f.id === d.info?.id)))) {
+        setWaitingHandoff(true);
+        return false;
+      }
+      if (!adoptAttachments(attachments, true)) {
+        setWithdrawalNeedsSpace(true);
+        return false;
+      }
+      // While ↑ shows a sent (or withdrawn) message, the draft is the one kept before browsing, not the entry shown: an
+      // entry only looked at is never saved as a draft (#21449).
+      const next = restored ? handoffAddress(restored) + (body === `@${restored.toHandle}` ? '' : body) :
+        body && cur ? `${body}\n${cur}` : body || cur;
+      if (restored) {
+        roomHandoffs.set(props.roomId,restored);
+        setHandoff(restored);
+        handoffNow.current = restored;
+        setHandoffConflict(null);
+      }
+      // Persist the new owner before the withdrawal queue gives up its backup and its attachment references.
+      persistDraft(withoutHandoffAddress(next, restored), undefined, draftContent(currentFiles(), quotesNow.current, restored));
       textNow.current = next;
+      // Browsing ends now, not at the next render: a second copy arriving before it merges with this one (#21499).
+      browseNow.current = null;
       setBrowse(null);
       setText(next);
-      adoptAttachments(attachments);
       requestAnimationFrame(() => {
         const el = ref.current;
         if (!el) return;
         el.focus();
-        el.setSelectionRange(body.length, body.length);
-        setCaret(body.length);
+        const pos = restored || !body ? next.length : body.length;
+        el.setSelectionRange(pos, pos);
+        setCaret(pos);
       });
     }, props.onError);
-  }, [props.active, props.onCloseProposal, workflow, handoff, props.roomId, adoptAttachments, props.onError]);
+  }, [props.active, props.onCloseProposal, workflow, handoff, sending, dictating, dictatedTick, props.offline, props.roomId, adoptAttachments, currentFiles, persistDraft, atts.drafts, !text, quotes.length, props.onError]);
   const mounted = useRef(true);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -370,17 +402,17 @@ function RoomComposer(props: ComposerProps & {
   const workflowVersion = useRef<{ sourceId: string; clientMessageId: string; payload: string } | null>(null);
   const sentWorkflowReset = useRef(false);
   const savedWorkflowDraft = useRef<string | null>(null);
-  /** The draft this window last stored for the room (another window of the same chat may store a newer one). */
-  const ownDraft = useRef<string | null | undefined>(undefined);
   // A restored copy keeps its key. Editing anything sent with it gives this window a new key.
   useLayoutEffect(() => {
-    if (browse !== null) return;
+    // A queue delivery during this commit has already saved a newer snapshot.
+    if (browse !== null || text !== textNow.current || handoff !== handoffNow.current || atts.drafts !== currentFiles()) return;
     if (sentWorkflowReset.current) {
       sentWorkflowReset.current = false;
       return;
     }
     const typed = withoutHandoffAddress(text, handoff);
-    const attachments = atts.drafts.map((file) => file.info ?? null);
+    const content = draftContent(atts.drafts, quotes, handoff);
+    const attachments = content.attachments;
     let savedWorkflow = workflow;
     if (workflow) {
       const sourceId = workflow.clientMessageId;
@@ -395,14 +427,10 @@ function RoomComposer(props: ComposerProps & {
     // Checking a file changes its displayed status but does not edit the shared draft.
     if (saved !== null && saved === savedWorkflowDraft.current) return;
     savedWorkflowDraft.current = saved;
-    if (ownDraft.current === undefined) ownDraft.current = storedDraft(props.draftId);
-    // Emptying this composer (a send, the text deleted) leaves alone a draft another window of this chat stored since:
-    // that one is newer, and still in that window.
-    if (draftValue(typed, savedWorkflow, { attachments, quotes }) === null && storedDraft(props.draftId) !== ownDraft.current) return;
-    ownDraft.current = saveDraft(props.draftId, typed, savedWorkflow, { attachments, quotes });
-  }, [props.draftId, text, browse, handoff, workflow, atts.drafts, quotes]);
+    persistDraft(typed, savedWorkflow, content);
+  }, [text, browse, handoff, workflow, atts.drafts, currentFiles, quotes, persistDraft]);
   const sendInProgress = useRef<object | null>(null);
-  const pendingSend = useRef<{ id: string; baseId?: string; payload: string; reconcile: () => Promise<boolean> } | null>(null);
+  const pendingSend = useRef<{ id: string; baseId?: string; payload: string; reconcile: () => Promise<boolean>; unwatch: (accepted?: boolean) => void } | null>(null);
   useEffect(() => {
     const pending = pendingSend.current;
     if (props.offline || !pending) return;
@@ -524,13 +552,14 @@ function RoomComposer(props: ComposerProps & {
   // The member's skills are listed by its own runtime (on demand, when "@member /" is typed). A runtime without skills
   // (API members, …) is not asked: its commands are those of the runtime description, and no Skills section shows.
   const skillsListed = !!cmdAgent && !!props.runtimes.find((r) => r.kind === cmdAgent.runtimeKind)?.capabilities.skills;
+  const commandKey = cmdAgent ? JSON.stringify([props.roomId, cmdAgent.id, props.memberWorkspaces?.[cmdAgent.id]]) : '';
   useEffect(() => {
     if (!cmdAgent || !skillsListed) return;
-    const hit = commandCache.get(cmdAgent.id);
+    const hit = commandCache.get(commandKey);
     // A failed listing is not kept for 5 minutes: it is asked again each time the list opens.
-    if (!hit || (!hit.loading && (!!hit.error || Date.now() - hit.at > COMMANDS_TTL_MS))) loadCommands(cmdAgent.id);
-  }, [cmdAgent?.id, skillsListed]);
-  const listed = cmdAgent && skillsListed ? commandCache.get(cmdAgent.id) : undefined;
+    if (!hit || (!hit.loading && (!!hit.error || Date.now() - hit.at > COMMANDS_TTL_MS))) loadCommands(cmdAgent.id, props.roomId, commandKey);
+  }, [commandKey, skillsListed]);
+  const listed = cmdAgent && skillsListed ? commandCache.get(commandKey) : undefined;
   /** Why the listing failed: the status the computer answered with, or that it was not reached. */
   const listFailure = (e: unknown): string => {
     if (e instanceof ApiError) {
@@ -543,7 +572,8 @@ function RoomComposer(props: ComposerProps & {
   const builtins = cmd && cmdAgent ? matchCommands(listed?.data?.commands ?? commandsOf(cmdAgent), cmd.query) : [];
   const skills = cmd && cmdAgent ? matchCommands(listed?.data?.skills ?? [], cmd.query) : [];
   const sharedCommands = groupCmd ? matchCommands(commonRuntimeCommands(batchTargets(cmd!.handles!).map(commandsOf)), cmd!.query) : [];
-  const roomCommands: ComposerCommand[] = cmd?.implicit && hasWorkflowMembers
+  // Also with members mentioned after the word: "/flo @a task" may be the start of "/flow" and its task (#24508).
+  const roomCommands: ComposerCommand[] = (cmd?.implicit || cmd?.commandFirst) && hasWorkflowMembers
     ? matchCommands<ComposerCommand>([{ name: 'flow', action: 'workflow', description: t('flow.command') }], cmd.query)
     : [];
   const htCommands = [...roomCommands, ...builtins.filter(({ action }) => action === 'settings' || action === 'session' || action === 'diff')];
@@ -551,16 +581,17 @@ function RoomComposer(props: ComposerProps & {
   const commands = [...htCommands, ...harnessCommands, ...skills];
   const commandMenu = !!cmd && (htCommands.length > 0 || !!cmdAgent || groupCmd);
   // Only the composer's own text decides: a bare "/name" gets a hint instead of being sent as chat.
-  const bare = !listOff && workflow === undefined && flowTask === null && !fallback && !mention && !commandMenu && BARE_COMMAND.test(text.slice(0, caret)) && !text.slice(0, caret).includes('\n');
+  const bare = !listOff && workflow === undefined && flowTask === null && !fallback && !mention && !commandMenu && BARE_COMMAND.test(text.slice(0, caret)) && !commandFirstName(text) && !text.slice(0, caret).includes('\n');
   const listLength = flowMenu ? flowTemplates.length : suggestions.length || commands.length;
   // A list is shown (the command list also when nothing matches); Esc closes it.
   const menuOpen = flowMenu || suggestions.length > 0 || commandMenu;
-  const active = listLength > 0 ? Math.min(highlight, listLength - 1) : -1;
+  const defaultHighlight = cmd ? preferredCommandIndex(commands, cmd.query) : 0;
+  const active = listLength > 0 ? Math.min(highlight ?? defaultHighlight, listLength - 1) : -1;
 
   // Keep the highlighted row in view in a long (scrolling) list.
   useEffect(() => {
     (flowMenu ? flowPickerRef.current : listRef.current)?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
-  }, [highlight, listLength, flowMenu]);
+  }, [active, listLength, flowMenu]);
 
   // Caret to place once the new text is rendered. Set in a layout effect (before the next key event), not a later
   // animation frame, which could land after a key typed right away and move the caret back in front of it.
@@ -568,6 +599,11 @@ function RoomComposer(props: ComposerProps & {
   const selectionRef = props.handoffRef;
   const handoffNow = useRef(handoff);
   handoffNow.current = handoff;
+  const currentHandoffId = () => {
+    const card = handoffNow.current;
+    return card && handoffSubmissionId(card, withoutHandoffAddress(textNow.current, card),
+      currentFiles().filter(f => f.state !== 'removing').map(f => f.info?.id ?? null), quotesNow.current);
+  };
   useEffect(() => {
     const open = props.workflowPickerRef;
     if (!props.active || !open) return;
@@ -583,7 +619,7 @@ function RoomComposer(props: ComposerProps & {
       if (browse !== null) setText(draft.current);
       setBrowse(null);
       setDismissed(null);
-      setHighlight(0);
+      setHighlight(null);
       ref.current?.focus();
     };
     return () => { open.current = null; };
@@ -625,9 +661,10 @@ function RoomComposer(props: ComposerProps & {
     el.setSelectionRange(pos, pos);
   });
   const moveCaret = (next: string, pos: number) => {
+    textNow.current = next;
     setText(next);
     setCaret(pos);
-    setHighlight(0);
+    setHighlight(null);
     pendingCaret.current = pos;
   };
   // Voice input: dictated words go into the draft at the text box's selection (kept while the microphone had the
@@ -644,7 +681,7 @@ function RoomComposer(props: ComposerProps & {
   /** Lets the files of a send waiting for its last words outlive this composer (released when it is settled here). */
   const keepForSend = useRef<(() => void) | null>(null);
   const sendSignature = useRef('');
-  const latestSend = useRef<(confirmed?: boolean, steer?: boolean, dictated?: string, onAccepted?: (sent: SentParts) => void) => Promise<void>>(async () => {});
+  const latestSend = useRef<(confirmed?: boolean, steer?: boolean, submittedText?: string, onAccepted?: (sent: SentParts) => void) => Promise<void>>(async () => {});
   const transcriptSink = useRef<TranscriptSink | null>(null);
   transcriptSink.current = {
     begin: () => {
@@ -686,7 +723,13 @@ function RoomComposer(props: ComposerProps & {
             textNow.current === sent.text) props.onCloseProposal?.();
         return;
       }
-      if (textNow.current === sent.text) moveCaret('', 0);
+      if (currentHandoffId() !== sent.handoffId || (handoffNow.current?.restored && sent.keepText)) return;
+      if (sent.handoffId && handoffNow.current) {
+        if (roomHandoffs.get(props.draftId)?.clientMessageId === handoffNow.current.clientMessageId) roomHandoffs.delete(props.draftId);
+        handoffNow.current = undefined;
+        setHandoff(undefined);
+      }
+      if (!sent.keepText && textNow.current === sent.text) moveCaret('', 0);
       // Quotes as they were sent (one whose text or note was edited since stays), and the workflow if it is still the
       // one sent (template, steps, roles; other text typed meanwhile does not matter).
       const same = (q: Quote) => sent.quotes.some((s) => s.id === q.id && s.text === q.text && s.note === q.note);
@@ -716,11 +759,16 @@ function RoomComposer(props: ComposerProps & {
    * mounted, so React's double mount in development counts the instance that stays).
    */
   const showing = useRef(0);
+  useLayoutEffect(() => {
+    if (props.onCloseProposal) return;
+    return watchReloadedSend(props.roomId, submitted => {
+      transcriptSink.current?.clearSent({...submitted, quotes:[], workflow:null});
+    });
+  }, [props.roomId, props.onCloseProposal]);
   useEffect(() => {
     if (!props.active) return;
     showing.current = composerShown(props.draftId);
   }, [props.active, props.draftId]);
-  const [dictatedTick, setDictatedTick] = useState(0);
   // Files of a send made after this chat was left that could not go: back into the draft.
   useEffect(() => {
     if (!props.active) return;
@@ -773,24 +821,32 @@ function RoomComposer(props: ComposerProps & {
       throw error;
     }
   };
-  const pickCommand = (c: ComposerCommand) => {
+  const pickCommand = (c: ComposerCommand, submit = false) => {
     if (!cmd) return;
-    if (groupCmd || c.action === 'workflow') {
-      const insert = `/${c.name}${groupCmd && c.args ? ' ' : ''}`;
+    if (c.action === 'workflow') {
+      const insert = `/${c.name}`;
       moveCaret(text.slice(0, cmd.start) + insert + text.slice(cmd.end ?? caret), cmd.start + insert.length);
       return;
     }
-    if (!cmdAgent) return;
-    if (c.action === 'settings') {
+    if (!cmdAgent && !groupCmd) return;
+    // A pick from the middle of a command replaces the rest of its name, preserving any arguments.
+    const suffix = text.slice(caret).replace(/^[\w:-]+/, '');
+    if (c.action === 'settings' && cmdAgent) {
       // Changed in the member settings: the "/…" goes away, the mention stays. The focus goes to the settings dialog.
-      setText(text.slice(0, cmd.start) + text.slice(caret));
+      setText(text.slice(0, cmd.start) + (cmd.commandFirst ? suffix.trimStart() : suffix));
       setCaret(cmd.start);
-      setHighlight(0);
+      setHighlight(null);
       props.onOpenMember?.(cmdAgent.id);
       return;
     }
-    const insert = `${cmd.implicit ? `@${cmdAgent.handle} ` : ''}/${c.name}${c.args || c.action === 'skill' ? ' ' : ''}`;
-    moveCaret(text.slice(0, cmd.start) + insert + text.slice(caret), cmd.start + insert.length);
+    const space = !submit && !/^\s/.test(suffix) && (c.args || c.action === 'skill') ? ' ' : '';
+    const insert = `${cmd.implicit && cmdAgent ? `@${cmdAgent.handle} ` : ''}/${c.name}${space}`;
+    const tail = cmd.commandFirst && !submit ? pastRecipients(suffix) : { suffix, offset: 0 };
+    const next = text.slice(0, cmd.start) + insert + tail.suffix;
+    const pos = cmd.start + insert.length + tail.offset;
+    moveCaret(next, pos);
+    setDismissed(`${pos}:${next}`);
+    if (submit) void send(false, false, next);
   };
 
   const insertMention = (a: Suggestion) => {
@@ -800,6 +856,7 @@ function RoomComposer(props: ComposerProps & {
   };
 
   const hasAttachments = atts.drafts.length > 0;
+  const handoffWasWithdrawn = !!withdrawnHandoffId && currentHandoffId() === withdrawnHandoffId;
   const quoted = quotes.filter((q) => q.text.trim() || q.note.trim());
   const targetMissing = !!handoff && !props.members.some((agent) => agent.id === handoff.input.toAgentId && !agent.deletedAt && agent.status !== 'offline');
   const handoffBusy = !!preview?.sourceBusy || props.members.find((agent) => agent.id === preview?.fromAgentId)?.busyIn?.[props.roomId] === 'working';
@@ -820,17 +877,16 @@ function RoomComposer(props: ComposerProps & {
     })
   );
   const canSendText = (draftText: string) => !sending && !props.offline && atts.ready && !flowMenu && flowTask === null && !workflowNeedsRecovery && workflowReady &&
-    (handoff ? !!preview && !targetMissing && !handoffConflict : !!workflow || !!draftText.trim() || quoted.length > 0 || hasAttachments);
+    (handoff ? !!preview && !targetMissing && !handoffConflict && !handoffWasWithdrawn : !!workflow || !!draftText.trim() || quoted.length > 0 || hasAttachments);
   const canSend = canSendText(text);
   /**
-   * `dictated`: the draft's text once a dictation stopped by Enter / Send has put its last words in, when this
-   * composer has gone away meanwhile (this is then the last render's send, holding what the draft had).
+   * `submittedText`: the completed command or final dictation, which may not have rendered in the text box yet.
    * `onAccepted`: called once the computer has the message.
    */
-  const send = async (confirmed = false, steer = false, dictated?: string, onAccepted?: (sent: SentParts) => void) => {
+  const send = async (confirmed = false, steer = false, submittedText?: string, onAccepted?: (sent: SentParts) => void) => {
     // While dictating, Send / Enter / Ctrl+Enter stop it; the message goes once the last words are in the draft, with
     // the attachments, quotes and recipients it has now (changed meanwhile in any way, it is not sent).
-    if (dictating && dictated === undefined) {
+    if (dictating && submittedText === undefined) {
       if (sendWhenDictated.current) return;
       const asked = { steer, what: sendSignature.current };
       sendWhenDictated.current = asked;
@@ -879,17 +935,18 @@ function RoomComposer(props: ComposerProps & {
       });
       return;
     }
-    const draftText = dictated ?? text;
+    const draftText = submittedText ?? text;
+    const sentRevision = draftEdits.get(props.draftId);
     const typed = withoutHandoffAddress(draftText, handoff).trim();
     // (`workflow === null` is in canSendText too; repeated here so the types know it.)
     if (!canSendText(draftText) || workflow === null || sendInProgress.current) return;
     const sentHandoff = handoff;
     const sentWorkflow = workflow;
     const sentQuotes = quotes;
-    // A "/command" typed alone goes to the member an unaddressed message goes to.
-    const body = withQuotes(quoted, !handoff && !workflow && !quoted.length && fallback && BARE_COMMAND.test(typed) ? `@${fallback.handle} ${typed}` : typed);
+    // A "/command" typed alone (no "@member" before or right after it) goes to the member an unaddressed message goes to.
+    const body = withQuotes(quoted, !handoff && !workflow && !quoted.length && fallback && bareCommand(typed) ? `@${fallback.handle} ${typed}` : typed);
     // Commands are only what the composer holds alone; with quotes it is a message.
-    if (!handoff && !workflow && !quoted.length && BARE_COMMAND.test(body)) {
+    if (!handoff && !workflow && !quoted.length && bareCommand(body)) {
       props.onError(new Error(t('composer.commandHint')));
       return;
     }
@@ -932,14 +989,17 @@ function RoomComposer(props: ComposerProps & {
     };
     setSending(true);
     let attempt: NonNullable<typeof pendingSend.current> | undefined;
-    let accepted = false;
+    let releaseSubmittedFiles: ReturnType<typeof atts.retain> | undefined;
+    let receiptHandled = false;
+    let submittedFileRemoved = false;
     try {
       if (workflowId && files.length && !await atts.checkWorkflow(files, workflowId)) return;
       const quotedFrom = [...new Set(quoted.flatMap((q) => q.from))];
       const request: HandoffRequest | undefined = sentHandoff && preview ? {
         ...sentHandoff.input,
+        ...(sentHandoff.restored && { copyBoundAttachments: true }),
         whenBusy: sentHandoff.whenBusy,
-        readOnly: sentHandoff.input.mode === 'review' && preview.readOnlyAvailable,
+        readOnly: sentHandoff.input.readOnly ?? (sentHandoff.input.mode === 'review' && preview.readOnlyAvailable),
         snapshot: preview.snapshot,
       } : undefined;
       const startWorkflow: WorkflowStartRequest | undefined = sentWorkflow ? {
@@ -950,18 +1010,52 @@ function RoomComposer(props: ComposerProps & {
       } : undefined;
       const attachmentIds = files.map((file) => file.info!.id);
       const steerNow = steer && !slash && !request && !startWorkflow;
+      // Only Core knows whether a slash word is a supported command or ordinary text such as "@alpha /tmp".
+      const messageWithFiles = !request && !startWorkflow && attachmentIds.length > 0;
+      const sources: Record<string, string[]> = {};
+      if (messageWithFiles) {
+        for (const {info} of files) if (info?.copyFrom?.length) sources[info.id] = info.copyFrom;
+      }
+      const attachmentSources = Object.keys(sources).length ? sources : undefined;
+      // Copy receipts prove file ownership. They do not change what the user asked to send.
       const payload = JSON.stringify([body, attachmentIds, steerNow, quotedFrom, request, startWorkflow]);
-      const baseId = sentHandoff?.clientMessageId ?? workflowId;
+      const handoffId = sentHandoff && handoffSubmissionId(sentHandoff, typed, attachmentIds, sentQuotes);
+      const baseId = handoffId ?? workflowId;
       const previous = pendingSend.current;
       // A changed draft is a new send. A workflow already assigns a new key when its payload changes.
-      const id = workflowId ?? (previous && previous.baseId === baseId && previous.payload === payload
+      const versionedId = workflowId ?? (sentHandoff?.restored ? handoffId : undefined) ??
+        (messageWithFiles ? pendingSubmissionId(roomId, payload) : undefined);
+      const id = versionedId ?? (previous && previous.baseId === baseId && previous.payload === payload
         ? previous.id : baseId && baseId !== previous?.baseId ? baseId : newClientMessageId());
-      const complete = ({ message, queued }: PostMessageResponse) => {
+      if (messageWithFiles) {
+        // Preserve the source receipt before POST: a remount may inspect the file after it has already been bound.
+        const submitted = new Map(files.filter(f => f.withdrawn).map(f => [f.info!.id, new Set([id])]));
+        if (submitted.size) {
+          atts.keepSubmittedFiles(submitted);
+          persistDraft(draftText, undefined, draftContent(currentFiles(), sentQuotes));
+        }
+      }
+      // A room switch must not queue a DELETE for a file that the host may already have attached. That DELETE
+      // could arrive after withdrawal, when the same id belongs to the restored draft.
+      releaseSubmittedFiles = atts.retain(attachmentIds);
+      const complete = ({ message, queued }: PostMessageResponse, fromWithdrawal = false) => {
         if (pendingSend.current !== attempt) return;
-        accepted = true;
+        attempt?.unwatch(true);
+        if (message.meta?.type === 'withdrawn' && !fromWithdrawal) {
+          pendingSend.current = null;
+          if (sentHandoff?.restored) {
+            receiptHandled = true;
+            if (mounted.current) setWithdrawnHandoffId(handoffId);
+          }
+          release();
+          return;
+        }
+        receiptHandled = true;
         outcome = 'accepted';
         const sentParts: SentParts = {
           text: draftText,
+          handoffId,
+          keepText: submittedFileRemoved || draftEdits.get(props.draftId) !== sentRevision,
           quotes: sentQuotes.map(({ id, text, note }) => ({ id, text, note })),
           workflow: sentWorkflow ? workflowKey(sentWorkflow) : null,
           ...(sentWorkflow?.proposalMessageId && { proposal: { messageId: sentWorkflow.proposalMessageId, clientMessageId: id } }),
@@ -970,20 +1064,29 @@ function RoomComposer(props: ComposerProps & {
         onAccepted?.(sentParts);
         pendingSend.current = null;
         release();
-        if (mounted.current) setSteerSkips(queued ?? []);
+        if (mounted.current) {
+          setSteerSkips(queued ?? []);
+          props.onMessageSent?.(message);
+        }
+        // The earlier ordinary submission has settled. Its edited version owns the whole remaining draft.
+        if (!sentHandoff && !sentWorkflow && submittedFileRemoved) return;
         const sameWorkflow = sentWorkflow ? workflowVersion.current?.clientMessageId === id : workflowNow.current === undefined;
         const sameHandoff = handoffNow.current === sentHandoff;
-        const sameText = textNow.current === draftText;
-        if (sentHandoff && roomHandoffs.get(roomId) === sentHandoff) roomHandoffs.delete(roomId);
+        const sameText = !sentParts.keepText && textNow.current === draftText;
+        const sameRevision = !sentHandoff?.restored || (!sentParts.keepText && handoffId === (mounted.current
+          ? currentHandoffId() : savedHandoffSubmissionId(loadComposerDraft(props.draftId))));
+        if (sentHandoff && sameRevision && roomHandoffs.get(roomId)?.clientMessageId === sentHandoff.clientMessageId &&
+            roomHandoffs.get(roomId)?.whenBusy === sentHandoff.whenBusy) roomHandoffs.delete(roomId);
         if (!mounted.current) {
-          clearSentDraft(props.draftId, typed, workflowId);
-          if (roomQuotes.get(props.draftId) === sentQuotes) roomQuotes.delete(props.draftId);
+          if (sameRevision) {
+            clearSentDraft(props.draftId, typed, workflowId, attachmentIds, sentParts.handoffId, sentParts.keepText);
+            if (roomQuotes.get(props.draftId) === sentQuotes) roomQuotes.delete(props.draftId);
+          }
           // The chat was left before the receipt came, and may be shown again by now: what was sent leaves that draft.
           shownSink(props.draftId)?.clearSent(sentParts);
           return;
         }
-        props.onMessageSent?.(message);
-        if (sentParts.proposal && (!sameWorkflow || !sameText)) return;
+        if (!sameRevision || (sentParts.proposal && (!sameWorkflow || !sameText))) return;
         atts.clearSent(files);
         if (!sameWorkflow || !sameHandoff) return;
         if (sentWorkflow) {
@@ -1006,33 +1109,46 @@ function RoomComposer(props: ComposerProps & {
         }
         if (!sameText) return;
         setBrowse(null);
+        textNow.current = '';
         setText((current) => current === draftText ? '' : current);
         setCaret(0);
         if (sentWorkflow && props.onCloseProposal) props.onCloseProposal();
       };
       let checking: Promise<boolean> | undefined;
       const reconcile = () => {
-        if (pendingSend.current !== attempt) return Promise.resolve(accepted);
+        if (pendingSend.current !== attempt) return Promise.resolve(receiptHandled);
         checking ??= api.messageReceipt(roomId, id).then(({ message }) => {
           if (message) complete({ message });
-          return accepted;
+          return receiptHandled;
         }, () => false).finally(() => { checking = undefined; });
         return checking;
       };
-      attempt = { id, baseId, payload, reconcile };
+      previous?.unwatch();
+      const unwatch = watchQueuedSend(roomId, id, message => complete({message}, true),
+        sentWorkflow ? undefined : {text:draftText,fileIds:attachmentIds,handoffId, ...(messageWithFiles && {payload})},
+        () => { submittedFileRemoved = true; });
+      attempt = { id, baseId, payload, reconcile, unwatch: (received) => {
+        unwatch();
+        releaseSubmittedFiles?.(received);
+      } };
       pendingSend.current = attempt;
-      const response = await props.onSend(body, id, attachmentIds, steerNow, quotedFrom, request, startWorkflow);
+      const response = await props.onSend(body, id, attachmentIds, steerNow, quotedFrom, request, startWorkflow, attachmentSources);
       if (!response.message) throw new Error('Missing message receipt');
       complete(response);
     } catch (err) {
-      if (accepted) return;
+      if (receiptHandled) return;
+      if (attempt && err instanceof ApiError && err.status < 500 && err.status !== 408) {
+        attempt.unwatch();
+      }
       if (attempt && (!(err instanceof ApiError) || err.status >= 500 || err.status === 408)) {
         if (proposalId) {
           outcome = 'unknown';
+          attempt.unwatch();
           pendingSend.current = null;
           return;
         }
         if (await attempt.reconcile()) return;
+        releaseSubmittedFiles?.('unknown');
       }
       if (mounted.current && err instanceof ApiError && err.status === 409) {
         if (sentHandoff) {
@@ -1110,8 +1226,11 @@ function RoomComposer(props: ComposerProps & {
     if (dictating || !asked) return;
     sendWhenDictated.current = null;
     // An attachment, quote or recipient changed while the last words were coming: the user checks before sending.
-    if (sendSignature.current !== asked.what) props.onError(new Error(t('voice.sendChanged')));
-    else void send(false, asked.steer);
+    // Once the voice send has settled, the ordinary draft can take a pending withdrawal again.
+    if (sendSignature.current !== asked.what) {
+      props.onError(new Error(t('voice.sendChanged')));
+      setDictatedTick(n => n + 1);
+    } else void send(false, asked.steer).finally(() => { if (mounted.current) setDictatedTick(n => n + 1); });
   }, [dictating, dictatedTick]);
 
   const editing = quotes.find((q) => q.id === openQuote);
@@ -1127,10 +1246,20 @@ function RoomComposer(props: ComposerProps & {
         drafts={atts.drafts}
         onRemove={(key) => {
           const id = atts.drafts.find((d) => d.key === key)?.info?.id;
-          if (id) withdrawFile(props.draftId, id);
+          if (id) {
+            const sources = noteSubmittedFileRemoval(props.draftId, id);
+            if (!handoff && workflow === undefined && sources.size) {
+              atts.keepSubmittedFiles(sources);
+              persistDraft(textNow.current, undefined, draftContent(currentFiles(), quotesNow.current));
+            }
+            withdrawFile(props.draftId, id);
+          }
           atts.remove(key);
         }}
       />
+      {withdrawalNeedsSpace && <div className="hint" role="status">{t('queue.withdrawalNeedsSpace')}</div>}
+      {waitingHandoff && <div className="hint" role="status">{t('queue.withdrawnHandoffWaiting')}</div>}
+      {handoffWasWithdrawn && <div className="hint" role="status">{t('handoff.alreadyWithdrawn')}</div>}
       {workflowNeedsRecovery && (
         <div className="workflow-draft">
           <p role="status">{t('flow.draftRecovery')}</p>
@@ -1271,8 +1400,8 @@ function RoomComposer(props: ComposerProps & {
               key={a.id}
               id={optionId(i)}
               role="option"
-              aria-selected={i === highlight}
-              className={i === highlight ? 'active' : ''}
+              aria-selected={i === active}
+              className={i === active ? 'active' : ''}
               onMouseDown={(e) => {
                 e.preventDefault();
                 insertMention(a);
@@ -1311,7 +1440,7 @@ function RoomComposer(props: ComposerProps & {
                   title={t('composer.skillsRefresh')}
                   aria-busy={!!listed?.loading}
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => loadCommands(cmdAgent.id, true)}
+                  onClick={() => loadCommands(cmdAgent.id, props.roomId, commandKey, true)}
                 >
                   {listed?.loading ? t('composer.skillsLoading') : t('composer.skillsRefresh')}
                 </button>
@@ -1389,18 +1518,22 @@ function RoomComposer(props: ComposerProps & {
         onChange={(e) => {
           // Editing a recalled message makes it the draft; any edit brings back a list closed with Esc.
           const next = e.target.value;
+          draftEdits.set(props.draftId, (draftEdits.get(props.draftId) ?? 0) + 1);
+          forgetSubmittedDraft(props.draftId);
           setBrowse(null);
           setDismissed(shortcutPicker && workflowCommandTask(next) !== null ? `flow:${next}` : null);
           setShortcutPicker(false);
           setRecoverPicker(false);
           setText(next);
           setCaret(e.target.selectionStart);
-          setHighlight(0);
+          setHighlight(null);
         }}
         onSelect={(e) => {
           // A list closed with Esc or a click elsewhere (not "/flow" first) opens again once the caret moves.
-          if (e.currentTarget.selectionStart !== caret) setDismissed((d) => (d !== null && !d.startsWith('flow:') ? null : d));
-          setCaret(e.currentTarget.selectionStart);
+          const pos = e.currentTarget.selectionStart;
+          const selectionKey = `${pos}:${e.currentTarget.value}`;
+          if (pos !== caret) setDismissed((d) => (d !== null && !d.startsWith('flow:') && d !== selectionKey ? null : d));
+          setCaret(pos);
         }}
         onFocus={() => {
           placedCaret.current = true;
@@ -1429,8 +1562,7 @@ function RoomComposer(props: ComposerProps & {
             }
             return;
           }
-          const exact = commands.some((c) => c.name.toLowerCase() === cmd?.query && c.action !== 'settings' && c.action !== 'workflow');
-          const key = menuKey(e, { open: menuOpen, length: listLength, exact });
+          const key = menuKey(e, { open: menuOpen, length: listLength, commandMenu });
           if (key) {
             e.preventDefault();
             if (key === 'close') {
@@ -1438,14 +1570,16 @@ function RoomComposer(props: ComposerProps & {
               else setDismissed(`${caret}:${text}`);
             } else if (key === 'next' || key === 'prev') {
               const step = key === 'next' ? 1 : -1;
-              setHighlight((h) => {
+              setHighlight((current) => {
+                const h = current ?? defaultHighlight;
                 if (!commandMenu) return (h + step + listLength) % listLength;
                 const last = listLength - 1;
                 return Math.max(0, Math.min(last, Math.min(h, last) + step));
               });
             } else if (flowMenu) pickWorkflow(flowTemplates[active]!);
             else if (suggestions.length) insertMention(suggestions[active]!);
-            else pickCommand(commands[active]!);
+            // With only "/" and no navigation, complete the first suggestion before running anything.
+            else pickCommand(commands[active]!, key === 'activate' && (highlight !== null || !!cmd?.query));
             return;
           }
           // ↑ on the first line / ↓ on the last line walk through what was sent here; Esc returns to the (empty) draft.

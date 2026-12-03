@@ -115,6 +115,16 @@ const PLANNED: Record<Exclude<RuntimeKind, 'mock'>, RuntimeDescriptor> = {
     requiresWorkspace: true,
     capabilities: NO_CAPABILITIES,
   },
+  pi: {
+    kind: 'pi',
+    label: 'pi',
+    isMock: false,
+    available: false,
+    installed: false,
+    note: L('未找到 pi CLI，或本次启动停用了 pi。', 'The pi CLI was not found or was disabled for this run.'),
+    requiresWorkspace: true,
+    capabilities: NO_CAPABILITIES,
+  },
   chat: {
     kind: 'chat',
     label: 'API',
@@ -161,7 +171,7 @@ export class AdapterRegistry {
   }
 
   describeAll(): RuntimeDescriptor[] {
-    const kinds: RuntimeKind[] = ['mock', 'codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy', 'chat'];
+    const kinds: RuntimeKind[] = ['mock', 'codex', 'claude', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy', 'pi', 'chat'];
     return kinds.map((k) => {
       const a = this.adapters.get(k);
       if (a) {

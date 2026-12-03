@@ -62,6 +62,15 @@ export function redactMessageCopy(body: string, source: MessageMeta | null, reda
   };
   let meta = source;
   switch (source?.type) {
+    case 'chat':
+      if (source.questionnaire) {
+        const { questions, answers } = source.questionnaire;
+        meta = { ...source, questionnaire: {
+          questions: questions.map(q => ({ title: text(q.title), ...(q.options && { options: q.options.map(s => text(s)) }) })),
+          ...(answers && { answers: answers.map(s => text(s)) }),
+        } };
+      }
+      break;
     case 'command':
       meta = { ...source, args: text(source.args) };
       break;

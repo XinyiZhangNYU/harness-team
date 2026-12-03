@@ -209,6 +209,35 @@ export function olderThan(version: string | null | undefined, min: string): bool
   return false;
 }
 
+/**
+ * The full order of two --version lines ("codex-cli 0.171.0-alpha.13.2"), as semantic versions: x.y.z, then a release
+ * after its pre-releases, the pre-release identifiers in turn (numbers by value, before words). null when either has no
+ * x.y.z. (R1's npm comparison stays on x.y.z: there a pre-release of the same x.y.z is not shown as behind.)
+ */
+export function compareCliVersions(a: string | null | undefined, b: string | null | undefined): number | null {
+  const full = (text: string | null | undefined) => {
+    const m = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(text ?? '');
+    return m ? { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] ? m[4].split('.') : [] } : null;
+  };
+  const x = full(a);
+  const y = full(b);
+  if (!x || !y) return null;
+  for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i]! - y.core[i]!;
+  if (!x.pre.length || !y.pre.length) return x.pre.length === y.pre.length ? 0 : x.pre.length ? -1 : 1;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const p = x.pre[i];
+    const q = y.pre[i];
+    if (p === undefined) return -1;
+    if (q === undefined) return 1;
+    const pn = /^\d+$/.test(p);
+    const qn = /^\d+$/.test(q);
+    if (pn && qn && Number(p) !== Number(q)) return Number(p) - Number(q);
+    if (pn !== qn) return pn ? -1 : 1;
+    if (!pn && p !== q) return p < q ? -1 : 1;
+  }
+  return 0;
+}
+
 /** The x.y.z of a --version line, or the line itself (trimmed, first line) when it has none. */
 export function versionLabel(text: string): string {
   const v = parseVersion(text);

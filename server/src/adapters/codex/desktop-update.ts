@@ -1,6 +1,6 @@
 import { parse, type TomlTable, type TomlValue } from 'smol-toml';
 import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -50,7 +50,7 @@ export function configPackages(home: string): AppPackage[] {
     if (typeof value === 'string') {
       for (const m of value.matchAll(PACKAGE_PATH)) {
         const fullName = m[2]!;
-        out.set(fullName.toLowerCase(), { fullName, version: m[3]!, root: m[1]! + fullName });
+        if (officialPackageVersion(fullName)) out.set(fullName.toLowerCase(), { fullName, version: m[3]!, root: m[1]! + fullName });
       }
     } else if (typeof value === 'object' && value !== null) {
       for (const child of Object.values(value)) visit(child);
@@ -65,6 +65,82 @@ export function configPackages(home: string): AppPackage[] {
     }
   }
   return [...out.values()];
+}
+
+/**
+ * The Codex app's publisher id: the end of its package full name (Name_Version_Arch_ResourceId_PublisherId), from
+ * OpenAI's signing certificate. A package with the same name from another publisher is not the Codex app (#21162 R01).
+ */
+export const CODEX_PUBLISHER_ID = '2p2nqsd0c76g0';
+const OFFICIAL_PACKAGE = new RegExp(`^OpenAI\\.Codex_(\\d+(?:\\.\\d+){1,3})_[A-Za-z0-9]+_[A-Za-z0-9]*_${CODEX_PUBLISHER_ID}$`, 'i');
+
+/** The version of the official Codex app package with this full name, or null (another app or publisher). */
+export function officialPackageVersion(fullName: string): string | null {
+  return OFFICIAL_PACKAGE.exec(fullName)?.[1] ?? null;
+}
+
+/** Where Windows records the app packages installed for this user (one key per package, with its folder). */
+const PACKAGES_KEY = 'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages';
+
+function reg(args: string[], timeoutMs = 10_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('reg.exe', args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))));
+  });
+}
+
+/** The Codex app's package full names among `reg query <Packages>` output (not its runtime or other packages). */
+export function codexPackageKeys(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim().split('\\').pop() ?? '')
+    .filter((n) => officialPackageVersion(n) !== null);
+}
+
+/** `PackageRootFolder` of a `reg query <key> /v PackageRootFolder` answer. */
+export function packageRootOf(text: string): string | null {
+  return /PackageRootFolder\s+REG_SZ\s+(.+?)\s*$/m.exec(text)?.[1] ?? null;
+}
+
+/**
+ * Windows: the Codex app packages installed for this user, from the registry Windows keeps of them (read with the
+ * system's reg.exe; no PowerShell). Empty when they cannot be read.
+ */
+export async function installedAppPackages(): Promise<AppPackage[]> {
+  if (process.platform !== 'win32') return [];
+  let names: string[];
+  try {
+    names = codexPackageKeys(await reg(['query', PACKAGES_KEY]));
+  } catch {
+    return [];
+  }
+  const out: AppPackage[] = [];
+  for (const fullName of names) {
+    const root = packageRootOf(await reg(['query', `${PACKAGES_KEY}\\${fullName}`, '/v', 'PackageRootFolder']).catch(() => ''));
+    const version = officialPackageVersion(fullName);
+    if (root && version) out.push({ fullName, version, root });
+  }
+  return out;
+}
+
+/**
+ * The Codex CLI inside the Codex app's packages Windows has installed for this user (`app\resources\codex.exe`), those
+ * that exist. Only Windows' own records count: a path in config.toml is no reason to run a program (#21039 T02).
+ */
+export async function packagedCodexClis(installed: () => Promise<AppPackage[]> = installedAppPackages): Promise<string[]> {
+  const out: string[] = [];
+  for (const p of await installed()) {
+    const exe = join(p.root, 'app', 'resources', 'codex.exe');
+    if (!out.some((o) => o.toLowerCase() === exe.toLowerCase()) && existsSync(exe)) out.push(exe);
+  }
+  return out;
+}
+
+const IN_PATH = /^(.*?[\\/]WindowsApps[\\/]+)(OpenAI\.Codex_(\d+(?:\.\d+){1,3})_[A-Za-z0-9_]+)[\\/]/i;
+
+/** The Codex app package a program runs from (its path lies in one), or null. */
+export function packageOfPath(path: string): AppPackage | null {
+  const m = IN_PATH.exec(path);
+  return m && officialPackageVersion(m[2]!) ? { fullName: m[2]!, version: m[3]!, root: `${m[1]!.replace(/[\\/]+$/, '')}${m[1]!.at(-1)}${m[2]!}` } : null;
 }
 
 /** Whether `file` lies in folder `root` (Windows paths: any separator, any case). */
@@ -92,9 +168,9 @@ export function blockedInstalls(xml: string): { fullName: string; version: strin
   for (const event of xml.split('</Event>')) {
     if ((dataOf(event, 'ErrorCode') ?? '').toLowerCase() !== IN_USE) continue;
     const fullName = dataOf(event, 'PackageFullName') ?? dataOf(event, 'MainPackageFullName');
-    const m = fullName ? /^OpenAI\.Codex_(\d+(?:\.\d+){1,3})_/i.exec(fullName) : null;
-    if (!m) continue;
-    out.push({ fullName: fullName!, version: m[1]!, at: /SystemTime=['"]([^'"]+)['"]/.exec(event)?.[1] ?? null });
+    const version = fullName ? officialPackageVersion(fullName) : null;
+    if (!version) continue;
+    out.push({ fullName: fullName!, version, at: /SystemTime=['"]([^'"]+)['"]/.exec(event)?.[1] ?? null });
   }
   return out;
 }

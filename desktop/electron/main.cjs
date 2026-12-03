@@ -9,10 +9,47 @@
 // keep using the user's own installed CLIs and logins exactly as in the localhost mode (which keeps working without
 // this shell).
 
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, safeStorage, screen, shell, Tray, utilityProcess } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, safeStorage, screen, shell, Tray, utilityProcess } = require('electron');
+
+/**
+ * Stops desktop control (#25930, #26123): Esc, taken only while members operate this computer (their turns, also between
+ * steps), so the key stays free otherwise; meanwhile it reaches no other app, as in Claude's and Codex's computer use.
+ * Members send Esc in the background, which no shortcut sees; Core refuses it in the foreground.
+ */
+const DESKTOP_STOP_KEY = 'Escape';
+let desktopStopTarget = null;
+/** Whether Esc is ours while desktop control is under way (another app may hold it as its own shortcut). */
+let desktopStopKeyHeld = false;
+/** The overlay shown meanwhile (desktop-overlay.cjs), made once the app is ready. */
+let desktopOverlay = null;
+function stopDesktopControl() {
+  if (desktopStopTarget?.pid) desktopStopTarget.postMessage({ type: 'desktop-stop' });
+}
+function desktopStopKey(child, on) {
+  if (on && !desktopStopTarget) {
+    desktopStopTarget = child;
+    try {
+      desktopStopKeyHeld = globalShortcut.register(DESKTOP_STOP_KEY, stopDesktopControl);
+    } catch {
+      desktopStopKeyHeld = false;
+    }
+    // Esc taken by another app: the overlay offers its click only (#26405).
+    desktopOverlay?.show();
+  } else if (!on && desktopStopTarget === child) {
+    desktopStopTarget = null;
+    try {
+      if (desktopStopKeyHeld) globalShortcut.unregister(DESKTOP_STOP_KEY);
+    } catch {
+      // already gone
+    }
+    desktopStopKeyHeld = false;
+    desktopOverlay?.hide();
+  }
+}
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { recordSystemEnd } = require('../../shared/system-end.ts');
 const { attachmentPath, localFilePath, mayOpenDirectly } = require('./attachment-open.cjs');
 const { COMPUTER_PERMISSIONS, LOCAL_PERMISSIONS, allowOnly, guardComputerPage, pairedComputer } = require('./remote-window.cjs');
 const { editorArgs, findEditors, looksLikeText } = require('./editors.cjs');
@@ -21,6 +58,7 @@ const { keepAwakeWanted, readPrefs, writePrefs } = require('./prefs.cjs');
 const { REMOVED_NOTE, loginEnabled, openAtLoginAtStart } = require('./login-item.cjs');
 const { createUpdater, launchInstaller } = require('./updater.cjs');
 const { createEmbeddedBrowser } = require('./embedded-browser.cjs');
+const { createDesktopOverlay } = require('./desktop-overlay.cjs');
 /** Updates from the private repository of development builds (github-signin.cjs); a build without that file updates
  *  from public releases only. */
 const devSignIn = (() => {
@@ -151,6 +189,7 @@ function main() {
   let questionAbort = null;
   /** The system is logging out, restarting or shutting down. */
   let systemEnding = false;
+  let windowsEndQueryAt = null;
   /** Reads Core's attention counts every ATTENTION_POLL_MS while the window exists. */
   let attentionTimer = null;
   let polling = false;
@@ -192,6 +231,13 @@ function main() {
   }
   const lang = () => uiLang || (/^zh/i.test(app.getLocale()) ? 'zh' : 'en');
   const tr = (zh, en) => (lang() === 'zh' ? zh : en);
+  /** The page's accent color (#rrggbb, and the text on it) for the desktop control overlay; the default palette's before. */
+  let accentColors = null;
+  desktopOverlay = createDesktopOverlay({
+    text: () => ({ what: tr('Harness Team 正在使用你的电脑', 'Harness Team is using your computer'), key: desktopStopKeyHeld ? tr('Esc 停止', 'Esc to stop') : tr('停止', 'Stop') }),
+    colors: () => accentColors ?? (nativeTheme.shouldUseDarkColors ? { accent: '#7c74ff', accentText: '#111113' } : { accent: '#4f46e5', accentText: '#ffffff' }),
+    onStop: stopDesktopControl,
+  });
 
   const updater = UPDATES
     ? createUpdater({
@@ -213,6 +259,7 @@ function main() {
       const next = /^zh/i.test(l) ? 'zh' : 'en';
       if (next !== uiLang) {
         uiLang = next;
+        desktopOverlay?.update();
         fs.writeFileSync(langFile, next);
       }
     } catch {
@@ -319,6 +366,7 @@ function main() {
           void embeddedBrowser.request(m).then((value) => reply({ value }), (err) => reply({ error: err?.message || 'Browser operation failed' }));
           return;
         }
+        if (m?.type === 'desktop-busy') desktopStopKey(child, !!m.busy);
         if (m?.type === 'embedded-browser-release') embeddedBrowser?.release(m.turnId);
         if (m?.type === 'embedded-browser-cancel') embeddedBrowser?.cancel(m.id);
         if (embeddedBrowser && m?.type === 'embedded-browser-remove-room') {
@@ -332,6 +380,7 @@ function main() {
         }
       });
       child.on('exit', (code) => {
+        if (desktopStopTarget === child) desktopStopKey(child, false);
         out.flush();
         errLines.flush();
         if (!settled) {
@@ -915,6 +964,7 @@ function main() {
       menuState = cleanMenuState(raw);
       if (menuState.lang && menuState.lang !== uiLang) {
         uiLang = menuState.lang;
+        desktopOverlay?.update();
         try {
           fs.writeFileSync(langFile, uiLang);
         } catch {
@@ -950,6 +1000,15 @@ function main() {
       const zoom = win.webContents.getZoomFactor();
       if (menu) menu.popup({ window: win, x: Math.round((Number(x) || 0) * zoom), y: Math.round((Number(y) || 0) * zoom) });
     });
+    // The desktop control overlay takes the page's accent color (theme and palette).
+    ipcMain.removeAllListeners('ht:accent-colors');
+    ipcMain.on('ht:accent-colors', (event, accent, accentText) => {
+      if (!fromPage(event)) return;
+      const hex = /^#[0-9a-f]{6}$/i;
+      if (!hex.test(String(accent)) || !hex.test(String(accentText))) return;
+      accentColors = { accent, accentText };
+      desktopOverlay?.update();
+    });
     // Windows: the window buttons take the page's title bar colors (theme and palette).
     ipcMain.removeAllListeners('ht:title-bar-colors');
     ipcMain.on('ht:title-bar-colors', (event, color, symbolColor) => {
@@ -961,6 +1020,7 @@ function main() {
     // session, an open quit question is dismissed (as Cancel) so it never holds up the system; when the session
     // really ends, quit as above.
     win.on('query-session-end', () => {
+      windowsEndQueryAt = Date.now();
       if (questionAbort) questionAbort.abort();
     });
     win.on('session-end', () => onSystemEnding());
@@ -1070,6 +1130,14 @@ function main() {
   }
 
   function onSystemEnding() {
+    if (systemEnding) return;
+    if (process.platform === 'win32') {
+      try {
+        recordSystemEnd(DATA_DIR, windowsEndQueryAt);
+      } catch (e) {
+        log.write(`[shell] could not record system session end: ${e.message}`);
+      }
+    }
     log.write('[shell] system is logging out or shutting down');
     systemEnding = true;
     if (questionAbort) questionAbort.abort();

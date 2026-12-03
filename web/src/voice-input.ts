@@ -153,6 +153,8 @@ export interface TranscriptSink {
 
 /** What a message took with it from the draft. */
 export interface SentParts {
+  handoffId?: string;
+  keepText?: boolean;
   text: string;
   /** The quotes as sent (one edited since, in its text or note, is no longer this one). */
   quotes: { id: string; text: string; note: string }[];
@@ -244,9 +246,8 @@ export function deliverDictation(roomId: string, was: string, next: { text: stri
   const draft = loadComposerDraft(roomId);
   if (draft.text !== was) return null;
   if (next.text === was) return 'saved';
-  if (draft.workflow !== undefined || draft.attachments || draft.quotes) {
-    saveDraft(roomId, next.text, draft.workflow ?? null, { attachments: draft.attachments ?? [], quotes: draft.quotes ?? [] });
-  } else saveDraft(roomId, next.text);
+  saveDraft(roomId, next.text, draft.workflow, { attachments: draft.attachments ?? [], quotes: draft.quotes ?? [],
+    returnedFiles:draft.returnedFiles, handoff:draft.handoff });
   return 'saved';
 }
 

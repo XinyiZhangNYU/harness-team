@@ -18,6 +18,8 @@ import { applyDelta } from '../../shared/protocol.ts';
 import type { ConnectionState } from './api.ts';
 
 export interface State {
+  /** A member's desktop control step is under way (the Stop bar shows). */
+  desktopBusy: boolean;
   rooms: Room[];
   /** The room list has arrived at least once (until then there is nothing to show, not "no chats yet"). */
   roomsLoaded: boolean;
@@ -56,6 +58,7 @@ export interface State {
 }
 
 export const initialState: State = {
+  desktopBusy: false,
   rooms: [],
   roomsLoaded: false,
   agents: {},
@@ -198,8 +201,8 @@ export function reducer(state: State, action: Action): State {
 function applyEvent(state: State, e: ServerEvent): State {
   switch (e.type) {
     case 'hello':
-      // A new connection: event numbers may start over (the computer restarted).
-      return { ...state, agentSeq: {}, statusSeq: {} };
+      // A new connection: event numbers may start over (the computer restarted); desktop control as it is now.
+      return { ...state, agentSeq: {}, statusSeq: {}, desktopBusy: e.desktopBusy === true };
     case 'runtimes.updated':
       return { ...state, runtimes: e.runtimes };
     case 'remote.updated':
@@ -210,6 +213,8 @@ function applyEvent(state: State, e: ServerEvent): State {
       return { ...state, sidebarOrder: e.order };
     case 'team-settings.updated':
       return state; // read by the settings dialog when it opens
+    case 'desktop.busy':
+      return { ...state, desktopBusy: e.busy };
     case 'voice.updated':
       return { ...state, voice: e.voice };
     case 'terminal.data':

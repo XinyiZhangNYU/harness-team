@@ -1268,6 +1268,9 @@ button.wfe-back { display: none; }
 .workflow-dispute-reasons dd { margin: 0; white-space: pre-wrap; }
 .workflow-dispute-options { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; }
 .workflow-dispute-options label { display: inline-flex; align-items: center; gap: 5px; }
+.workflow-dispute-instruction { display: grid; gap: 4px; margin-top: 8px; }
+.workflow-dispute-instruction textarea { width: 100%; resize: vertical; }
+.workflow-disputes .workflow-note { overflow-wrap: anywhere; }
 .workflow-suggestions li { white-space: pre-wrap; }
 .workflow-suggestions .workflow-check { display: inline-flex; align-items: baseline; gap: 6px; }
 .workflow-suggestions button { margin-top: 4px; }
@@ -1388,3 +1391,6 @@ button.wfe-back { display: none; }
 .icon-btn.slot-only {
   visibility: hidden;
 }
+
+/* Desktop control under way: Stop ends every step (#25930). */
+.desktop-stop-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 200; display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 14px; background: var(--surface); border: 1px solid var(--err); border-radius: 999px; box-shadow: var(--shadow); font-size: 13px; }

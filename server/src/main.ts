@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { claudeLogin } from './adapters/claude/detect.ts';
@@ -26,6 +27,7 @@ const { values } = parseArgs({
     'no-kimi': { type: 'boolean', default: false },
     'no-copilot': { type: 'boolean', default: false },
     'no-codebuddy': { type: 'boolean', default: false },
+    'no-pi': { type: 'boolean', default: false },
   },
 });
 
@@ -50,6 +52,7 @@ const detectOpts = {
   kimi: !values['no-kimi'],
   copilot: !values['no-copilot'],
   codebuddy: !values['no-codebuddy'],
+  pi: !values['no-pi'],
   codexProtocolLog: process.env.HT_CODEX_PROTOCOL_LOG || undefined,
   claudeProtocolLog: process.env.HT_CLAUDE_PROTOCOL_LOG || undefined,
   antigravityProtocolLog: process.env.HT_ANTIGRAVITY_PROTOCOL_LOG || undefined,
@@ -60,6 +63,7 @@ const detectOpts = {
   kimiProtocolLog: process.env.HT_KIMI_PROTOCOL_LOG || undefined,
   copilotProtocolLog: process.env.HT_COPILOT_PROTOCOL_LOG || undefined,
   codebuddyProtocolLog: process.env.HT_CODEBUDDY_PROTOCOL_LOG || undefined,
+  piProtocolLog: process.env.HT_PI_PROTOCOL_LOG || undefined,
 };
 const found = await detectRuntimes(detectOpts);
 const codex = found.codex.detection;
@@ -85,6 +89,8 @@ try {
   app = await startApp({
   port,
   dataDir,
+  // The standalone server defaults to <checkout>/data. Keep generated files outside its source tree.
+  ...(dataDir === resolve(REPO_ROOT, 'data') && { managedWorkspacesDir: resolve(homedir(), 'Harness Team Workspaces') }),
   dev: values.dev,
   webDistDir: resolve(REPO_ROOT, 'web/dist'),
   remote: remoteOptions(),
@@ -99,10 +105,13 @@ try {
   kimi: found.kimi.options ?? null,
   copilot: found.copilot.options ?? null,
   codebuddy: found.codebuddy.options ?? null,
-  missingRuntimes: { codex: found.codex.missing, claude: found.claude.missing, antigravity: found.antigravity.missing, dsh: found.dsh.missing, opencode: found.opencode.missing, cursor: found.cursor.missing, grok: found.grok.missing, kimi: found.kimi.missing, copilot: found.copilot.missing, codebuddy: found.codebuddy.missing },
+  pi: found.pi.options ?? null,
+  missingRuntimes: { codex: found.codex.missing, claude: found.claude.missing, antigravity: found.antigravity.missing, dsh: found.dsh.missing, opencode: found.opencode.missing, cursor: found.cursor.missing, grok: found.grok.missing, kimi: found.kimi.missing, copilot: found.copilot.missing, codebuddy: found.codebuddy.missing, pi: found.pi.missing },
   detectRuntimes: () => detectRuntimes(detectOpts),
   secrets: parentPort ? parentPortSecretBox(parentPort) : null,
   embeddedBrowser: process.platform === 'win32' && parentPort ? new EmbeddedBrowserBridge(parentPort) : undefined,
+  // The desktop shell takes Esc and shows its overlay only while members operate this computer (their turns).
+  ...(parentPort ? { onDesktopBusy: (busy: boolean) => parentPort.postMessage({ type: 'desktop-busy', busy }) } : {}),
   systemTheme: parentPort && (startupSystemTheme === 'light' || startupSystemTheme === 'dark') ? startupSystemTheme : undefined,
   // The Windows installer's voice input checkbox, left for the first start (the desktop shell passes where).
   voice: { choiceFile: process.env.HT_VOICE_CHOICE_FILE?.trim() || null },
@@ -186,6 +195,11 @@ if (found.codebuddy.options) {
 } else {
   console.log(`CodeBuddy Code runtime: not available (${localized(found.codebuddy.missing!, 'en')})`);
 }
+if (found.pi.options) {
+  console.log(`pi runtime: ${found.pi.options.version ?? 'pi'} (pi --mode rpc)`);
+} else {
+  console.log(`pi runtime: not available (${localized(found.pi.missing!, 'en')})`);
+}
 if (found.copilot.options) {
   const d = found.copilot.detection!;
   console.log(`GitHub Copilot runtime: ${d.version ?? 'version reported at initialize'} (${[d.command, ...d.argsPrefix].join(' ')} --acp --stdio) - counts against your Copilot plan's AI Credits (BYOK: your provider)`);
@@ -231,6 +245,7 @@ if (parentPort) {
     if (isShutdown(data)) return void shutdown(resumeOf(data));
     const m = data as { type?: unknown; theme?: unknown } | null;
     if (m?.type === 'host-system-theme' && (m.theme === 'dark' || m.theme === 'light')) app.setSystemTheme(m.theme);
+    if (m?.type === 'desktop-stop') app.stopDesktop();
   });
   parentPort.postMessage(ready);
 }

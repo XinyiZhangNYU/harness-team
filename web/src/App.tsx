@@ -98,6 +98,28 @@ function loadTerminalPlacement(): TerminalPlacement {
   catch { return 'bottom'; }
 }
 
+/** While members operate this computer, in the browser: Stop ends it now (the desktop app shows its own overlay, and Esc). */
+function DesktopStopBar() {
+  const { t } = usePrefs();
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="desktop-stop-bar" role="status">
+      <span>{t('desktop.busy')}</span>
+      <button
+        type="button"
+        className="danger"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          api.stopDesktop().catch(() => {}).finally(() => setBusy(false));
+        }}
+      >
+        {t('desktop.stop')}
+      </button>
+    </div>
+  );
+}
+
 export function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const [auth, setAuth] = useState<AuthState>('checking');
@@ -275,7 +297,8 @@ export function App() {
 
   // ---- Application menu (desktop app): what it lists, and its commands ----
   const ordered = useMemo(() => groupRooms(state.rooms, t, state.sidebarOrder).flatMap((g) => g.rooms), [state.rooms, t, state.sidebarOrder]);
-  const currentFolder = state.rooms.find((r) => r.id === state.currentRoomId)?.projectDir ?? null;
+  const menuRoom = state.rooms.find((r) => r.id === state.currentRoomId);
+  const currentFolder = menuRoom?.projectDir ?? menuRoom?.managedWorkspace ?? null;
   useEffect(() => {
     // The application menu lists the main window's chats.
     if (auth !== 'ok' || soloRoom) return;
@@ -489,8 +512,7 @@ export function App() {
               if (membersDrawer) setDrawer('members');
               else if (membersHidden) setCollapsed(membersKey, false);
             }}
-            onSend={(body, clientMessageId, attachmentIds, steer, quotedFrom, handoff, workflow) =>
-              api.postMessage(room.id, body, clientMessageId, attachmentIds, steer, quotedFrom, handoff, workflow)}
+            onSend={(...args) => api.postMessage(room.id, ...args)}
             onError={report}
             onLoadOlder={async (beforeSeq) => {
               const page = await api.olderMessages(room.id, beforeSeq);
@@ -554,6 +576,7 @@ export function App() {
       )}
       {showUsage && <UsageDialog runtimes={state.runtimes} onClose={() => setShowUsage(false)} />}
       {showRemote && <RemoteDialog remote={state.remote} onState={(remote) => dispatch({ type: 'remote', remote })} onClose={() => setShowRemote(false)} />}
+      {state.desktopBusy && !window.harnessDesktop?.desktopOverlay && <DesktopStopBar />}
     </div>
     </VoiceContext.Provider>
     </PlanUsageContext.Provider>

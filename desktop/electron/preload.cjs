@@ -66,6 +66,10 @@ contextBridge.exposeInMainWorld('harnessDesktop', {
   showMenu: (x, y) => ipcRenderer.send('ht:show-menu', Number(x) || 0, Number(y) || 0),
   /** Colors of the window buttons drawn over the title bar, as #rrggbb. */
   setTitleBarColors: (color, symbolColor) => ipcRenderer.send('ht:title-bar-colors', String(color), String(symbolColor)),
+  /** The app's accent color and the text on it (#rrggbb), for the desktop control overlay. */
+  setAccentColors: (accent, accentText) => ipcRenderer.send('ht:accent-colors', String(accent), String(accentText)),
+  /** The shell shows its own overlay while members operate this computer (desktop control is Windows only). */
+  desktopOverlay: process.platform === 'win32',
   /** Settings → keep the computer awake while members work: the saved choice (off by default). */
   getKeepAwake: () => ipcRenderer.invoke('ht:keep-awake-get'),
   /** @param {boolean} on @returns {Promise<boolean | null>} the choice now in effect */

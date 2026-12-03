@@ -4,6 +4,8 @@ import { api, ApiError } from '../api.ts';
 import { useNoticeText, usePrefs, useT } from '../i18n.tsx';
 import { ContextMenu } from './ContextMenu.tsx';
 import { Icon } from './Icon.tsx';
+import type { HandoffDraft } from '../composer-logic.ts';
+export type { HandoffDraft } from '../composer-logic.ts';
 
 export type HandoffSelection = (source: Message, target: AgentWithStatus, mode: HandoffPreviewRequest['mode'], fromHandle: string) => void;
 
@@ -63,15 +65,6 @@ export function HandoffMenu({
   );
 }
 
-export interface HandoffDraft {
-  input: HandoffPreviewRequest;
-  sourceSeq: number;
-  fromHandle: string;
-  toHandle: string;
-  clientMessageId: string;
-  whenBusy: HandoffWhenBusy;
-}
-
 /** The send button and the visible preview always use the result of the same preview request. */
 export function useHandoffPreview(input: HandoffPreviewRequest | undefined, offline: boolean) {
   const [revision, setRevision] = useState(0);
@@ -106,7 +99,7 @@ export function HandoffDraftBlock({
   const noticeText = useNoticeText();
   const [open, setOpen] = useState(false);
   const review = draft.input.mode === 'review';
-  const label = review ? (preview?.readOnlyAvailable ? 'handoff.readOnly' : preview ? 'handoff.review' : 'handoff.reviewPending') : 'handoff.menu';
+  const label = review ? ((draft.input.readOnly ?? preview?.readOnlyAvailable) ? 'handoff.readOnly' : preview ? 'handoff.review' : 'handoff.reviewPending') : 'handoff.menu';
   const previewError = error instanceof ApiError ? noticeText(error.notice, error.message) : error instanceof Error ? error.message : String(error);
   const status = offline ? t('conn.sendLater') : error != null ? previewError : !preview ? t('common.loading') : null;
 
@@ -116,7 +109,7 @@ export function HandoffDraftBlock({
         <div className={`quote-chip${open ? ' open' : ''}`}>
           <button type="button" className="quote-chip-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
             <Icon name="send" size={13} />
-            {t(label)} · @{draft.fromHandle} #{draft.sourceSeq} → @{draft.toHandle}
+            {t(label)} · @{draft.fromHandle}{draft.sourceSeq !== undefined && ` #${draft.sourceSeq}`} → @{draft.toHandle}
           </button>
           <button type="button" className="quote-remove" aria-label={t('handoff.remove')} title={t('handoff.remove')} disabled={disabled} onClick={onRemove}>
             <Icon name="x" size={11} />

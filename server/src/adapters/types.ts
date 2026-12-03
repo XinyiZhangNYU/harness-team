@@ -7,6 +7,7 @@ import type {
   ApprovalAnswers,
   ApprovalDecision,
   ApprovalForm,
+  MemberQuestion,
   PermissionMode,
   ContextUsage,
   PlanUsage,
@@ -143,6 +144,8 @@ export interface OpenSessionArgs {
   teamMcp?: TeamMcpConfig;
   /** Harness Team's browser as an MCP server (Agent.browser), when the runtime declares capabilities.teamMcp. */
   browserMcp?: TeamMcpConfig;
+  /** Harness Team's desktop control (Agent.desktop), offered like the browser. */
+  desktopMcp?: TeamMcpConfig;
   /**
    * Fixed Harness Team rules for this session, when the runtime declares capabilities.standingInstructions. Passed
    * through the runtime's official option (Claude Code --append-system-prompt, Codex developerInstructions). The Core
@@ -171,8 +174,11 @@ export interface OpenSessionArgs {
    * every check. A runtime that reports per-token billing for a member shown on the subscription is stopped.
    */
   billing?: () => RuntimeBilling | null;
-  /** Tells the Core how the runtime itself reports the own login is billed (after the check above). */
-  onBilling?: (billing: RuntimeBilling) => void;
+  /**
+   * Tells the Core how the runtime itself reports the own login is billed (after the check above). `model`: the model
+   * the report is for, where billing goes by model (pi): not recorded for a member that has another model chosen by now.
+   */
+  onBilling?: (billing: RuntimeBilling, model?: string | null) => void;
   /**
    * The session was closed only because it sat idle and is resumed now: what the runtime reports on start was already
    * shown in the room, so the adapter does not post it again.
@@ -186,6 +192,11 @@ export interface ModelConfig {
   effort: string | null;
   /** One of PERMISSION_MODES for the runtime; null/absent = follow the user's own configuration (nothing is sent). */
   permissionMode?: PermissionMode | null;
+  /**
+   * A read-only review turn (a workflow or handoff review marked read-only): reading is free, nothing asks for approval,
+   * and what needs more than reading fails (Codex: read-only sandbox without network, approval policy never; #21558).
+   */
+  readOnlyReview?: boolean;
   /** Claude Code only: start with `--chrome` (Claude in Chrome). Absent = off. */
   chrome?: boolean;
   /** Codex service tier / Claude Code fast mode (Agent.speed); null/absent = the runtime's own configuration. */
@@ -258,6 +269,11 @@ export interface AgentSession {
    * configuration again, such as its MCP servers. Absent: the runtime reads it again on every open.
    */
   unload?(): Promise<void>;
+  /**
+   * False once the runtime's process for this session is gone: the Core opens the session again before the next turn
+   * (so a session the runtime lost goes to the user's choice). Absent: the session restarts its process itself.
+   */
+  alive?(): boolean;
   close(): Promise<void>;
 }
 
@@ -285,6 +301,8 @@ export interface TurnInput {
   /** Plain text as delivered to the agent, including sender attribution added by the Core. */
   text: string;
   messageId: string;
+  /** Codex calls this synchronously before sending the turn's first native action, even if its reply never arrives. */
+  onDispatch?: () => void;
   /**
    * The agent's saved model settings at the moment this turn starts. Adapters apply them natively before the turn
    * (never in the middle of one) and must fail the turn rather than run it with something else.
@@ -342,7 +360,7 @@ export type TurnEvent =
   /** Assistant text. `itemId` groups deltas of one native message; omitted for single-message runtimes. */
   | { type: 'text.delta'; itemId?: string; text: string; phase?: string | null }
   /** Authoritative final text of one native message (replaces streamed text if they differ). */
-  | { type: 'text.done'; itemId?: string; text: string; phase?: string | null }
+  | { type: 'text.done'; itemId?: string; text: string; phase?: string | null; questions?: MemberQuestion[] }
   /** Real runtime tool/activity item. Mock adapters must not emit these. */
   | {
       type: 'activity';
@@ -396,6 +414,8 @@ export type TurnEventSink = (event: TurnEvent) => void;
 export interface TurnResult {
   status: 'completed' | 'interrupted' | 'failed';
   error?: Localized;
+  /** The native process exited before reporting a turn outcome. */
+  runtimeExited?: { code: number | null; beforeSend?: true };
   /**
    * Set when the runtime could not confirm that the native turn has stopped (e.g. an interrupt that timed out): the
    * platform turn is over, the native one may still be running. Resolves once the runtime reports the native end (or

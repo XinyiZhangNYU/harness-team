@@ -5,7 +5,7 @@ export type { Localized, NoticeText } from './notices.ts';
 // Keep this file free of runtime dependencies so both sides can import it.
 
 /** `chat` = a chat member: Harness Team calls a model API with the user's own key (no external harness). */
-export type RuntimeKind = 'mock' | 'codex' | 'claude' | 'antigravity' | 'dsh' | 'opencode' | 'cursor' | 'grok' | 'kimi' | 'copilot' | 'codebuddy' | 'chat';
+export type RuntimeKind = 'mock' | 'codex' | 'claude' | 'antigravity' | 'dsh' | 'opencode' | 'cursor' | 'grok' | 'kimi' | 'copilot' | 'codebuddy' | 'pi' | 'chat';
 
 /**
  * How far other members may orchestrate an Antigravity member (an automatic-orchestration permission, not an auth or
@@ -102,6 +102,17 @@ export interface Room {
   defaultResponders: string[];
   /** Members that work in another folder than their own in this chat (agent id -> folder); the rest use their own. */
   memberWorkspaces: Record<string, string>;
+  /** Created on first use by a native member without a project or individual folder. Files survive project switches. */
+  managedWorkspace?: string;
+}
+
+export function usesRoomWorkspace(kind: RuntimeKind): boolean {
+  return kind !== 'mock' && kind !== 'chat';
+}
+
+export function memberWorkingFolder(room: Room, agent: Pick<Agent, 'id' | 'runtimeKind' | 'workspace'>): string | null {
+  return room.memberWorkspaces[agent.id] ?? agent.workspace ??
+    (usesRoomWorkspace(agent.runtimeKind) ? room.projectDir ?? room.managedWorkspace ?? null : null);
 }
 
 export const DEFAULT_ROOM_PARALLEL_IN_FOLDER = true;
@@ -280,7 +291,7 @@ export interface Agent {
   runtimeKind: RuntimeKind;
   /** True when the agent is backed by a mock/simulated runtime. Never hide this in the UI. */
   isMock: boolean;
-  /** Absolute working directory the native runtime operates in (required by real coding runtimes). */
+  /** Member's chosen folder. Null for a native member follows the folder of the chat it is running in. */
   workspace: string | null;
   /**
    * Native model id chosen for this agent (Codex `model/list` id, or the value given to Claude Code `--model`).
@@ -334,6 +345,12 @@ export interface Agent {
    */
   browser: boolean | null;
   /**
+   * Runtime members (null for API members): Harness Team's desktop control (Windows apps through Cua Driver,
+   * DesktopSettings) is offered to the member's session as an MCP server, Codex included (its CLI alone has no computer
+   * use, #25802). Each app asks in the chat; foreground steps ask too unless DesktopSettings.allowForeground. Default off.
+   */
+  desktop: boolean | null;
+  /**
    * Codex and Claude Code members: the speed chosen for this member, one of the model's RuntimeModelOption.speeds or
    * STANDARD_SPEED. null = follow the runtime's own configuration (Codex service_tier, Claude Code fastMode); nothing is sent.
    * API members: one of the model's ChatModelFields.speeds; null = the standard speed (nothing is sent).
@@ -362,7 +379,7 @@ export const AGENT_AVATAR_MAX = 120_000;
 export const isAgentAvatar = (v: unknown): v is string => typeof v === 'string' && v.length <= AGENT_AVATAR_MAX && AGENT_AVATAR_RE.test(v);
 
 /** Runtimes that can have a default member avatar: shown for that runtime's members without a picture of their own. */
-export const AVATAR_DEFAULT_KINDS = ['claude', 'codex', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy'] as const;
+export const AVATAR_DEFAULT_KINDS = ['claude', 'codex', 'antigravity', 'dsh', 'opencode', 'cursor', 'grok', 'kimi', 'copilot', 'codebuddy', 'pi'] as const;
 export type AvatarDefaultKind = (typeof AVATAR_DEFAULT_KINDS)[number];
 /** Chat members take their default avatar per saved model provider: `chat:<ChatProvider.id>`. */
 export type AvatarDefaultKey = AvatarDefaultKind | `chat:${string}`;
@@ -566,6 +583,8 @@ export const PERMISSION_MODES: Record<RuntimeKind, readonly PermissionMode[]> = 
   kimi: ['default', 'plan', 'auto', 'yolo'],
   copilot: ['agent', 'plan', 'autopilot'],
   codebuddy: ['default'],
+  // pi has no permission modes and asks before nothing (its security docs); read-only reviews restrict its tools.
+  pi: [],
   mock: [],
   chat: ['read-only', 'manual', 'acceptEdits', 'full-access'],
 };
@@ -824,6 +843,8 @@ export const ATTACHMENT_LIMITS = {
 export interface Message {
   id: string;
   roomId: string;
+  /** Idempotency UUID supplied by the sending composer, also present on its withdrawn marker. */
+  clientMessageId?: string;
   /** Per-room monotonically increasing order assigned by the Core. */
   seq: number;
   kind: MessageKind;
@@ -904,6 +925,15 @@ export interface QuotaChoice {
 export interface ResumeChoice {
   agentIds: string[];
   state: 'pending' | 'auto' | 'sent' | 'ignored';
+  /** The turn stopped before sending these original deliveries. Resume them, including their attachments. */
+  retryDeliveryIds?: string[];
+  /** Execution context recorded before the interruption, per member. */
+  targets?: Record<string, ResumeTarget>;
+}
+
+export interface ResumeTarget {
+  workspace: string | null;
+  nativeSessionId: string | null;
 }
 
 /**
@@ -915,6 +945,8 @@ export type HandoffMode = 'takeover' | 'review';
 export type HandoffWhenBusy = 'wait' | 'stop';
 
 export interface HandoffRequest {
+  /** When editing a recovered handoff, copy a file already sent by another version of this handoff. */
+  copyBoundAttachments?: boolean;
   /** A reply of the source member in this chat (any message of the turn). */
   sourceMessageId: string;
   /** The only member the handoff message goes to; @mentions in the body do not route it. */
@@ -1163,7 +1195,11 @@ export interface WorkflowDispute {
   fixer: string;
   /** Why the reviewer holds it. */
   reviewer: string;
+  /** The user's previous instruction, when this is a renewed dispute over a custom ruling. */
+  instruction?: string;
 }
+
+export const WORKFLOW_RULING_TEXT_MAX = 1000;
 
 /** What the member of a task step leaves for the review (`workflow_brief`); each part may be empty. */
 export interface WorkflowBrief {
@@ -1220,6 +1256,8 @@ export interface WorkflowAttempt {
   disputes?: WorkflowDispute[];
   /** Review steps: the disputed items the user chose to have fixed (the rest are not; [] = none). */
   ruling?: number[];
+  /** The user's custom instructions for particular items in `ruling`. */
+  rulingInstructions?: Record<number, string>;
   /** Wait steps: the note for the user, its variables filled in when the step was reached. */
   note?: string;
   /** Timed wait steps: when the run goes on by itself (set once the step waits; a paused run goes on when resumed). */
@@ -1264,8 +1302,10 @@ export interface WorkflowActionRequest {
   verdict?: 'pass' | 'needs_fix';
   /** adopt: indexes into the attempt's `reported.suggestions`. */
   suggestions?: number[];
-  /** accept on a `dispute`: the items (WorkflowDispute.item) to have fixed. */
+  /** accept on a `dispute`: the items (WorkflowDispute.item) to fix as reviewed. */
   fix?: number[];
+  /** accept on a `dispute`: the items to handle according to the user's own instructions. */
+  instructions?: { item: number; text: string }[];
   /**
    * approve on a `turnLimit`: let the run take this many more turns from now (1-50; `turnsAllowed` goes up), which
    * also lets the other lines held at the limit go on. Absent: only this attempt goes past the limit.
@@ -1376,6 +1416,12 @@ export interface WorkflowStepMeta {
   package: string;
 }
 
+/** A nonblocking question delivered with a native agent message. Answers are ordinary user replies. */
+export interface MemberQuestion {
+  title: string;
+  options?: string[];
+}
+
 /** Where native items/requests came from. `nativeItemId`/`nativeRequestId` are the runtime's own ids. */
 export type MessageMeta =
   | WorkflowMeta
@@ -1411,6 +1457,7 @@ export type MessageMeta =
   | {
       type: 'chat';
       runtime: RuntimeKind;
+      questionnaire?: { questions: MemberQuestion[]; answers?: string[] };
       nativeTurnId?: string;
       nativeItemId?: string;
       phase?: string | null;
@@ -1625,16 +1672,38 @@ export interface AgentCommands {
   fetchedAt: string;
 }
 
-/** `@handle /name args` as the whole message: the handle as typed, the command name (lower case) and the arguments. */
-export function parseSlashCommand(text: string): { handle: string; name: string; args: string } | null {
+/**
+ * `@handle /name args` (or `/name @handle args`) as the whole message: the handle as typed, the command name (lower
+ * case) and the arguments.
+ */
+export function parseSlashCommand(text: string): { handle: string; name: string; args: string; commandFirst: boolean } | null {
   const command = parseAddressedSlashCommand(text);
-  return command?.handles.length === 1 ? { handle: command.handles[0]!, name: command.name, args: command.args } : null;
+  return command?.handles.length === 1 ? { handle: command.handles[0]!, name: command.name, args: command.args, commandFirst: command.commandFirst } : null;
 }
 
-/** A slash command that follows one or more leading @mentions. Mentions inside the arguments are not recipients. */
-export function parseAddressedSlashCommand(text: string): { handles: string[]; name: string; args: string } | null {
+/**
+ * A slash command for the members mentioned right before it (`@a @b /name args`) or, with nothing before it, right
+ * after its name (`/name @a @b args`, #24069; `commandFirst`). Mentions further on are part of the arguments, not
+ * recipients. `/flow` first is the chat's workflow command: mentions after it are its task's text.
+ */
+export function parseAddressedSlashCommand(text: string): { handles: string[]; name: string; args: string; commandFirst: boolean } | null {
+  const handlesOf = (mentions: string) => mentions.trim().split(/\s+/).map((handle) => handle.slice(1));
   const m = /^\s*((?:@[^\s@]+\s+)+)\/([A-Za-z][\w:-]*)(?:\s+([\s\S]*))?$/.exec(text);
-  return m ? { handles: m[1]!.trim().split(/\s+/).map((handle) => handle.slice(1)), name: m[2]!.toLowerCase(), args: (m[3] ?? '').trim() } : null;
+  if (m) return { handles: handlesOf(m[1]!), name: m[2]!.toLowerCase(), args: (m[3] ?? '').trim(), commandFirst: false };
+  // The arguments start with something other than "@": an "@" right after the recipients that names no member
+  // ("/name @a @", "/name @a @b@c") makes no command of it, not an argument (#24654).
+  const f = /^\s*\/([A-Za-z][\w:-]*)((?:\s+@[^\s@]+)+)(?:\s+([^\s@][\s\S]*))?\s*$/.exec(text);
+  if (!f || f[1]!.toLowerCase() === 'flow') return null;
+  return { handles: handlesOf(f[2]!), name: f[1]!.toLowerCase(), args: (f[3] ?? '').trim(), commandFirst: true };
+}
+
+/**
+ * The name of a command written first ("/name @…", not "/flow"), also when what follows its "@" is no member name
+ * ("/name @", "/name @a@b"): such a message is a command, never one for the default member or chat.
+ */
+export function commandFirstName(text: string): string | null {
+  const m = /^\s*\/([A-Za-z][\w:-]*)\s+@/.exec(text);
+  return m && m[1]!.toLowerCase() !== 'flow' ? m[1]!.toLowerCase() : null;
 }
 
 /**
@@ -1644,7 +1713,7 @@ export function parseAddressedSlashCommand(text: string): { handles: string[]; n
  * - claude-native-cli: user's unmodified `claude` CLI in -p stream-json mode (claude.ai subscription login)
  * - claude-agent-sdk-api: planned, Claude Agent SDK with the user's own Console API key (not implemented)
  */
-export type RuntimeBackend = 'mock' | 'codex-app-server' | 'claude-native-cli' | 'claude-agent-sdk-api' | 'antigravity-acp' | 'dsh-acp' | 'opencode-acp' | 'cursor-acp' | 'grok-acp' | 'kimi-acp' | 'copilot-acp' | 'codebuddy-acp' | 'chat-api';
+export type RuntimeBackend = 'mock' | 'codex-app-server' | 'claude-native-cli' | 'claude-agent-sdk-api' | 'antigravity-acp' | 'dsh-acp' | 'opencode-acp' | 'cursor-acp' | 'grok-acp' | 'kimi-acp' | 'copilot-acp' | 'codebuddy-acp' | 'pi-rpc' | 'chat-api';
 
 export interface RuntimeDescriptor {
   kind: RuntimeKind;
@@ -1663,7 +1732,7 @@ export interface RuntimeDescriptor {
   installed?: boolean;
   /** Short reason, shown on the runtime's card, when it cannot be chosen (not found, too old, not logged in…). */
   problem?: Localized | null;
-  /** Agents of this runtime need an absolute workspace directory. */
+  /** This runtime needs an absolute folder at execution; the user may leave it to the chat. */
   requiresWorkspace: boolean;
   /** Detected native version, e.g. "codex-cli 0.166.0-alpha.6". */
   version?: string | null;
@@ -1750,7 +1819,7 @@ export interface RemotePairing {
 // ---- WebSocket server -> client events ----
 
 export type ServerEvent =
-  | { type: 'hello'; serverVersion: string; eventSeq: number }
+  | { type: 'hello'; serverVersion: string; eventSeq: number; /** Members operate this computer now (desktop control). */ desktopBusy?: boolean }
   | { type: 'room.created'; eventSeq: number; room: Room }
   | { type: 'agent.created'; eventSeq: number; agent: AgentWithStatus }
   | { type: 'agent.updated'; eventSeq: number; agent: AgentWithStatus }
@@ -1800,6 +1869,8 @@ export type ServerEvent =
   | { type: 'sidebar-order.updated'; eventSeq: number; order: SidebarOrder }
   /** The team's settings changed (in any window or on a paired device). */
   | { type: 'team-settings.updated'; eventSeq: number; settings: TeamSettings }
+  /** Whether a member's desktop control step is under way (the app shows Stop while it is). */
+  | { type: 'desktop.busy'; eventSeq: number; busy: boolean }
   /** The voice input component changed: installed, downloading (progress), removed or failed. */
   | { type: 'voice.updated'; eventSeq: number; voice: VoiceState }
   /** Output of a chat's terminal tab; `seq` counts per tab (a snapshot names the last one it holds). */
@@ -1883,6 +1954,13 @@ export type WithdrawMessageResponse =
   | { removed: false; cancelled: number };
 
 export interface CreateAgentRequest {
+  /** Chat context for native configuration validation; does not pin a member to its current project. */
+  roomId?: string;
+  /**
+   * The billing the form showed for the chosen model (the default model on "follow"), for a runtime billed per model by
+   * logins the user can change (pi): what the member was told. Absent: the Core reads the folder's model list.
+   */
+  billingShown?: RuntimeBilling | null;
   /** Optional: when omitted or empty the Core generates a unique handle from the display name / runtime. */
   handle?: string;
   displayName: string;
@@ -1920,6 +1998,8 @@ export interface CreateAgentRequest {
   chrome?: boolean;
   /** Runtime members whose runtime takes MCP servers (refused otherwise); omitted = off. */
   browser?: boolean;
+  /** Runtime members: Harness Team's desktop control (Agent.desktop). */
+  desktop?: boolean;
   /** Chat members: the provider whose `model` they call (required for runtimeKind 'chat', refused otherwise). */
   providerId?: string;
   /** Chat members only; omitted fields take the defaults (DEFAULT_CHAT_MEMBER). */
@@ -1928,6 +2008,14 @@ export interface CreateAgentRequest {
 
 /** Only these can change after creation. Handle, runtime and workspace are fixed (sessions and @mentions depend on them). */
 export interface UpdateAgentRequest {
+  roomId?: string;
+  /**
+   * The billing the form showed for the chosen model (the default model on "follow"), for a runtime billed per model by
+   * logins the user can change (pi): what the member was told. Absent: the Core reads the folder's model list.
+   */
+  billingShown?: RuntimeBilling | null;
+  /** Set together with the settings checked in this folder. Null follows the chat again. */
+  roomWorkspace?: string | null;
   displayName?: string;
   model?: string | null;
   effort?: string | null;
@@ -1950,6 +2038,8 @@ export interface UpdateAgentRequest {
   chrome?: boolean;
   /** Runtime members: Harness Team's browser on or off (the idle session reopens on the same native session). */
   browser?: boolean;
+  /** Runtime members: Harness Team's desktop control on or off (the idle session reopens on the same native session). */
+  desktop?: boolean;
   /** Chat members only: `model` is another model of the same provider; these change the member's own settings. */
   chat?: Partial<ChatMemberSettings>;
 }
@@ -2299,6 +2389,39 @@ export interface BrowserSettingsResponse {
   profiles: { browser: Exclude<BrowserChoice, 'auto'>; dir: string; name: string; extension: boolean; token: boolean }[];
   /** Tokens of Playwright's extension can be saved (the desktop app's system key store). */
   tokenStore: boolean;
+}
+
+/** App-wide settings of Harness Team's desktop control (members operating Windows apps through Cua Driver). */
+export interface DesktopSettings {
+  /**
+   * Foreground steps (the window is raised and the real mouse and keyboard are used for a moment) run without asking.
+   * Off: each foreground step asks in the chat. Background steps never take the mouse, the keyboard or the focus.
+   */
+  allowForeground: boolean;
+  /**
+   * No foreground step while another app fills the main display in front (a game): it would take the front back and the
+   * real mouse could land in it (#25930). On by default.
+   */
+  guardFullscreen: boolean;
+  /** Apps a member may operate without asking ("always allow" on the app's card). */
+  alwaysApps: AlwaysAllowedApp[];
+}
+export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = { allowForeground: false, guardFullscreen: true, alwaysApps: [] };
+
+/** One change made in the settings: merged over what is saved. */
+export interface DesktopSettingsChange {
+  allowForeground?: boolean;
+  guardFullscreen?: boolean;
+  /** An app approved with "always allow" removed again. */
+  removeAlwaysApp?: string;
+}
+
+export interface DesktopSettingsResponse {
+  settings: DesktopSettings;
+  /** The Cua Driver members use (null: none found, see unavailable). */
+  driver: { path: string; version: string } | null;
+  /** Why members cannot operate apps on this computer now (null: they can). */
+  unavailable: Localized | null;
 }
 
 /** A share link made on this computer (a chat's page on the relay, encrypted; the key is the link's fragment). */

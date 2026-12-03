@@ -144,6 +144,15 @@ const T = {
   },
   'turn.unsettledFolder': { zh: '工作目录 {path} 保持占用，', en: 'the folder {path} stays taken and ' },
   'turn.failed': { zh: '运行失败：{error}', en: 'Run failed: {error}' },
+  'turn.runtimeProcessExit': { zh: '{reason}', en: '{reason}' },
+  'turn.stoppedBeforeSend': { zh: '已按要求停止，原任务尚未发送。', en: 'Stopped as requested before the task was sent.' },
+  'resume.contextChanged': { zh: '无法在原目录和原会话中继续；请检查当前项目，确认后重新发送任务。', en: 'Cannot continue in the original folder and session. Check the current project before sending the task again.' },
+  'err.folderChangedDuringSave': { zh: '校验期间工作目录已更改，请确认当前目录后再保存。', en: 'The working folder changed during validation. Check the folder and save again.' },
+  'err.folderSettingsChanged': { zh: '校验期间目录或成员设置发生了变化，请确认后重试。', en: 'The folder or member settings changed during validation. Check them and try again.' },
+  'resume.unsent': {
+    zh: 'Harness Team 退出时，{handle} 尚未收到原任务。选择「继续」将投递原消息及其附件。',
+    en: '{handle} had not received the task when Harness Team quit. Continue sends the original message and its attachments.',
+  },
   'turn.noText': { zh: '（本轮没有文字输出）', en: '(No text output this turn)' },
   'command.done': { zh: '已执行 /{name}', en: 'Ran /{name}' },
   'command.newSession': {

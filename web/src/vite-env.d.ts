@@ -37,6 +37,10 @@ interface Window {
     showMenu?(x: number, y: number): void;
     /** Colors of the window buttons drawn over the title bar, as #rrggbb. */
     setTitleBarColors?(color: string, symbolColor: string): void;
+    /** The app's accent color and the text on it, as #rrggbb, for the desktop control overlay (absent in older shells). */
+    setAccentColors?(accent: string, accentText: string): void;
+    /** The shell shows its own desktop control overlay with a stop (absent in older shells and the browser). */
+    desktopOverlay?: boolean;
     /** Settings → keep the computer awake while members work (absent in older shells). */
     getKeepAwake?(): Promise<boolean | null>;
     setKeepAwake?(on: boolean): Promise<boolean | null>;

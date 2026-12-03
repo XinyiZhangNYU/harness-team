@@ -1,7 +1,7 @@
 import { backup, DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { errorNotice, isNotice, L, NoticeError, renderNotice, type Localized } from '../../shared/notices.ts';
 import type { AttachmentInfo, MessageMeta } from '../../shared/protocol.ts';
 import { replacementName, safeAttachmentName } from './attachments.ts';
@@ -1060,7 +1060,153 @@ export const MIGRATIONS: Migration[] = [
     // app restarted; and a member that had some keeps the main one after the last other folder became it (#18976).
     sql: `ALTER TABLE room_members ADD COLUMN given_dirs_json TEXT;`,
   },
+  {
+    version: 50,
+    name: 'persistent working folder for chats without a project',
+    sql: `ALTER TABLE rooms ADD COLUMN managed_workspace TEXT;`,
+  },
+  {
+    version: 51,
+    name: 'workspace provenance for sessions, recovery and historical file links',
+    sql: `
+      ALTER TABLE native_session_bindings ADD COLUMN workspace TEXT;
+      CREATE TABLE delivery_turn_contexts (
+        delivery_id TEXT PRIMARY KEY REFERENCES deliveries(id) ON DELETE CASCADE,
+        workspace TEXT, native_session_id TEXT, retry INTEGER NOT NULL
+      );
+      CREATE TABLE historical_file_links (
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        real_file TEXT NOT NULL, real_root TEXT NOT NULL,
+        PRIMARY KEY (real_file, message_id)
+      );
+      CREATE INDEX historical_file_links_message ON historical_file_links(message_id);
+      CREATE TRIGGER retire_changed_file_links AFTER UPDATE OF body, kind, meta_json ON messages
+      WHEN OLD.body != NEW.body OR OLD.kind != NEW.kind
+        OR json_extract(OLD.meta_json,'$.type') IS NOT json_extract(NEW.meta_json,'$.type')
+        OR json_extract(OLD.meta_json,'$.cwd') IS NOT json_extract(NEW.meta_json,'$.cwd')
+      BEGIN DELETE FROM historical_file_links WHERE message_id=NEW.id; END;
+    `,
+  },
+  {
+    version: 52,
+    name: 'verify inherited session folders against native session evidence',
+    sql: '',
+    after: recoverBindingFolders,
+  },
+  {
+    version: 53,
+    name: 'recover ACP workspace from the bound session’s own turns',
+    sql: '',
+    after: recoverAcpTurnFolders,
+  },
+  {
+    version: 54,
+    name: 'pi runtime',
+    rebuildsReferencedTable: true,
+    sql: `
+      CREATE TABLE agents_v54 (
+        id TEXT PRIMARY KEY,
+        handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        display_name TEXT NOT NULL,
+        runtime_kind TEXT NOT NULL CHECK (runtime_kind IN ('mock','codex','claude','antigravity','dsh','opencode','cursor','grok','kimi','copilot','codebuddy','pi','chat')),
+        is_mock INTEGER NOT NULL CHECK (is_mock IN (0,1)),
+        config_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        deleted_at TEXT,
+        provider_id TEXT,
+        collab_mode TEXT CHECK (collab_mode IN ('restricted','full')),
+        collab_confirmed_at TEXT,
+        collab_warning_version TEXT,
+        CHECK ((runtime_kind = 'antigravity') = (collab_mode IS NOT NULL))
+      );
+      INSERT INTO agents_v54 (id, handle, display_name, runtime_kind, is_mock, config_json, created_at, deleted_at, provider_id, collab_mode, collab_confirmed_at, collab_warning_version)
+        SELECT id, handle, display_name, runtime_kind, is_mock, config_json, created_at, deleted_at, provider_id, collab_mode, collab_confirmed_at, collab_warning_version FROM agents;
+      DROP TABLE agents;
+      ALTER TABLE agents_v54 RENAME TO agents;
+      CREATE TABLE avatar_defaults_v54 (
+        runtime_kind TEXT PRIMARY KEY CHECK (runtime_kind IN ('codex','claude','antigravity','dsh','opencode','cursor','grok','kimi','copilot','codebuddy','pi') OR runtime_kind LIKE 'chat:%'),
+        avatar TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO avatar_defaults_v54 SELECT runtime_kind, avatar, updated_at FROM avatar_defaults;
+      DROP TABLE avatar_defaults;
+      ALTER TABLE avatar_defaults_v54 RENAME TO avatar_defaults;
+    `,
+  },
 ];
+
+/** ACP turn ids are emitted by HT as "<exact native session id>:<positive turn number>", including in workflows.
+ * An isolated blind session has its own id. No inference from the workflow role, timestamps, or current folder is needed. */
+function recoverAcpTurnFolders(db: DatabaseSync): void {
+  const bindings = db.prepare(`SELECT id,room_id,agent_id,runtime_kind,native_session_id FROM native_session_bindings
+    WHERE workspace IS NULL AND status!='closed'
+      AND runtime_kind IN ('antigravity','dsh','opencode','grok','kimi','copilot','cursor','codebuddy')`).all();
+  const folders = db.prepare(`WITH turns AS (
+    SELECT json_extract(meta_json,'$.cwd') AS cwd, json_extract(meta_json,'$.nativeTurnId') AS turn
+    FROM messages WHERE room_id=$room AND sender_id=$agent AND sender_kind='agent' AND kind IN ('chat','activity')
+      AND json_extract(meta_json,'$.runtime')=$runtime
+  )
+  SELECT DISTINCT cwd FROM turns WHERE typeof(cwd)='text' AND substr(turn,1,length($prefix))=$prefix
+    AND substr(turn,length($prefix)+1) GLOB '[1-9]*' AND substr(turn,length($prefix)+1) NOT GLOB '*[^0-9]*'
+  LIMIT 2`);
+  const save = db.prepare('UPDATE native_session_bindings SET workspace=? WHERE id=?');
+  for (const b of bindings) {
+    const rows = folders.all({ $room:b.room_id!, $agent:b.agent_id!, $runtime:b.runtime_kind!, $prefix:b.native_session_id + ':' });
+    const cwd = rows.length === 1 && rows[0]!.cwd;
+    if (typeof cwd === 'string' && isAbsolute(cwd)) save.run(cwd, b.id!);
+  }
+}
+
+/** Recheck v51 guesses for bindings inherited from older databases. An unproven native binding starts fresh. */
+function recoverBindingFolders(db: DatabaseSync): void {
+  const bindings = db.prepare(`SELECT b.*, a.handle FROM native_session_bindings b JOIN agents a ON a.id=b.agent_id
+    WHERE b.status!='closed' AND b.runtime_kind NOT IN ('mock','chat')
+      AND (b.workspace IS NULL OR b.created_at <= (SELECT applied_at FROM schema_migrations WHERE version=51))`).all();
+  const recorded = db.prepare(`SELECT c.workspace FROM delivery_turn_contexts c JOIN deliveries d ON d.id=c.delivery_id
+    JOIN messages m ON m.id=d.message_id WHERE m.room_id=? AND d.agent_id=? AND c.native_session_id=?
+    AND c.workspace IS NOT NULL AND d.accepted_at IS NOT NULL ORDER BY d.accepted_at DESC LIMIT 1`);
+  const notices = db.prepare(`SELECT seq, json_extract(meta_json,'$.notice.params.lines.lines') AS lines FROM messages
+    WHERE room_id=? AND kind='system' AND sender_kind='system' AND json_extract(meta_json,'$.notice.code')='session.info'
+    AND json_extract(meta_json,'$.notice.params.handle')=? ORDER BY seq DESC`);
+  const turns = db.prepare(`SELECT DISTINCT json_extract(m.meta_json,'$.cwd') AS cwd FROM messages m
+    JOIN messages source ON source.id=m.reply_to
+    LEFT JOIN deliveries d ON d.message_id=source.id AND d.agent_id=m.sender_id
+    WHERE m.room_id=? AND m.sender_id=? AND m.sender_kind='agent' AND m.kind IN ('chat','activity')
+      AND json_extract(m.meta_json,'$.runtime')=? AND json_extract(m.meta_json,'$.cwd') IS NOT NULL
+      AND json_extract(m.meta_json,'$.nativeTurnId') IS NOT NULL
+      AND COALESCE(json_extract(source.meta_json,'$.type'),'') != 'workflowStep'
+      AND COALESCE(json_extract(source.meta_json,'$.name'),'') != 'diff'
+      AND m.seq>? AND m.seq<? AND (? IS NULL OR (d.dispatched_at>? AND d.accepted_at IS NOT NULL))
+    LIMIT 2`);
+  const save = db.prepare('UPDATE native_session_bindings SET workspace=? WHERE id=?');
+  for (const b of bindings) {
+    const fromTurn = recorded.get(b.room_id!, b.agent_id!, b.native_session_id!)?.workspace;
+    if (typeof fromTurn === 'string' && isAbsolute(fromTurn)) {
+      save.run(fromTurn,b.id!);
+      continue;
+    }
+    let floor = 0, ceiling = Number.MAX_SAFE_INTEGER, cwd: string | null = null;
+    for (const notice of notices.iterate(b.room_id!, b.handle!)) {
+      const lines: unknown = JSON.parse(String(notice.lines ?? 'null'));
+      if (Array.isArray(lines) && lines.some(line => line?.params?.id === b.native_session_id &&
+        (line.code === 'session.id' || line.en === 'New {name} session {id}' || line.en === 'Resumed {name} session {id}'))) {
+        floor = Number(notice.seq);
+        const path = lines.find(line => line?.code === 'session.cwd')?.params?.path;
+        if (typeof path === 'string' && isAbsolute(path)) cwd = path;
+        break;
+      }
+      ceiling = Number(notice.seq);
+    }
+    if (!cwd && (floor || ceiling === Number.MAX_SAFE_INTEGER)) {
+      // Without a matching opening notice only a confirmed dispatch strictly after the binding was updated is evidence.
+      const since = floor ? null : String(b.updated_at);
+      const evidence = turns.all(b.room_id!, b.agent_id!, b.runtime_kind!, floor, ceiling, since, since);
+      const path = evidence.length === 1 && evidence[0]!.cwd;
+      if (typeof path === 'string' && isAbsolute(path)) cwd = path;
+    }
+    save.run(cwd, b.id!);
+  }
+}
 
 /**
  * Applies the current redaction rules to every stored copy: task titles, attachment names, message bodies, display

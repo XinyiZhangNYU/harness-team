@@ -1,7 +1,7 @@
 import { isNotice, type NoticeText } from '../../shared/notices.ts';
 import { remoteHost } from './remote-host.ts';
 import type { SidebarOrderChange } from '../../shared/sidebar-order.ts';
-import { DEFAULT_ROOM_PARALLEL_IN_FOLDER, type BrowserSettingsUpdate, type BrowserSettingsResponse, type KimiWebbridgeResponse, type SidebarOrder, type TeamSettings, type UiPrefs, type UiPrefsSnapshot } from '../../shared/protocol.ts';
+import { DEFAULT_ROOM_PARALLEL_IN_FOLDER, type BrowserSettingsUpdate, type BrowserSettingsResponse, type DesktopSettingsChange, type DesktopSettingsResponse, type KimiWebbridgeResponse, type SidebarOrder, type TeamSettings, type UiPrefs, type UiPrefsSnapshot } from '../../shared/protocol.ts';
 import type {
   CreateScheduleRequest,
   ScheduledTask,
@@ -121,6 +121,11 @@ export const api = {
     request('POST', `${terminalPath(roomId, tabId)}/resize`, { cols, rows }, signal),
   closeTerminal: (roomId: string, tabId: string) => request('DELETE', terminalPath(roomId, tabId), {}),
   browserSettings: () => request<BrowserSettingsResponse>('GET', '/api/browser-settings'),
+  /** Harness Team's desktop control: the settings and the Cua Driver found (refresh: look for it again). */
+  desktopSettings: (refresh = false) => request<DesktopSettingsResponse>('GET', `/api/desktop-settings${refresh ? '?refresh=1' : ''}`),
+  setDesktopSettings: (change: DesktopSettingsChange) => request<DesktopSettingsResponse>('PUT', '/api/desktop-settings', { change }),
+  /** Ends every desktop control step under way now. */
+  stopDesktop: () => request<{ stopped: number }>('POST', '/api/desktop/stop', {}),
   kimiWebbridge: () => request<KimiWebbridgeResponse>('GET', '/api/kimi-webbridge'),
   setBrowserSettings: (s: BrowserSettingsUpdate) => request<BrowserSettingsResponse>('PUT', '/api/browser-settings', s),
   /** Opens the Web Store page of Playwright's extension in that profile of the user's Chrome / Edge. */
@@ -200,7 +205,7 @@ export const api = {
   createAgent: (req: CreateAgentRequest) =>
     request<{ agent: AgentWithStatus }>('POST', '/api/agents', req).then((r) => r.agent),
   agentDetail: (id: string) => request<AgentDetailResponse>('GET', `/api/agents/${id}`),
-  agentCommands: (id: string, refresh = false) => request<AgentCommands>('GET', `/api/agents/${id}/commands${refresh ? '?refresh=1' : ''}`),
+  agentCommands: (id: string, refresh = false, roomId?: string) => request<AgentCommands>('GET', `/api/agents/${id}/commands?${new URLSearchParams({ ...(refresh && { refresh: '1' }), ...(roomId && { roomId }) })}`),
   updateAgent: (id: string, patch: UpdateAgentRequest) => request<UpdateAgentResponse>('PATCH', `/api/agents/${id}`, patch),
   handleSuggestion: (displayName: string, runtimeKind: RuntimeKind) =>
     request<{ handle: string }>(
@@ -271,13 +276,16 @@ export const api = {
     request<{ ok: boolean }>('DELETE', `/api/rooms/${roomId}/members/${agentId}`, {}),
   deleteAgent: (id: string) => request<{ ok: boolean }>('DELETE', `/api/agents/${id}`, {}),
   /** `steer` (Ctrl+Enter): into the running turn of each addressed member that can take it; `queued` lists the others. */
+  answerMemberQuestion: (messageId: string, answers: string[]) =>
+    request<{ message: Message }>('POST', `/api/messages/${encodeURIComponent(messageId)}/answer`, { answers }),
   messageReceipt: (roomId: string, clientMessageId: string) =>
     request<{ message: Message | null }>('GET', `/api/rooms/${encodeURIComponent(roomId)}/messages/receipt?${new URLSearchParams({ clientMessageId })}`, undefined, AbortSignal.timeout(5_000)),
-  postMessage: (roomId: string, body: string, clientMessageId: string, attachmentIds: string[] = [], steer = false, quotedFrom: string[] = [], handoff?: HandoffRequest, workflow?: WorkflowStartRequest) =>
+  postMessage: (roomId: string, body: string, clientMessageId: string, attachmentIds: string[] = [], steer = false, quotedFrom: string[] = [], handoff?: HandoffRequest, workflow?: WorkflowStartRequest, attachmentSources?: Record<string, string[]>) =>
     request<{ message: Message; queued?: SteerSkip[] }>('POST', `/api/rooms/${roomId}/messages`, {
       body,
       clientMessageId,
       ...(attachmentIds.length ? { attachmentIds } : {}),
+      ...(attachmentSources && { attachmentSources }),
       ...(steer ? { steer } : {}),
       ...(quotedFrom.length ? { quotedFrom } : {}),
       ...(handoff ? { handoff } : {}),
@@ -317,7 +325,8 @@ export const api = {
     if (!res.ok) throw new ApiError(res.status, json.error ?? res.statusText, json.notice);
     return (json as { attachment: AttachmentInfo }).attachment;
   },
-  deleteAttachment: (id: string) => request<{ ok: boolean }>('DELETE', `/api/attachments/${id}`, {}),
+  attachmentDraftState: (roomId: string, id: string) => request<{ unboundSince: string | null }>('GET', `/api/rooms/${roomId}/attachments/${id}/draft`),
+  deleteAttachment: (id: string, unboundSince?: string | null) => request<{ ok: boolean }>('DELETE', `/api/attachments/${id}`, { unboundSince }),
   /** The computer's voice input component (an older computer has none: 404). */
   voice: () => request<VoiceState>('GET', '/api/voice'),
   /** Install or retry (this computer only); progress arrives as `voice.updated`. */

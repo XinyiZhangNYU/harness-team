@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type { AgentWithStatus, DeliveryInfo, HandoffRequest, Message, Room, RuntimeDescriptor, SteerSkip, WorkflowStartRequest } from '../../../shared/protocol.ts';
+import { memberWorkingFolder } from '../../../shared/protocol.ts';
 import { api } from '../api.ts';
 import type { WorkflowAttention } from '../attention.ts';
 import { isOpenCodeFreeModel } from '../model-groups.ts';
 import { usePrefs, useT } from '../i18n.tsx';
 import { sentHistory } from '../composer-logic.ts';
 import { Composer } from './Composer.tsx';
-import { canEditQueuedCopy, withdrawForEdit } from '../queued-copies.ts';
+import { canEditQueuedCopy, observeWithdrawals, withdrawQueuedMessage } from '../queued-copies.ts';
 import { MessageDeliveryChips } from './DeliveryChips.tsx';
 import { HelpTip } from './HelpTip.tsx';
 import type { HandoffSelection } from './Handoff.tsx';
@@ -110,7 +111,7 @@ export function ChatView(props: {
   runtimes: RuntimeDescriptor[];
   /** Opens a member's settings (from the slash-command list). */
   onOpenMember?: (agentId: string) => void;
-  onSend: (body: string, clientMessageId: string, attachmentIds: string[], steer: boolean, quotedFrom: string[], handoff?: HandoffRequest, workflow?: WorkflowStartRequest) => Promise<{ message: Message; queued?: SteerSkip[] }>;
+  onSend: (body: string, clientMessageId: string, attachmentIds: string[], steer: boolean, quotedFrom: string[], handoff?: HandoffRequest, workflow?: WorkflowStartRequest, attachmentSources?: Record<string, string[]>) => Promise<{ message: Message; queued?: SteerSkip[] }>;
   workflowTemplatesRevision?: number;
   onError: (err: unknown) => void;
   /** Loads the page before `beforeSeq` into the chat; resolves whether there may be more before it. */
@@ -136,12 +137,19 @@ export function ChatView(props: {
   const workflowPicker = useRef<(() => void) | null>(null);
   const workflowPickerButton = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const workingFolders = useMemo(() => Object.fromEntries(props.members.flatMap(member => {
+    const dir = memberWorkingFolder(props.room, member);
+    return dir ? [[member.id, dir]] : [];
+  })), [props.room, props.members]);
   const stickRef = useRef(true);
   const addAttachmentsRef = useRef<((files: File[]) => void) | null>(null);
   // Read only when ↑ is pressed (not on every streamed update of the message list).
   const messagesRef = useRef(props.messages);
   messagesRef.current = props.messages;
   const history = useCallback(() => sentHistory(messagesRef.current), []);
+  useEffect(() => {
+    observeWithdrawals(props.room.id, props.messages ?? [], props.queuedBeforePage);
+  }, [props.room.id, props.messages, props.queuedBeforePage]);
   // Files dragged anywhere over the chat can be dropped to attach them (dragenter/leave fire per child element).
   const [dragDepth, setDragDepth] = useState(0);
   const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes('Files');
@@ -352,19 +360,27 @@ export function ChatView(props: {
     }
     return replies;
   }, [props.messages]);
-  // Where a message without an @mention goes (as the server routes it): the room's one default responder, else the
-  // member that last posted a chat message. Several default responders: none (a command goes to one member).
+  // The input box can offer a bare command when the visible conversation identifies one recipient.
   const defaultMemberId = useMemo(() => {
     const ids = new Set(props.members.map((a) => a.id));
     const defaults = props.room.defaultResponders.filter((id) => ids.has(id));
     if (defaults.length) return defaults.length === 1 ? defaults[0]! : null;
     const msgs = props.messages ?? [];
+    const commands = new Set(msgs.filter(m => m.meta?.type === 'command').map(m => m.id));
+    let pastLastDelivery = false;
     for (let i = msgs.length - 1; i >= 0; i--) {
       const m = msgs[i]!;
-      if (m.kind === 'chat' && m.senderKind === 'agent' && ids.has(m.senderId)) return m.senderId;
+      if (m.meta?.type === 'command' || (m.replyTo && commands.has(m.replyTo))) continue;
+      if (m.kind === 'chat' && m.senderKind === 'agent' && m.meta?.type !== 'notice' && m.body.trim() && ids.has(m.senderId)) return m.senderId;
+      const delivered = m.senderKind === 'user' && !pastLastDelivery ? byMessage.get(m.id) : undefined;
+      if (delivered?.length) {
+        pastLastDelivery = true;
+        const recipients = delivered.map(d => d.agentId).filter(id => ids.has(id));
+        if (recipients.length) return recipients.length === 1 ? recipients[0]! : null;
+      }
     }
     return null;
-  }, [props.room.defaultResponders, props.members, props.messages]);
+  }, [props.room.defaultResponders, props.members, props.messages, byMessage]);
   const turnChanges = useMemo(() => collectTurnChanges(props.messages ?? []), [props.messages]);
   /** `/compact` command messages: a member's reply to one is the compaction running. */
   const compactCommands = useMemo(
@@ -389,24 +405,25 @@ export function ChatView(props: {
   const quoteRef = useRef<((text: string, from: string[]) => void) | null>(null);
   const handoffRef = useRef<HandoffSelection | null>(null);
   const selectHandoff = useCallback<HandoffSelection>((...args) => handoffRef.current?.(...args), []);
-  // A queued message of the user's can be taken back; with "edit" its text and attachments return to the composer.
+  // Fully withdrawn user messages return to this room's ordinary composer, even if it is temporarily hidden.
   const onErrorNow = useRef(props.onError);
   onErrorNow.current = props.onError;
-  const withdraw = useCallback(async (m: Message, edit: boolean) => {
-    if (edit && !canEditQueuedCopy(m.roomId)) {
+  const withdraw = useCallback(async (m: Message, returnToComposer: boolean) => {
+    if (returnToComposer && m.senderKind === 'agent' && !canEditQueuedCopy(m.roomId)) {
       onErrorNow.current(new Error(t('queue.ordinaryDraftFirst')));
       return;
     }
     try {
-      if (edit) await withdrawForEdit(m);
-      else {
-        const r = await api.withdrawMessage(m.id);
-        if (r.removed) for (const a of r.attachments) void api.deleteAttachment(a.id).catch(() => {});
-      }
+      const h = m.meta?.type === 'handoff' ? m.meta : undefined;
+      await withdrawQueuedMessage(m, returnToComposer, h && {
+        from: props.agents[h.fromAgentId]?.handle ?? h.fromAgentId,
+        to: props.agents[h.toAgentId]?.handle ?? h.toAgentId,
+        seq: messagesRef.current?.find(source => source.id === h.sourceMessageId)?.seq,
+      });
     } catch (err) {
       onErrorNow.current(err);
     }
-  }, [t]);
+  }, [t, props.agents]);
   // A queued message (the user's, or one a member handed on) can be added to the running turn; members it cannot go to are shown by the composer.
   const steerSkipsRef = useRef<((skips: SteerSkip[]) => void) | null>(null);
   const steerQueued = useCallback(async (m: Message) => {
@@ -650,7 +667,7 @@ export function ChatView(props: {
               key={m.id}
               message={m}
               sender={m.senderKind === 'agent' ? props.agents[m.senderId] : undefined}
-              senderWorkspace={m.senderKind === 'agent' ? props.room.memberWorkspaces[m.senderId] : undefined}
+              senderWorkspace={m.senderKind === 'agent' ? workingFolders[m.senderId] : undefined}
               compacting={m.senderKind === 'agent' && m.replyTo !== null && compactCommands.has(m.replyTo)}
               deliveries={byMessage.get(m.id)}
               agents={props.agents}
@@ -740,7 +757,7 @@ export function ChatView(props: {
         roomName={room.name}
         workflowTemplatesRevision={props.workflowTemplatesRevision}
         members={props.members}
-        memberWorkspaces={room.memberWorkspaces}
+        memberWorkspaces={workingFolders}
         addAttachmentsRef={addAttachmentsRef}
         runtimes={props.runtimes}
         defaultMemberId={defaultMemberId}

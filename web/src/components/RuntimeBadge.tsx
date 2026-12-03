@@ -15,6 +15,7 @@ export const RUNTIME_NAME: Record<AgentWithStatus['runtimeKind'], string> = {
   kimi: 'Kimi Code',
   copilot: 'GitHub Copilot',
   codebuddy: 'CodeBuddy Code',
+  pi: 'pi',
   chat: 'API',
 };
 
@@ -33,6 +34,7 @@ export function avatarText(runtimeKind: AgentWithStatus['runtimeKind'], displayN
   if (runtimeKind === 'kimi') return 'Ki';
   if (runtimeKind === 'copilot') return 'GH';
   if (runtimeKind === 'codebuddy') return 'CB';
+  if (runtimeKind === 'pi') return 'π';
   return displayName.slice(0, 1).toUpperCase();
 }
 
